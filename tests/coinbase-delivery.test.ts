@@ -128,9 +128,16 @@ interface Upstream {
   deliveredStatus: number
   // Intercom POST /tickets: HTTP status, or 'throw' for a network error.
   intercom: number | 'throw'
-  // eth_getLogs answer for funder USDC transfers (amounts, atomic), or 'fail'.
-  funderTransfers: bigint[] | 'fail'
+  // Funder USDC transfers on a simulated 0.2 s Base chain (amount atomic, or
+  // { amount, agoSec } seconds before now; a bare amount lands at
+  // DEFAULT_TRANSFER_AGO_SEC, 4 s after the default 10 min old gate), or 'fail'.
+  funderTransfers: Array<bigint | { amount: bigint; agoSec: number }> | 'fail'
 }
+
+const CHAIN_HEAD = 0x2000000
+// Default exec gate age in adoption tests, and a transfer 4 s after it.
+const GATE_AGO_MIN = 10
+const DEFAULT_TRANSFER_AGO_SEC = GATE_AGO_MIN * 60 - 4
 
 function stubFetch(cfg: Partial<Upstream> = {}) {
   const up: Upstream = {
@@ -184,13 +191,24 @@ function stubFetch(cfg: Partial<Upstream> = {}) {
         return Response.json(up.rozo)
       }
       const rpcBody = init?.body ? JSON.parse(String(init.body)) : {}
+      // Simulated Base chain: 5 blocks per second, head stamped now.
+      const headSec = Math.floor(Date.now() / 1000)
       if (rpcBody.method === 'eth_getBlockByNumber') {
-        return Response.json({ jsonrpc: '2.0', id: 1, result: { number: '0x2000000', timestamp: '0x' + Math.floor(Date.now() / 1000).toString(16) } })
+        const tag = rpcBody.params[0]
+        const n = tag === 'latest' ? CHAIN_HEAD : Number(tag)
+        const ts = headSec - Math.floor((CHAIN_HEAD - n) / 5)
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { number: '0x' + n.toString(16), timestamp: '0x' + ts.toString(16) } })
       }
       if (rpcBody.method === 'eth_getLogs') {
         calls.getLogs++
         if (up.funderTransfers === 'fail') return new Response('down', { status: 500 })
-        return Response.json({ jsonrpc: '2.0', id: 1, result: up.funderTransfers.map((a) => ({ data: '0x' + a.toString(16).padStart(64, '0'), blockNumber: '0x2000000' })) })
+        const { fromBlock, toBlock } = rpcBody.params[0]
+        const result = up.funderTransfers
+          .map((t) => (typeof t === 'bigint' ? { amount: t, agoSec: DEFAULT_TRANSFER_AGO_SEC } : t))
+          .map((t) => ({ data: '0x' + t.amount.toString(16).padStart(64, '0'), n: CHAIN_HEAD - t.agoSec * 5 }))
+          .filter((t) => t.n >= Number(fromBlock) && t.n <= Number(toBlock))
+          .map((t) => ({ data: t.data, blockNumber: '0x' + t.n.toString(16) }))
+        return Response.json({ jsonrpc: '2.0', id: 1, result })
       }
       return Response.json({ jsonrpc: '2.0', id: 1, result: '0x' + up.balanceAtomic.toString(16) })
     }),
@@ -605,7 +623,7 @@ describe('sweepCoinbaseFulfillments', () => {
   it('payin_seen + gate held by this order + funder transfer on-chain + Coinbase settled → paid, delivery reported, no alert, no pay', async () => {
     const { calls } = stubFetch({ coinbase: settledLink, rozo: payoutDone, funderTransfers: [500n, 1_000_000n] })
     const { env, kv } = makeEnv()
-    await acquireCoinbaseExecGate(env, PL, 'evt-lost-write', new Date(Date.now() - 2 * MIN), ROZO_ID)
+    await acquireCoinbaseExecGate(env, PL, 'evt-lost-write', new Date(Date.now() - GATE_AGO_MIN * MIN), ROZO_ID)
     seedRec(kv, { status: 'payin_seen', events: [{ kind: 'payment_payin_completed', at: ago(20) }] })
     await sweepCoinbaseFulfillments(env)
     const rec = readRec(kv)
@@ -639,7 +657,7 @@ describe('sweepCoinbaseFulfillments', () => {
     it(`payin_seen + Coinbase settled but ${name} → left alone`, async () => {
       const { calls } = stubFetch({ coinbase: settledLink, rozo: payoutDone, funderTransfers: transfers as any })
       const { env, kv } = makeEnv()
-      if (gate) await acquireCoinbaseExecGate(env, PL, gate.holder, new Date(Date.now() - ((gate as any).at ?? 2) * MIN), gate.order)
+      if (gate) await acquireCoinbaseExecGate(env, PL, gate.holder, new Date(Date.now() - ((gate as any).at ?? GATE_AGO_MIN) * MIN), gate.order)
       seedRec(kv, { status: 'payin_seen', events: [{ kind: 'payment_payin_completed', at: ago(20) }], ...extra })
       await sweepCoinbaseFulfillments(env)
       expect(readRec(kv).status).toBe('payin_seen')
@@ -648,6 +666,70 @@ describe('sweepCoinbaseFulfillments', () => {
       expect(calls.dingtalk).toHaveLength(0)
     })
   }
+
+  // 4de56fc1 (2026-11-29): v3 session, 0.2 s blocks, the shared funder paid
+  // another same-priced invoice minutes later. Coinbase `updatedAt` (capture
+  // time) bounds the window so only this order's transfer counts.
+  describe('adoption bounded by the v3 capture time', () => {
+    const v3Settled = (captureAgoSec: number) => ({
+      paymentSessionId: PL,
+      status: 'PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED',
+      amount: '1.00',
+      asset: 'USD',
+      updatedAt: new Date(Date.now() - captureAgoSec * 1000).toISOString(),
+    })
+    const gateSec = GATE_AGO_MIN * 60
+
+    async function run(coinbase: Record<string, unknown>, funderTransfers: Upstream['funderTransfers'], gateAgoSec = gateSec) {
+      const { calls } = stubFetch({ coinbase, rozo: payoutDone, funderTransfers })
+      const { env, kv } = makeEnv()
+      await acquireCoinbaseExecGate(env, PL, 'evt-lost-write', new Date(Date.now() - gateAgoSec * 1000), ROZO_ID)
+      seedRec(kv, { status: 'payin_seen', events: [{ kind: 'payment_payin_completed', at: ago(20) }] })
+      await sweepCoinbaseFulfillments(env)
+      return { calls, rec: readRec(kv) }
+    }
+
+    it('two same-amount transfers in 5 min, capture between them → paid (only the first counts)', async () => {
+      const { rec, calls } = await run(v3Settled(gateSec - 8), [
+        { amount: 1_000_000n, agoSec: gateSec - 4 },
+        { amount: 1_000_000n, agoSec: gateSec - 170 },
+      ])
+      expect(rec.status).toBe('paid')
+      expect(rec.events.at(-2)?.detail).toMatchObject({ capture_bounded: true })
+      expect(calls.delivered).toHaveLength(1)
+      expect(calls.pay).toBe(0)
+    })
+
+    it('two same-amount transfers both before capture + slack → left alone', async () => {
+      const { rec, calls } = await run(v3Settled(gateSec - 30), [
+        { amount: 1_000_000n, agoSec: gateSec - 4 },
+        { amount: 1_000_000n, agoSec: gateSec - 20 },
+      ])
+      expect(rec.status).toBe('payin_seen')
+      expect(calls.delivered).toHaveLength(0)
+      expect(calls.pay).toBe(0)
+    })
+
+    it('capture long before the gate (someone else paid) → no chain read, left alone', async () => {
+      const { rec, calls } = await run(v3Settled(gateSec + 600), [{ amount: 1_000_000n, agoSec: gateSec - 4 }])
+      expect(rec.status).toBe('payin_seen')
+      expect(calls.getLogs).toBe(0)
+    })
+
+    it('v1 link (no capture time) with two same-amount transfers in the window → left alone', async () => {
+      const { rec } = await run(settledLink, [
+        { amount: 1_000_000n, agoSec: gateSec - 4 },
+        { amount: 1_000_000n, agoSec: gateSec - 170 },
+      ])
+      expect(rec.status).toBe('payin_seen')
+    })
+
+    it('found hours after the gate on a 0.2 s chain → paid', async () => {
+      const g = 3 * 3600
+      const { rec } = await run(v3Settled(g - 8), [{ amount: 1_000_000n, agoSec: g - 4 }], g)
+      expect(rec.status).toBe('paid')
+    })
+  })
 
   it('delivery is marked reported only on HTTP 200; alerts once after 5 failures', async () => {
     const { up, calls } = stubFetch({
@@ -1059,10 +1141,11 @@ describe('sweep adoption reads the tier wallet (FUNDER_TIERS_ENABLED)', () => {
     it(name, async () => {
       stubFetch({ coinbase: settledLink, rozo: payoutDone, funderTransfers: [1_000_000n] })
       const { env, kv } = makeEnv(over)
-      await acquireCoinbaseExecGate(env, PL, 'evt-lost-write', new Date(Date.now() - 2 * MIN), ROZO_ID)
+      await acquireCoinbaseExecGate(env, PL, 'evt-lost-write', new Date(Date.now() - GATE_AGO_MIN * MIN), ROZO_ID)
       seedRec(kv, { status: 'payin_seen', events: [{ kind: 'payment_payin_completed', at: ago(20) }], ...rec })
       await sweepCoinbaseFulfillments(env)
-      expect(logFroms()).toEqual([want])
+      // One wallet queried (the window may span several log chunks).
+      expect([...new Set(logFroms())]).toEqual([want])
       expect(readRec(kv).status).toBe('paid')
     })
   }
@@ -1070,7 +1153,7 @@ describe('sweep adoption reads the tier wallet (FUNDER_TIERS_ENABLED)', () => {
   it('flag on, no wallet stored on the record (unknown payer): no chain read, left alone', async () => {
     stubFetch({ coinbase: settledLink, rozo: payoutDone, funderTransfers: [1_000_000n] })
     const { env, kv } = makeEnv(TIERS)
-    await acquireCoinbaseExecGate(env, PL, 'evt-lost-write', new Date(Date.now() - 2 * MIN), ROZO_ID)
+    await acquireCoinbaseExecGate(env, PL, 'evt-lost-write', new Date(Date.now() - GATE_AGO_MIN * MIN), ROZO_ID)
     seedRec(kv, { status: 'payin_seen', events: [{ kind: 'payment_payin_completed', at: ago(20) }] })
     await sweepCoinbaseFulfillments(env)
     expect(logFroms()).toEqual([])
