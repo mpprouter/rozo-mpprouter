@@ -38,7 +38,7 @@ import {
   normalizeCoinbasePayment,
 } from './invoice-provider'
 import { listLinkOrderRows, listOrderRows, readPaymentStatus } from './existing-order'
-import { celoSettlementGate, hasChain, isCeloChain, orderSourceChain } from './celo-finality'
+import { celoSettlementGate, finalityChainFor, hasChain, isOpbnbChain, orderSourceChain } from './celo-finality'
 import { lookupStripeSession } from './stripe-session-index'
 import { loadStripeRecordForStatus } from './stripe-fulfillment'
 
@@ -131,7 +131,12 @@ async function celoRefusalForOrders(
   if (orders.some((o) => !o || typeof o !== 'object' || (!hasChain(orderSourceChain(o)) && isLive(o)))) {
     return 'source chain unknown: a Rozo order for this invoice carries no source chain'
   }
-  const celoLive = orders.filter((o) => isCeloChain(orderSourceChain(o)) && isLive(o))
+  // opBNB (204, beta) is EXCLUDED from manual pay: any opBNB order on the
+  // invoice (live or not) refuses it; such cases go to manual handling.
+  if (orders.some((o) => isOpbnbChain(orderSourceChain(o)))) {
+    return 'opBNB-sourced invoice: manual pay is excluded for opBNB, handle by hand'
+  }
+  const celoLive = orders.filter((o) => finalityChainFor(orderSourceChain(o)) !== null && isLive(o))
   for (const order of celoLive) {
     const gate = await celoSettlementGate(env, { chainHints: [], order })
     if (gate.applies && !gate.ok) return gate.reason

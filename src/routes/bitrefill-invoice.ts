@@ -31,7 +31,7 @@ import {
 import { OPENROUTER_APP_ID } from './existing-order'
 import { casUpdate } from './stripe-atomic'
 import { claimInvoiceKey } from './invoice-claim'
-import { isCeloChain } from './celo-finality'
+import { isCeloChain, isOpbnbChain } from './celo-finality'
 import {
   BITREFILL_FEE_BPS,
   bitrefillMetadataBlock,
@@ -229,6 +229,9 @@ export async function handleBitrefillCreateInvoice(
   // for finality, longer than a 60-minute Bitrefill invoice can safely spare.
   if (isCeloChain(source.chainId)) {
     return fail(400, 'UNSUPPORTED_SOURCE', 'Celo is not available for Bitrefill invoices.')
+  }
+  if (isOpbnbChain(source.chainId)) {
+    return fail(400, 'UNSUPPORTED_SOURCE', 'opBNB is not available for Bitrefill invoices.')
   }
   if (isNativeSymbol(source.chainId, source.tokenSymbol) && Number(amount) > nativeMaxUsdFor(source.chainId, env.NATIVE_MAX_USD)) {
     return fail(400, 'AMOUNT_OUT_OF_RANGE', `Native coin payment is limited to $${nativeMaxUsdFor(source.chainId, env.NATIVE_MAX_USD)} per invoice. Pay with USDC/USDT instead.`)
@@ -624,6 +627,9 @@ export async function handleBitrefillFunderCreate(
   const source = src.resolved
   if (isCeloChain(source.chainId)) {
     return fail(400, 'UNSUPPORTED_SOURCE', 'Celo is not available for Bitrefill invoices.')
+  }
+  if (isOpbnbChain(source.chainId)) {
+    return fail(400, 'UNSUPPORTED_SOURCE', 'opBNB is not available for Bitrefill invoices.')
   }
   if (source.tokenSymbol === 'ZEC') {
     return fail(400, 'UNSUPPORTED_SOURCE', 'ZEC is not available for Bitrefill invoices.')

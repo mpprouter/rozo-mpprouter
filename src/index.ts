@@ -519,6 +519,15 @@ export interface Env {
   // CELO_SECOND_RPC_DEFAULT (same URL); a value on forno's host or not https
   // is refused, so every Celo-sourced order is then deferred (never paid).
   CELO_RPC_URL?: string
+  // opBNB (source chain 204, beta) fulfillment pause (routes/celo-finality.ts
+  // OPBNB_FINALITY). Fail-closed: only the exact value "off" lets a
+  // 204-sourced order pay; unset (the default, not in wrangler.toml) pauses.
+  OPBNB_FULFILLMENT_PAUSED?: string
+  // Second, independent opBNB RPC for the finality check (the first is
+  // opbnb-mainnet-rpc.bnbchain.org). Unset = OPBNB_SECOND_RPC_DEFAULT
+  // (opbnb-rpc.publicnode.com); a non-https value or the primary's host is
+  // refused, deferring every opBNB order.
+  OPBNB_RPC_URL?: string
 
   // DingTalk webhook token for operational alerts (low balance, etc.)
   // Set via: wrangler secret put DINGTALK_ACCESS_TOKEN

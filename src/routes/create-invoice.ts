@@ -83,6 +83,8 @@ import {
   withBetaSources,
   stableTokensFor,
   celoTokenAccepted,
+  OPBNB_MAX_USD,
+  OPBNB_USDT_BETA_KEY,
   zecShieldedAvailable,
   zecShieldedMaxUsd,
   ZEC_BLOCK_TARGET_SECONDS,
@@ -93,7 +95,7 @@ import {
   type ZecRailMode,
 } from './native-sources'
 import { normalizeContactEmail } from './contact-email'
-import { isCeloChain } from './celo-finality'
+import { isCeloChain, isOpbnbChain } from './celo-finality'
 import {
   attributionMetadata,
   buildOrderAttribution,
@@ -232,6 +234,10 @@ const TOKEN_ADDRS: Record<string, Partial<Record<SourceToken, string>>> = {
   // Arc: USDC through its ERC-20 view (6 decimals). Never the 18-decimal native
   // balance. Matches canonical-token.ts EVM_CHAIN_TOKENS['5042'].
   '5042': { USDC: '0x3600000000000000000000000000000000000000' },
+  // opBNB (204, beta, NOT BNB Smart Chain): Tether USDT on opBNB, 18
+  // decimals. Reachable only through BETA_STABLE_SOURCES "USDT@204" +
+  // `?beta=opbnb`.
+  '204': { USDT: '0x9e5AAC1Ba1a2e6aEd6b32689DFcF62A509Ca96f3' },
 }
 
 export interface ResolvedSource {
@@ -2231,14 +2237,15 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
   // reuse, or rotating a live order onto Celo). Unknown expiry fails closed.
   // Checked only, not handed to rozo-intents-api (no Celo-side re-check there).
   // The same check runs again on a reused order that pays from Celo (below).
-  const celoLinkLifeCheck = async () =>
+  // opBNB (beta) uses the same finality-driven minimum link life.
+  const celoLinkLifeCheck = async (label: string = 'Celo') =>
     checkZecLinkExpiry(
       testInvoiceCents !== null
         ? new Date(Date.now() + TEST_INVOICE_LINK_LIFE_MS).toISOString()
         : await linkExpiresAtPromise,
       Date.now(),
       CELO_MIN_LINK_LIFE_MS,
-      'Celo',
+      label,
     )
   // The check above only sees the REQUESTED source. An existing Celo order
   // handed back for a request of another coin (reuse with rotation refused,
@@ -2253,7 +2260,8 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
     row: any,
     rowSource: { chainId: string | null; tokenSymbol: string | null },
   ): Promise<Response | null> => {
-    if (!isCeloChain(rowSource.chainId)) return null
+    const rowIsOpbnb = isOpbnbChain(rowSource.chainId)
+    if (!isCeloChain(rowSource.chainId) && !rowIsOpbnb) return null
     const refuse = (status: number, code: string, message: string) =>
       json(status, {
         ok: false,
@@ -2264,6 +2272,22 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
         rozoPaymentId: row?.id ?? null,
         status: readPaymentStatus(row),
       })
+    // opBNB (beta): an existing 204 order is handed out only to a request
+    // that opened the beta key itself (NATIVE_SOURCES_BETA + ?beta=opbnb)
+    // and only for USDT; otherwise only id and status, never its address.
+    if (rowIsOpbnb) {
+      const sym = typeof rowSource.tokenSymbol === 'string' ? rowSource.tokenSymbol.trim().toUpperCase() : ''
+      if (sym !== 'USDT' || !nativeAllowed.has(OPBNB_USDT_BETA_KEY)) {
+        return refuse(
+          409,
+          'OPBNB_NOT_ENABLED',
+          'The unpaid order for this payment link pays from opBNB (not BNB Smart Chain), which is not available here. ' +
+            'Do not pay it; request another coin to switch the order.',
+        )
+      }
+      const check = await celoLinkLifeCheck('opBNB')
+      return check.ok ? null : refuse(400, 'MERCHANT_LINK_EXPIRES_TOO_SOON', check.message)
+    }
     if (!celoTokenAccepted(rowSource.tokenSymbol)) {
       return refuse(
         409,
@@ -2275,8 +2299,8 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
     const check = await celoLinkLifeCheck()
     return check.ok ? null : refuse(400, 'MERCHANT_LINK_EXPIRES_TOO_SOON', check.message)
   }
-  if (isCeloChain(source.chainId)) {
-    const check = await celoLinkLifeCheck()
+  if (isCeloChain(source.chainId) || isOpbnbChain(source.chainId)) {
+    const check = await celoLinkLifeCheck(isOpbnbChain(source.chainId) ? 'opBNB' : 'Celo')
     if (!check.ok) {
       return errorResponse(400, {
         code: 'MERCHANT_LINK_EXPIRES_TOO_SOON',
@@ -2373,6 +2397,16 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
     return errorResponse(400, {
       code: 'UNSUPPORTED_SOURCE',
       message: `On-chain BTC payment (Beta) needs at least $${btcMin} per invoice. Pay with USDC/USDT instead.`,
+      normalized_input: normalized,
+      link_id_detected,
+    })
+  }
+  // opBNB (beta) per-order cap on callerPays (fee included). Daily (2,000 USD
+  // per UTC day) and outstanding caps are enforced by rozo-intents-api.
+  if (isOpbnbChain(source.chainId) && !(Number(callerPays) <= OPBNB_MAX_USD)) {
+    return errorResponse(400, {
+      code: 'UNSUPPORTED_SOURCE',
+      message: `opBNB USDT payment (Beta) is limited to $${OPBNB_MAX_USD} per invoice. Pay with USDC/USDT on another chain.`,
       normalized_input: normalized,
       link_id_detected,
     })
@@ -3534,6 +3568,12 @@ export async function handleStripeCreateInvoice(
     return errorResponse(400, {
       code: 'UNSUPPORTED_SOURCE',
       message: 'Celo is not available for Stripe invoices. Pay with USDC/USDT on another chain.',
+    })
+  }
+  if (isOpbnbChain(source.chainId)) {
+    return errorResponse(400, {
+      code: 'UNSUPPORTED_SOURCE',
+      message: 'opBNB is not available for Stripe invoices. Pay with USDC/USDT on another chain.',
     })
   }
   // 1. Resolve the session (read-only).

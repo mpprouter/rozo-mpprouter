@@ -65,7 +65,20 @@ export function celoTokenAccepted(tokenSymbol: string | null | undefined): boole
  * STABLE_SOURCES; a stale "USDT@42220" / "USDC@42220" in NATIVE_SOURCES_BETA
  * is ignored, and `?beta=celo` is a harmless no-op.
  */
-export const BETA_STABLE_SOURCES: Readonly<Record<string, { chainId: string; token: 'USDC' | 'USDT'; param: string }>> = {}
+export const BETA_STABLE_SOURCES: Readonly<Record<string, { chainId: string; token: 'USDC' | 'USDT'; param: string }>> = {
+  // opBNB USDT (chain 204, 0x9e5A...96f3, 18 decimals). opBNB is NOT BNB
+  // Smart Chain (56). Opens only with "USDT@204" in NATIVE_SOURCES_BETA AND
+  // `?beta=opbnb`. Every 204-sourced settlement is gated by finality
+  // (celo-finality.ts OPBNB_FINALITY, OPBNB_FULFILLMENT_PAUSED unset = paused);
+  // per-order cap OPBNB_MAX_USD here, daily and outstanding caps in
+  // rozo-intents-api (opbnb_intake_enabled).
+  'USDT@204': { chainId: '204', token: 'USDT', param: 'opbnb' },
+}
+
+export const OPBNB_CHAIN = '204'
+export const OPBNB_USDT_BETA_KEY = 'USDT@204'
+/** Per-order cap for an opBNB-sourced invoice, USD, our fee included (callerPays <= cap). 2,000 USD per UTC day is enforced by rozo-intents-api. */
+export const OPBNB_MAX_USD = 500
 
 /** Stable tokens accepted on `chainId` for a request: STABLE_SOURCES plus any opened beta stable key. */
 export function stableTokensFor(chainId: string, allowed: ReadonlySet<string> = new Set()): readonly ('USDC' | 'USDT')[] | undefined {

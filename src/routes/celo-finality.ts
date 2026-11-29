@@ -47,14 +47,102 @@ const CELO_TOKEN_DECIMALS = 6
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 export const CELO_RPC_TIMEOUT_MS = 5_000
 
+// ── opBNB (source chain 204, beta) ──────────────────────────────────────────
+// opBNB is an OP Stack L2 settling on BNB Smart Chain. It is NOT BNB Smart
+// Chain (56). Same rule as Celo: before ANY funder payment for a 204-sourced
+// order, the payin must be a successful Transfer of the real opBNB USDT
+// contract to the order's receive address for at least the order amount, in a
+// block at or below `finalized` with the same hash on two independent RPCs.
+// opBNB USDT has 18 decimals (not 6): amounts are compared in integer raw
+// units only. Pause switch OPBNB_FULFILLMENT_PAUSED: only the exact value
+// "off" lets a 204 order pay; missing (the default) pauses every path.
+export const OPBNB_CHAIN_ID = '204'
+export const OPBNB_PRIMARY_RPC = 'https://opbnb-mainnet-rpc.bnbchain.org'
+// Second, independent operator (Allnodes publicnode), overridable with
+// OPBNB_RPC_URL; must be https and on another host than the primary.
+export const OPBNB_SECOND_RPC_DEFAULT = 'https://opbnb-rpc.publicnode.com'
+/** The only opBNB source token: Tether USDT on opBNB, 18 decimals. Lowercase. */
+export const OPBNB_USDT = '0x9e5aac1ba1a2e6aed6b32689dfcf62a509ca96f3'
+export const OPBNB_TOKEN_DECIMALS = 18
+
 export interface CeloGateEnv {
   CELO_FULFILLMENT_PAUSED?: string
   CELO_RPC_URL?: string
+  OPBNB_FULFILLMENT_PAUSED?: string
+  OPBNB_RPC_URL?: string
 }
 
 /** Fail closed: only the exact value "off" means not paused. */
 export function celoFulfillmentPaused(env: CeloGateEnv): boolean {
   return env.CELO_FULFILLMENT_PAUSED !== 'off'
+}
+
+/** Fail closed: only the exact value "off" means not paused (unset = paused). */
+export function opbnbFulfillmentPaused(env: CeloGateEnv): boolean {
+  return env.OPBNB_FULFILLMENT_PAUSED !== 'off'
+}
+
+/** Per-chain parameters of the finality gate. */
+export interface FinalityChain {
+  name: string
+  chainId: string
+  primaryRpc: string
+  secondRpc(env: CeloGateEnv): string
+  secondRpcEnvName: string
+  tokens: Readonly<Record<string, string>>
+  decimals: number
+  paused(env: CeloGateEnv): boolean
+  pausedReason: string
+}
+
+export const CELO_FINALITY: FinalityChain = {
+  name: 'Celo',
+  chainId: CELO_CHAIN_ID,
+  primaryRpc: CELO_FORNO_RPC,
+  secondRpc: (env) => (typeof env.CELO_RPC_URL === 'string' ? env.CELO_RPC_URL.trim() : '') || CELO_SECOND_RPC_DEFAULT,
+  secondRpcEnvName: 'CELO_RPC_URL',
+  tokens: CELO_TOKENS,
+  decimals: CELO_TOKEN_DECIMALS,
+  paused: celoFulfillmentPaused,
+  pausedReason: 'celo_fulfillment_paused',
+}
+
+export const OPBNB_FINALITY: FinalityChain = {
+  name: 'opBNB',
+  chainId: OPBNB_CHAIN_ID,
+  primaryRpc: OPBNB_PRIMARY_RPC,
+  secondRpc: (env) => (typeof env.OPBNB_RPC_URL === 'string' ? env.OPBNB_RPC_URL.trim() : '') || OPBNB_SECOND_RPC_DEFAULT,
+  secondRpcEnvName: 'OPBNB_RPC_URL',
+  tokens: { USDT: OPBNB_USDT },
+  decimals: OPBNB_TOKEN_DECIMALS,
+  paused: opbnbFulfillmentPaused,
+  pausedReason: 'opbnb_fulfillment_paused',
+}
+
+function sameChainId(v: unknown, chainId: string, alias: string): boolean {
+  if (typeof v !== 'string' && typeof v !== 'number') return false
+  const s = String(v).trim().toLowerCase()
+  if (s === alias) return true
+  try {
+    const dec = /^(?:eip155:)?([0-9]+)$/.exec(s)
+    if (dec) return BigInt(dec[1]) === BigInt(chainId)
+    if (/^0x[0-9a-f]+$/.test(s)) return BigInt(s) === BigInt(chainId)
+  } catch {
+    return false
+  }
+  return false
+}
+
+/** True for any spelling of opBNB mainnet (204) a payload may carry. Never true for BSC (56). */
+export function isOpbnbChain(v: unknown): boolean {
+  return sameChainId(v, OPBNB_CHAIN_ID, 'opbnb')
+}
+
+/** The finality-gated chain a source chain id belongs to, or null. */
+export function finalityChainFor(v: unknown): FinalityChain | null {
+  if (isCeloChain(v)) return CELO_FINALITY
+  if (isOpbnbChain(v)) return OPBNB_FINALITY
+  return null
 }
 
 /** True for any spelling of Celo mainnet a payload may carry. */
@@ -84,7 +172,7 @@ export function isCeloChain(v: unknown): boolean {
 export function hasChain(v: unknown): boolean {
   if (typeof v !== 'string' && typeof v !== 'number') return false
   const s = String(v).trim().toLowerCase()
-  return /^(eip155:)?[0-9]+$/.test(s) || /^0x[0-9a-f]+$/.test(s) || s === 'lightning' || s === 'celo'
+  return /^(eip155:)?[0-9]+$/.test(s) || /^0x[0-9a-f]+$/.test(s) || s === 'lightning' || s === 'celo' || s === 'opbnb'
 }
 
 /** Source chain of a Rozo order row, in either spelling the API returns. */
@@ -144,25 +232,66 @@ export async function celoSettlementGate(
   if (!hasChain(orderSourceChain(order))) {
     return { applies: true, ok: false, reason: 'source chain unknown: Rozo order carries no source chain', alert: false }
   }
-  if (!isCeloChain(orderSourceChain(order))) {
-    // Authoritative non-Celo order. An event that says Celo for it is a
-    // disagreement worth a look; otherwise other chains pass unchanged.
+  const chain = finalityChainFor(orderSourceChain(order))
+  if (!chain) {
+    // Authoritative order on a chain without this gate (neither Celo nor
+    // opBNB). An event that names a gated chain for it is a disagreement
+    // worth a look; otherwise other chains pass unchanged.
     if (input.chainHints.some(isCeloChain)) {
       return { applies: true, ok: false, reason: 'Rozo order source chain is not Celo but the event says Celo', alert: true }
     }
+    if (input.chainHints.some(isOpbnbChain)) {
+      return { applies: true, ok: false, reason: 'Rozo order source chain is not opBNB but the event says opBNB', alert: true }
+    }
     return { applies: false }
   }
-
-  if (celoFulfillmentPaused(env)) {
-    return { applies: true, ok: false, reason: 'celo_fulfillment_paused', alert: false }
+  // Event names the other gated chain than the order: disagreement.
+  if (input.chainHints.some((h) => { const c = finalityChainFor(h); return c !== null && c !== chain })) {
+    return { applies: true, ok: false, reason: `Rozo order source chain is ${chain.name} but the event names another chain`, alert: true }
   }
 
-  const terms = celoPayinTerms(order, input.eventTxHash ?? null)
+  if (chain.paused(env)) {
+    return { applies: true, ok: false, reason: chain.pausedReason, alert: false }
+  }
+
+  const terms = celoPayinTerms(order, input.eventTxHash ?? null, chain)
   if (!terms.ok) return { applies: true, ok: false, reason: terms.reason, alert: terms.alert }
 
-  const v = await verifyCeloPayinFinalized(env, terms, deps)
+  const v = await verifyCeloPayinFinalized(env, terms, deps, chain)
   if (!v.ok) return { applies: true, ok: false, reason: v.reason, alert: v.alert }
+  if (chain === OPBNB_FINALITY) {
+    const c = opbnbCreditingCheck(order, v.blockHash)
+    if (!c.ok) return { applies: true, ok: false, reason: c.reason, alert: c.alert }
+  }
   return { applies: true, ok: true, txHash: terms.txHash, blockNumber: v.blockNumber, blockHash: v.blockHash }
+}
+
+/**
+ * opBNB only: the Rozo order must say how rozo-intents credited the payin,
+ * so the router never pays for a payin intents credited from another block
+ * (reorg) or without consuming the opBNB quota. Required read-only fields:
+ *   source.creditedBlockHash : block hash recorded at crediting (0x + 64 hex)
+ *   source.quotaConsumed     : exactly true once the opBNB per-day /
+ *                              outstanding quota was consumed for this order
+ * Missing, malformed or different = no payment (fail closed). Until
+ * rozo-intents-api exposes these fields every 204 order is deferred.
+ */
+export function opbnbCreditingCheck(
+  order: any,
+  verifiedBlockHash: string,
+): { ok: true } | { ok: false; reason: string; alert: boolean } {
+  const src = order?.source ?? {}
+  const h = typeof src.creditedBlockHash === 'string' ? src.creditedBlockHash.trim().toLowerCase() : ''
+  if (!/^0x[0-9a-f]{64}$/.test(h)) {
+    return { ok: false, reason: 'opBNB order carries no credited block hash (rozo-intents field missing)', alert: false }
+  }
+  if (h !== verifiedBlockHash.toLowerCase()) {
+    return { ok: false, reason: 'opBNB credited block hash differs from the finalized payin block', alert: true }
+  }
+  if (src.quotaConsumed !== true) {
+    return { ok: false, reason: 'opBNB order quota not confirmed consumed (rozo-intents field missing or false)', alert: false }
+  }
+  return { ok: true }
 }
 
 export interface CeloPayinTerms {
@@ -180,6 +309,7 @@ const HEX_ADDR_RE = /^0x[0-9a-fA-F]{40}$/
 export function celoPayinTerms(
   order: any,
   eventTxHash: string | null,
+  chain: FinalityChain = CELO_FINALITY,
 ): CeloPayinTerms | { ok: false; reason: string; alert: boolean } {
   const source = order?.source ?? {}
   const orderTx = typeof source.txHash === 'string' && source.txHash ? source.txHash : null
@@ -193,11 +323,15 @@ export function celoPayinTerms(
   }
 
   const symbol: string = typeof source.tokenSymbol === 'string' ? source.tokenSymbol.trim().toUpperCase() : ''
-  const bySymbol = symbol === 'USDT' || symbol === 'USDC' ? CELO_TOKENS[symbol] : null
+  const bySymbol = Object.prototype.hasOwnProperty.call(chain.tokens, symbol) ? chain.tokens[symbol] : null
   const addr = typeof source.tokenAddress === 'string' ? source.tokenAddress.trim().toLowerCase() : ''
-  const allowed = new Set(Object.values(CELO_TOKENS))
+  const allowed = new Set(Object.values(chain.tokens))
   if (addr && !allowed.has(addr)) {
-    return { ok: false, reason: 'order source token is not Celo USDT or USDC', alert: true }
+    return {
+      ok: false,
+      reason: `order source token is not ${chain.name} ${Object.keys(chain.tokens).join(' or ')}`,
+      alert: true,
+    }
   }
   if (addr && bySymbol && addr !== bySymbol) {
     return { ok: false, reason: 'order source token address and symbol disagree', alert: true }
@@ -210,7 +344,7 @@ export function celoPayinTerms(
     .map((a) => a.trim().toLowerCase())
   if (receivers.length === 0) return { ok: false, reason: 'order receive address missing', alert: false }
 
-  const amountAtomic = parseTokenAtomic(source.amount, CELO_TOKEN_DECIMALS)
+  const amountAtomic = parseTokenAtomic(source.amount, chain.decimals)
   if (amountAtomic === null || amountAtomic <= 0n) {
     return { ok: false, reason: 'order source amount unreadable', alert: false }
   }
@@ -292,18 +426,30 @@ export async function verifyCeloPayinFinalized(
   env: CeloGateEnv,
   terms: CeloPayinTerms,
   deps: CeloGateDeps = {},
+  chain: FinalityChain = CELO_FINALITY,
+): Promise<{ ok: true; blockNumber: string; blockHash: string } | { ok: false; reason: string; alert: boolean }> {
+  const r = await verifyPayinFinalizedInner(env, terms, deps, chain)
+  // Reasons are worded for Celo below; relabel for any other gated chain.
+  if (!r.ok && chain !== CELO_FINALITY) return { ...r, reason: r.reason.replace(/\bCelo\b/g, chain.name) }
+  return r
+}
+
+async function verifyPayinFinalizedInner(
+  env: CeloGateEnv,
+  terms: CeloPayinTerms,
+  deps: CeloGateDeps,
+  chain: FinalityChain,
 ): Promise<{ ok: true; blockNumber: string; blockHash: string } | { ok: false; reason: string; alert: boolean }> {
   const f = deps.fetch ?? fetch
-  const configured = typeof env.CELO_RPC_URL === 'string' ? env.CELO_RPC_URL.trim() : ''
-  const second = configured || CELO_SECOND_RPC_DEFAULT
-  const h1 = hostOf(CELO_FORNO_RPC)
+  const second = chain.secondRpc(env)
+  const h1 = hostOf(chain.primaryRpc)
   const h2 = hostOf(second)
-  // A configured value that is not an https URL on another host than forno is
-  // refused outright (fail closed), never silently replaced by the default.
+  // A configured value that is not an https URL on another host than the
+  // primary is refused outright (fail closed), never silently replaced.
   if (!h2 || h2 === h1 || !second.toLowerCase().startsWith('https://')) {
-    return { ok: false, reason: 'CELO_RPC_URL is not an independent https RPC', alert: false }
+    return { ok: false, reason: `${chain.secondRpcEnvName} is not an independent https RPC`, alert: false }
   }
-  const urls = [CELO_FORNO_RPC, second]
+  const urls = [chain.primaryRpc, second]
 
   // 1. Receipt on both RPCs: success, same block, qualifying Transfer.
   let blockNumber: bigint | null = null
