@@ -475,6 +475,50 @@ describe('POST /coupon/redeem', () => {
     expect(calls.pay).toBe(1)
   })
 
+  it('Coinbase below-face tolerance: $10.61 code pays a $10.50 invoice, records the invoice amount', async () => {
+    const { env, upstream, calls, fetchMock } = makeEnv()
+    globalThis.fetch = fetchMock
+    const code = await issueCoupon(env, '10.61')
+    upstream.quoteBody = { invoice: { amount: '10.5' }, merchant: 'OpenRouter', linkId: 'pl_test123' }
+    const resp = await handleRedeemCoupon(redeemReq(code), env)
+    const body: any = await resp.json()
+    expect(body.status).toBe('redeemed')
+    expect(body.amountUsd).toBe('10.61')
+    expect(body.paidAmountUsd).toBe('10.5')
+    expect(calls.pay).toBe(1)
+    const ns = (env as any).ATOMIC_STORE
+    const stored = [...ns.instances.values()]
+      .flatMap((d: any) => [...d.store.values()].map((v: any) => String(v.value)))
+      .map((s: string) => { try { return JSON.parse(s) } catch { return null } })
+      .find((r: any) => r && r.code === code)
+    expect(stored.paidAmountAtomic).toBe('10500000')
+    expect(stored.status).toBe('redeemed')
+  })
+
+  it.each([
+    ['20', '19', 'redeemed'], // exactly $1.00 below
+    ['20', '18.99', 'AMOUNT_MISMATCH'], // $1.01 below
+    ['20', '20.01', 'AMOUNT_MISMATCH'], // above face
+  ])('Coinbase face %s, invoice %s → %s', async (face, invoice, expected) => {
+    const { env, upstream, calls, fetchMock } = makeEnv()
+    globalThis.fetch = fetchMock
+    const code = await issueCoupon(env, face)
+    upstream.quoteBody = { invoice: { amount: invoice }, merchant: 'OpenRouter', linkId: 'pl_test123' }
+    const body: any = await (await handleRedeemCoupon(redeemReq(code), env)).json()
+    if (expected === 'redeemed') {
+      expect(body.status).toBe('redeemed')
+      expect(body.paidAmountUsd).toBe(invoice)
+      expect(calls.pay).toBe(1)
+    } else {
+      expect(body.error).toBe(expected)
+      expect(body.minInvoiceAmountUsd).toBe('19')
+      expect(body.maxInvoiceAmountUsd).toBe('20')
+      expect(body.message).toContain('between $19 and $20')
+      expect(body.message).not.toMatch(/[–—]|exactly/)
+      expect(calls.pay).toBe(0)
+    }
+  })
+
   it('quote 409 → LINK_USED_OR_EXPIRED, coupon survives', async () => {
     const { env, upstream, calls, fetchMock } = makeEnv()
     globalThis.fetch = fetchMock
@@ -1071,10 +1115,16 @@ describe('POST /coupon/redeem — Stripe Crypto links', () => {
       .join('\n')
   }
 
-  it('amount policy: Coinbase exact only, Stripe OpenRouter-only with a tolerant window', () => {
+  it('amount policy: Coinbase [face - $1, face], Stripe with a tolerant window', () => {
     const face = 5_800_000n
     expect(couponAmountAccepted('coinbase', face, face, null)).toBe(true)
     expect(couponAmountAccepted('coinbase', 5_830_000n, face, OPENROUTER_STRIPE_ACCOUNT)).toBe(false)
+    expect(couponAmountAccepted('coinbase', 5_810_000n, face, null)).toBe(false) // above by 0.01
+    expect(couponAmountAccepted('coinbase', 5_690_000n, face, null)).toBe(true) // below by 0.11
+    expect(couponAmountAccepted('coinbase', 4_800_000n, face, null)).toBe(true) // below by 1.00
+    expect(couponAmountAccepted('coinbase', 4_790_000n, face, null)).toBe(false) // below by 1.01
+    expect(couponAmountAccepted('coinbase', 10_500_000n, 10_610_000n, null)).toBe(true) // incident
+    expect(couponAmountAccepted('coinbase', 0n, 500_000n, null)).toBe(false)
     expect(couponAmountAccepted('stripe_crypto', 5_830_000n, face, OPENROUTER_STRIPE_ACCOUNT)).toBe(true)
     expect(couponAmountAccepted('stripe_crypto', 4_800_000n, face, OPENROUTER_STRIPE_ACCOUNT)).toBe(true)
     expect(couponAmountAccepted('stripe_crypto', 5_950_000n, face, OPENROUTER_STRIPE_ACCOUNT)).toBe(true)

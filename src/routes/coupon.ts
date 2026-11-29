@@ -138,9 +138,13 @@ export const OPENROUTER_STRIPE_ACCOUNT = 'acct_1Mxuu2DhhPj8i4PA'
 // or ABOVE face by up to 27% of face plus $0.15 rounding slack, capped at
 // $3.00 (we absorb the difference). OpenRouter's Stripe checkout adds VAT by
 // the buyer's country (19% in Cyprus/Germany, up to 27% in Hungary), so a
-// $5.80 coupon arrives as a $6.90 invoice from Cyprus. Coinbase stays
-// exact-match only.
+// $5.80 coupon arrives as a $6.90 invoice from Cyprus.
+// Coinbase (founder 2026-11-29): the invoice may be up to $1.00 BELOW face
+// (OpenRouter only creates fixed invoices, e.g. $10.50 for 10 credits, so a
+// $10.61 code could never match exactly). Never above face. The invoice amount
+// is paid and the code is consumed; the difference is not refunded or kept.
 const STRIPE_TOLERANCE_BELOW_ATOMIC = 1_000_000n // $1.00
+export const COINBASE_TOLERANCE_BELOW_ATOMIC = 1_000_000n // $1.00
 const STRIPE_TOLERANCE_ABOVE_ROUNDING_ATOMIC = 150_000n // $0.15
 const STRIPE_TOLERANCE_ABOVE_VAT_PERCENT = 27n
 const STRIPE_TOLERANCE_ABOVE_CAP_ATOMIC = 3_000_000n // $3.00
@@ -156,7 +160,9 @@ const STRIPE_MIN_VALIDITY_MS = 5 * 60 * 1000
 const STRIPE_SESSION_ID_RE = /^cpis_[A-Za-z0-9_]+$/
 
 /**
- * Amount policy. Coinbase: exact match only (unchanged). Stripe Crypto: any
+ * Amount policy. Coinbase: invoice within [face - $1.00, face] (never above
+ * face; applies to make-whole codes too, whose binding to one invoice id is
+ * enforced before this check). Stripe Crypto: any
  * merchant (the payment stays locked to the quoted account), and the invoice
  * must fall within [face - $1.00, face + min(27% of face + $0.15, $3.00)].
  * The caller always pays the
@@ -175,13 +181,24 @@ export function couponAmountAccepted(
     // merchant account is still required and pay-invoice is locked to it.
     if (!merchantAccount) return false
   } else {
-    return invoiceAtomic === faceAtomic
+    return invoiceAtomic <= faceAtomic && faceAtomic - invoiceAtomic <= COINBASE_TOLERANCE_BELOW_ATOMIC
   }
   if (invoiceAtomic === faceAtomic) return true
   return (
     invoiceAtomic >= faceAtomic - STRIPE_TOLERANCE_BELOW_ATOMIC &&
     invoiceAtomic <= faceAtomic + stripeToleranceAboveAtomic(faceAtomic)
   )
+}
+
+/** Inclusive invoice range couponAmountAccepted allows, for customer copy. */
+export function couponAcceptedRangeAtomic(
+  provider: InvoiceProvider,
+  faceAtomic: bigint,
+): { min: bigint; max: bigint } {
+  const below = provider === 'stripe_crypto' ? STRIPE_TOLERANCE_BELOW_ATOMIC : COINBASE_TOLERANCE_BELOW_ATOMIC
+  const min = faceAtomic - below > 0n ? faceAtomic - below : 1n
+  const max = provider === 'stripe_crypto' ? faceAtomic + stripeToleranceAboveAtomic(faceAtomic) : faceAtomic
+  return { min, max }
 }
 
 async function sha256Hex(input: string): Promise<string> {
@@ -1609,12 +1626,17 @@ export async function handleRedeemCoupon(request: Request, env: Env): Promise<Re
     await rollbackToIssued(
       `amount mismatch: invoice ${invoiceAtomic} != face ${faceAtomic}`,
     )
+    const range = couponAcceptedRangeAtomic(provider, faceAtomic)
+    const minUsd = formatUsdc(range.min)
+    const maxUsd = formatUsdc(range.max)
     return done(
       json(400, {
         error: 'AMOUNT_MISMATCH',
-        message: `This coupon is for exactly $${rec.amountUsd}, but the payment link is for $${formatUsdc(invoiceAtomic)}. Create a payment link for exactly $${rec.amountUsd} — your coupon is still valid.`,
+        message: `This coupon is worth $${rec.amountUsd}, but the payment link is for $${formatUsdc(invoiceAtomic)}. The payment link must be between $${minUsd} and $${maxUsd}. Create a new payment link in that range and try again. Your coupon is still valid.`,
         couponAmountUsd: rec.amountUsd,
         invoiceAmountUsd: formatUsdc(invoiceAtomic),
+        minInvoiceAmountUsd: minUsd,
+        maxInvoiceAmountUsd: maxUsd,
       }),
       'failure',
       'amount_mismatch',
