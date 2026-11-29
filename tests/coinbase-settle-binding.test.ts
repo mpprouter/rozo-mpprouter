@@ -165,14 +165,26 @@ async function handleFast(req: Request, env: Env): Promise<Response> {
 
 // Advances faked timers until `p` settles (the handler awaits real crypto and
 // fetch stubs between timers, so a single runAllTimers is not enough).
+// The loop is bounded by real wall-clock time, not an iteration count: real
+// WebCrypto work runs off the event loop and can take an unpredictable number
+// of macrotask turns on a loaded CI runner. An iteration cap that expired
+// early left `p` waiting on a faked timer nobody advanced (5 s test timeout).
 async function drive<T>(p: Promise<T>): Promise<T> {
   let done = false
   p.then(() => (done = true), () => (done = true))
-  for (let i = 0; i < 200 && !done; i++) {
+  const deadline = Date.now() + 4_000
+  while (!done && Date.now() < deadline) {
     await new Promise((r) => setImmediate(r))
     await vi.advanceTimersByTimeAsync(1_000)
   }
   return p
+}
+
+// Yields macrotask turns until `cond` holds or a real-time deadline passes
+// (Date is not faked here; only setTimeout/clearTimeout are).
+async function until(cond: () => boolean, ms = 4_000): Promise<void> {
+  const deadline = Date.now() + ms
+  while (!cond() && Date.now() < deadline) await new Promise((r) => setImmediate(r))
 }
 
 function rec(kv: ReturnType<typeof makeKv>): FulfillmentRecord {
@@ -288,7 +300,7 @@ describe('Coinbase settle: order binding', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       const p = handleRozoWebhook(await signed(event()), env)
-      for (let i = 0; i < 50 && calls.orderGet < 1; i++) await new Promise((r) => setImmediate(r))
+      await until(() => calls.orderGet >= 1)
       expect(calls.orderGet).toBe(1)
       up.order = boundRozoOrder(ROZO_ID, PL)
       await drive(p)
