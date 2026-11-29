@@ -1927,4 +1927,80 @@ describe('capacity reserved at creation (design 20261129 §5.1)', () => {
     expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
     expect((await readBitrefillCapacityRecord(env, PL))?.s).toBe('held')
   })
+
+  it('concurrent creates for one invoice with different amounts: the first binding wins, the hold is never shrunk', async () => {
+    const { env } = makeEnv()
+    const [a, b] = await Promise.all([
+      reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40)),
+      reserveBitrefillCapacityAtCreate(env, PL, 10_000_000n, inMinutes(40)),
+    ])
+    expect([a, b].sort()).toEqual(['conflict', 'ok'])
+    const winner = a === 'ok' ? 204_000_000n : 10_000_000n
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(winner)
+    expect((await readBitrefillCapacityRecord(env, PL))?.a).toBe(winner.toString())
+    // Sequential: a later attempt with another amount is refused, the same amount shares the binding.
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, winner === 204_000_000n ? 10_000_000n : 204_000_000n, inMinutes(40))).toBe('conflict')
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, winner, inMinutes(40))).toBe('ok')
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(winner)
+  })
+
+  it('create handler answers 409 INVOICE_CLAIMED with no order when the invoice is bound to another amount', async () => {
+    const { env } = makeEnv()
+    await reserveBitrefillCapacityAtCreate(env, PL, 10_000_000n, inMinutes(40))
+    const state = { posts: 0 }
+    createFetch(state)
+    const { status, json } = await create(env)
+    expect(status).toBe(409)
+    expect(json.error).toBe('INVOICE_CLAIMED')
+    expect(state.posts).toBe(0)
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(10_000_000n)
+  })
+
+  it('consume refuses when the hold does not match the order amount: nothing paid, manual review, alert', async () => {
+    const { env, kv } = makeEnv()
+    await reserveBitrefillCapacityAtCreate(env, PL, 10_000_000n, inMinutes(40))
+    const { calls } = stub({ order: await frozenOrder() })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(0)
+    expect(rec(kv).status).toBe('manual_review')
+    expect(rec(kv).events.some((e: any) => e.kind === 'capacity_mismatch')).toBe(true)
+    expect(calls.alerts.some((t) => t.includes('capacity hold does not match'))).toBe(true)
+    expect(await ledger.readBitrefillDailyConsumed(env, new Date(), PL)).toBe(false)
+    // Ledger-level guard too: a hold of another amount is never consumed.
+    expect(await ledger.consumeBitrefillDaily(env, new Date(), PL, 204_000_000n)).toBe('mismatch')
+  })
+
+  it('sweep: fulfilled records do not use the lookup budget, and a rotating cursor reaches every unpaid record', async () => {
+    const { env } = makeEnv()
+    const past = new Date(Date.now() - 60 * 60_000).toISOString()
+    const later = Date.now() + 60 * 60_000
+    const fulfilled = new Set<string>()
+    // 30 paid orders sorted first, then 30 unpaid ones.
+    for (let i = 0; i < 30; i++) {
+      const p = `bitrefill_a${String(i).padStart(3, '0')}`
+      fulfilled.add(p)
+      await reserveBitrefillCapacityAtCreate(env, p, 1_000_000n, past)
+    }
+    const unpaid: string[] = []
+    for (let i = 0; i < 30; i++) {
+      const p = `bitrefill_b${String(i).padStart(3, '0')}`
+      unpaid.push(p)
+      await reserveBitrefillCapacityAtCreate(env, p, 1_000_000n, past)
+    }
+    const looked: string[] = []
+    const deps = {
+      hasFulfillment: async (p: string) => fulfilled.has(p),
+      // The first 25 unpaid orders stay unreleasable ('other'), so they keep
+      // their holds and would use the whole budget every run without a cursor.
+      orderState: async (p: string): Promise<CapacityOrderState> => (looked.push(p), unpaid.indexOf(p) < 25 ? 'other' : 'unpaid_expired'),
+    }
+    const r1 = await sweepBitrefillCapacity(env, later, deps)
+    expect(r1.released).toBe(0)
+    expect(looked).toEqual(unpaid.slice(0, 25))
+    const r2 = await sweepBitrefillCapacity(env, later, deps)
+    expect(r2.released).toBe(5)
+    for (const p of unpaid.slice(25)) expect(await readBitrefillDailyHold(env, new Date(), p)).toBeNull()
+    for (const p of unpaid.slice(0, 25)) expect(await readBitrefillDailyHold(env, new Date(), p)).toBe(1_000_000n)
+    for (const p of fulfilled) expect(await readBitrefillDailyHold(env, new Date(), p)).toBe(1_000_000n)
+  })
 })

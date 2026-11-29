@@ -551,6 +551,20 @@ export async function settleBitrefillFunderEvent(
   try {
     if (capacity) {
       const consumed = await consumeBitrefillCapacity(env, capacity, facts.amountAtomic)
+      if (consumed === 'mismatch') {
+        // The creation hold does not cover the amount to pay: never pay.
+        await releaseGate()
+        rec.status = 'manual_review'
+        rec.failureReason = 'bitrefill capacity hold does not match the order amount, nothing signed'
+        rec.events.push({ kind: 'capacity_mismatch', at: nowIso(), event_id: eventId, detail: { day: capacity.d, held: capacity.a, amount: facts.amountAtomic.toString() } })
+        await saveRecordGuarded(env, plId, rec)
+        await sendBitrefillAlert(env, [
+          '[MPP Router] 🚨 Bitrefill invoice REFUSED: capacity hold does not match the order amount',
+          `Invoice: ${plId} (order ${fmt(facts.amountAtomic)} USDC, hold ${fmt(capacity.a)} USDC, day ${capacity.d})`,
+          'Nothing was paid. Check the order and the daily ledger by hand before any manual payment.',
+        ])
+        return { ok: true, status: 'manual_review', plId, reason: 'capacity_mismatch' }
+      }
       reservation = consumed === null ? null : 'ok'
       if (consumed !== null) {
         rec.events.push({ kind: 'capacity_consumed', at: nowIso(), event_id: eventId, detail: { day: capacity.d, result: consumed } })

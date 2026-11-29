@@ -33,6 +33,8 @@ import {
 } from './stripe-fulfillment'
 
 export const BITREFILL_CAPACITY_PREFIX = 'bitrefill-capacity:v1:'
+/** Sweep cursor (last plId that used the lookup budget). Outside the record prefix. */
+export const BITREFILL_CAPACITY_CURSOR_KEY = 'bitrefill-capacity-cursor:v1'
 /** Grace after the order expiry before an unpaid hold may be released. */
 export const BITREFILL_CAPACITY_RELEASE_GRACE_MS = 30 * 60 * 1000
 /** Records whose day is older than this are deleted (fulfillment KV lives 7 days). */
@@ -101,40 +103,37 @@ export async function reserveBitrefillCapacityAtCreate(
   amountAtomic: bigint,
   expiresAtIso: string,
   now: Date = new Date(),
-): Promise<'ok' | 'full'> {
+): Promise<'ok' | 'full' | 'conflict'> {
   const today = utcDay(now)
   const key = bitrefillCapacityKey(plId)
-  const prior = parseCapacityRecord((await casRead(env, key)).value)
-  if (prior && prior.d !== today) {
-    // An earlier attempt for this invoice held another day and no order was
-    // found by the caller's duplicate lookup. Give that hold back unless it
-    // was consumed (then an order was paid: refuse to open another one).
-    const r = await releaseUnconsumedBitrefillDaily(env, capacityDayDate(prior.d), plId)
-    if (r === 'consumed') throw new Error('bitrefill capacity: an earlier hold for this invoice was consumed')
-  }
   const record: BitrefillCapacityRecord = { v: 1, p: plId, d: today, a: amountAtomic.toString(), e: expiresAtIso, s: 'held' }
-  const serialized = JSON.stringify(record)
-  // Record first: a hold never exists without a record naming its day.
-  await casUpdate<true>(env, key, () => ({ op: 'set', value: serialized, result: true }))
-  try {
-    // A hold from an earlier attempt today with another amount is replaced.
-    const existing = await readBitrefillDailyHold(env, now, plId)
-    if (existing !== null && existing !== amountAtomic) {
-      const r = await releaseUnconsumedBitrefillDaily(env, now, plId)
-      if (r === 'consumed') throw new Error('bitrefill capacity: an earlier hold for this invoice was consumed')
-    }
-    const res = await reserveBitrefillDaily(env, now, plId, amountAtomic)
-    if (res === null) {
-      await casDeleteIfValue(env, key, serialized).catch(() => false)
-      return 'full'
-    }
-    return 'ok'
-  } catch (err) {
-    // The hold may or may not have committed: give back exactly this
-    // invoice's unconsumed hold for today (no-op if none).
-    await releaseUnconsumedBitrefillDaily(env, now, plId).catch(() => 'none')
-    throw err
+  const fresh = JSON.stringify(record)
+  // Claim + amount binding in ONE CAS on the per-invoice record: create it if
+  // absent (or replace a 'released' one); a 'held' record is never replaced.
+  // A held record for the same day and amount is a concurrent or retried
+  // attempt for the same invoice and shares that binding; any other held
+  // record (other amount, other day) = 'conflict' (the sweep frees a stale one
+  // after its expiry). Record first: a hold never exists without a record
+  // naming its day and amount.
+  const bound = await casUpdate<{ ok: true; value: string } | { ok: false }>(env, key, (raw) => {
+    const cur = parseCapacityRecord(raw)
+    if (!cur || cur.s === 'released') return { op: 'set', value: fresh, result: { ok: true, value: fresh } }
+    if (cur.d === today && cur.a === record.a) return { op: 'noop', result: { ok: true, value: raw as string } }
+    return { op: 'noop', result: { ok: false } }
+  })
+  if (!bound.ok) return 'conflict'
+  // A throw from here leaves the record held (never releases a hold another
+  // attempt may share); the sweep releases it if no order was created.
+  const res = await reserveBitrefillDaily(env, now, plId, amountAtomic)
+  if (res === null) {
+    await casDeleteIfValue(env, key, bound.value).catch(() => false)
+    return 'full'
   }
+  if (res === 'replay') {
+    const held = await readBitrefillDailyHold(env, now, plId)
+    if (held !== amountAtomic) return 'conflict'
+  }
+  return 'ok'
 }
 
 /**
@@ -160,7 +159,9 @@ export async function consumeBitrefillCapacity(
   env: Env,
   rec: BitrefillCapacityRecord,
   amountAtomic: bigint,
-): Promise<'consumed' | 'replay' | 'reserved_consumed' | null> {
+): Promise<'consumed' | 'replay' | 'reserved_consumed' | 'mismatch' | null> {
+  // The amount bound at creation must equal the order's frozen amount.
+  if (rec.a !== amountAtomic.toString()) return 'mismatch'
   return consumeBitrefillDaily(env, capacityDayDate(rec.d), rec.p, amountAtomic)
 }
 
@@ -182,15 +183,24 @@ export async function sweepBitrefillCapacity(
   let released = 0
   let deleted = 0
   let lookups = 0
-  const values = await casScan(env, BITREFILL_CAPACITY_PREFIX)
-  for (const raw of values) {
-    let rec: BitrefillCapacityRecord | null
+  const parsed: Array<{ raw: string; rec: BitrefillCapacityRecord }> = []
+  for (const raw of await casScan(env, BITREFILL_CAPACITY_PREFIX)) {
     try {
-      rec = parseCapacityRecord(raw)
+      const rec = parseCapacityRecord(raw)
+      if (rec) parsed.push({ raw, rec })
     } catch {
-      continue
+      // malformed: skipped
     }
-    if (!rec) continue
+  }
+  // Rotating cursor: continue after the last record that used the lookup
+  // budget, wrapping around, so no record is starved by earlier ones.
+  parsed.sort((x, y) => (x.rec.p < y.rec.p ? -1 : x.rec.p > y.rec.p ? 1 : 0))
+  const cursor = (await casRead(env, BITREFILL_CAPACITY_CURSOR_KEY)).value ?? ''
+  const start = parsed.findIndex((x) => x.rec.p > cursor)
+  const ordered = start <= 0 ? parsed : [...parsed.slice(start), ...parsed.slice(0, start)]
+  let nextCursor = ''
+  let lastLooked = ''
+  for (const { raw, rec } of ordered) {
     const key = bitrefillCapacityKey(rec.p)
     const dayMs = Date.parse(`${rec.d}T00:00:00.000Z`)
     if (Number.isFinite(dayMs) && now - dayMs > BITREFILL_CAPACITY_RECORD_MAX_AGE_MS) {
@@ -200,11 +210,16 @@ export async function sweepBitrefillCapacity(
     if (rec.s !== 'held') continue
     const exp = Date.parse(rec.e)
     if (!Number.isFinite(exp) || now < exp + BITREFILL_CAPACITY_RELEASE_GRACE_MS) continue
-    if (lookups >= BITREFILL_CAPACITY_SWEEP_MAX_LOOKUPS) break
-    lookups++
     try {
-      // Any webhook (payin, payout, ...) = money may have moved: never release.
+      // Any webhook (payin, payout, ...) = money may have moved: never
+      // release. Cheap KV read, does not use the intents lookup budget.
       if (await deps.hasFulfillment(rec.p)) continue
+      if (lookups >= BITREFILL_CAPACITY_SWEEP_MAX_LOOKUPS) {
+        nextCursor = lastLooked
+        break
+      }
+      lookups++
+      lastLooked = rec.p
       const state = await deps.orderState(rec.p)
       if (state !== 'missing' && state !== 'unpaid_expired') continue
       const r = await releaseUnconsumedBitrefillDaily(env, capacityDayDate(rec.d), rec.p)
@@ -217,6 +232,10 @@ export async function sweepBitrefillCapacity(
     } catch (err) {
       console.warn(`[bitrefill-capacity] ${rec.p} release error (non-fatal): ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+  // '' after a full pass: the next run starts from the beginning.
+  if (nextCursor !== cursor) {
+    await casUpdate<true>(env, BITREFILL_CAPACITY_CURSOR_KEY, () => ({ op: 'set', value: nextCursor, result: true })).catch(() => true)
   }
   return { released, deleted }
 }

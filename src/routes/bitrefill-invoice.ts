@@ -718,6 +718,9 @@ export async function handleBitrefillFunderCreate(
     if (cap === 'full') {
       return fail(409, 'BITREFILL_CAPACITY', 'Bitrefill payments have reached today\'s limit. Try again after 00:00 UTC.')
     }
+    if (cap === 'conflict') {
+      return fail(409, 'INVOICE_CLAIMED', 'A payment for this Bitrefill invoice is already being created with different details. Do not pay; retry later.', { invoiceId })
+    }
   } catch {
     return fail(503, 'RETRY_LATER', 'Could not reserve capacity for this Bitrefill invoice. Retry shortly; do not pay yet.')
   }

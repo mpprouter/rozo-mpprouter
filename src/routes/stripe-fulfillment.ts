@@ -587,6 +587,8 @@ export async function releaseBitrefillDaily(env: Env, now: Date, plId: string): 
  *   'replay'            = already consumed (a replayed settlement);
  *   'reserved_consumed' = the hold was gone (released), re-reserved on `day`
  *                         within the cap and consumed in the same CAS;
+ *   'mismatch'          = the hold is for another amount: nothing changes,
+ *                         the caller must not pay;
  *   null                = the hold was gone and `day` has no room.
  * Never touches any other day's ledger.
  */
@@ -595,11 +597,13 @@ export async function consumeBitrefillDaily(
   day: Date,
   plId: string,
   deltaAtomic: bigint,
-): Promise<'consumed' | 'replay' | 'reserved_consumed' | null> {
+): Promise<'consumed' | 'replay' | 'reserved_consumed' | 'mismatch' | null> {
   const cap = bitrefillDailyCapAtomic(env)
-  return casUpdate<'consumed' | 'replay' | 'reserved_consumed' | null>(env, dailySpentKey(day, 'bitrefill'), (raw) => {
+  return casUpdate<'consumed' | 'replay' | 'reserved_consumed' | 'mismatch' | null>(env, dailySpentKey(day, 'bitrefill'), (raw) => {
     const l = parseBitrefillLedger(raw)
     if (l.holds[plId] !== undefined) {
+      // The hold must cover exactly the amount about to be paid.
+      if (BigInt(l.holds[plId]) !== deltaAtomic) return { op: 'noop', result: 'mismatch' }
       if (l.consumed[plId]) return { op: 'noop', result: 'replay' }
       l.consumed[plId] = '1'
       return { op: 'set', value: serializeBitrefillLedger(l), result: 'consumed' }
