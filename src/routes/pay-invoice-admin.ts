@@ -38,7 +38,7 @@ import {
   normalizeCoinbasePayment,
 } from './invoice-provider'
 import { listLinkOrderRows, listOrderRows, readPaymentStatus } from './existing-order'
-import { celoSettlementGate, hasChain, isCeloChain, orderSourceChain } from './celo-finality'
+import { celoSettlementGate, finalityChainFor, hasChain, orderSourceChain } from './celo-finality'
 import { lookupStripeSession } from './stripe-session-index'
 import { loadStripeRecordForStatus } from './stripe-fulfillment'
 
@@ -131,7 +131,8 @@ async function celoRefusalForOrders(
   if (orders.some((o) => !o || typeof o !== 'object' || (!hasChain(orderSourceChain(o)) && isLive(o)))) {
     return 'source chain unknown: a Rozo order for this invoice carries no source chain'
   }
-  const celoLive = orders.filter((o) => isCeloChain(orderSourceChain(o)) && isLive(o))
+  // Celo and opBNB (204) orders both carry the finality gate.
+  const celoLive = orders.filter((o) => finalityChainFor(orderSourceChain(o)) !== null && isLive(o))
   for (const order of celoLive) {
     const gate = await celoSettlementGate(env, { chainHints: [], order })
     if (gate.applies && !gate.ok) return gate.reason
