@@ -29,8 +29,16 @@ import { acquireCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exe
 import { checkoutDeliveryPaused } from './checkout-control'
 import { OPENROUTER_APP_ID, readPaymentStatus } from './existing-order'
 import { bitrefillDailyCapAtomic, releaseBitrefillDaily, reserveBitrefillDaily } from './stripe-fulfillment'
+import {
+  type BitrefillCapacityRecord,
+  type CapacityOrderState,
+  capacityDayDate,
+  consumeBitrefillCapacity,
+  readBitrefillCapacityRecord,
+  sweepBitrefillCapacity,
+} from './bitrefill-capacity'
 import { computeServiceFeeAtomic, parseUsdcAtomic } from './checkout-web-pricing'
-import { BITREFILL_MAX_USDC, BITREFILL_ORDER_PREFIX, bitrefillInvoiceAllowed, isBitrefillOrderId } from './bitrefill-invoice'
+import { BITREFILL_MAX_USDC, BITREFILL_ORDER_PREFIX, bitrefillInvoiceAllowed, isBitrefillOrderId, lookupOrder } from './bitrefill-invoice'
 import {
   BITREFILL_FEE_BPS,
   bitrefillNonce,
@@ -521,16 +529,45 @@ export async function settleBitrefillFunderEvent(
   // Taken only while the gate is held. The reservation is held under this
   // invoice (stripe-fulfillment.ts reserveBitrefillDaily): idempotent per
   // invoice and day, and a release removes exactly what this invoice holds.
-  const spendDay = new Date()
+  //
+  // Orders created with capacity reserved at creation (bitrefill-capacity.ts)
+  // consume THEIR OWN hold on the creation day, never the settlement day, and
+  // that hold is never released here (the payer has paid in). Orders without
+  // a capacity record (created before that release) reserve at settle as
+  // before.
+  let capacity: BitrefillCapacityRecord | null
+  try {
+    capacity = await readBitrefillCapacityRecord(env, plId)
+  } catch {
+    await releaseGate()
+    rec.events.push({ kind: 'daily_cap_unavailable', at: nowIso(), event_id: eventId, detail: { capacity_record: 'unreadable' } })
+    await saveRecordGuarded(env, plId, rec)
+    await forgetWebhookEvent(env, eventId)
+    return { ok: true, deferred: 'daily_cap_unavailable', plId }
+  }
+  const preReserved = capacity !== null
+  const spendDay = capacity ? capacityDayDate(capacity.d) : new Date()
   let reservation: 'ok' | 'replay' | null
   try {
-    reservation = await reserveBitrefillDaily(env, spendDay, plId, facts.amountAtomic)
+    if (capacity) {
+      const consumed = await consumeBitrefillCapacity(env, capacity, facts.amountAtomic)
+      reservation = consumed === null ? null : 'ok'
+      if (consumed !== null) {
+        rec.events.push({ kind: 'capacity_consumed', at: nowIso(), event_id: eventId, detail: { day: capacity.d, result: consumed } })
+      }
+    } else {
+      reservation = await reserveBitrefillDaily(env, spendDay, plId, facts.amountAtomic)
+    }
   } catch {
-    // The CAS may or may not have committed. Release exactly this invoice's
-    // hold (no-op if it did not commit). If that release fails too, the hold
-    // stays attributable: the next attempt the same day answers 'replay'
-    // (no second increment) and any later refusal releases it.
-    const released = await releaseBitrefillDaily(env, spendDay, plId).then(() => true, () => false)
+    // The CAS may or may not have committed. Legacy: release exactly this
+    // invoice's hold (no-op if it did not commit). If that release fails too,
+    // the hold stays attributable: the next attempt the same day answers
+    // 'replay' (no second increment) and any later refusal releases it.
+    // Pre-reserved: nothing is released (the consume is idempotent; a replay
+    // answers 'replay').
+    const released = preReserved
+      ? true
+      : await releaseBitrefillDaily(env, spendDay, plId).then(() => true, () => false)
     await releaseGate()
     rec.events.push({
       kind: released ? 'daily_cap_unavailable' : 'daily_reservation_uncertain',
@@ -556,7 +593,8 @@ export async function settleBitrefillFunderEvent(
     ])
     return { ok: true, deferred: 'daily_cap_reached', plId }
   }
-  let reserved = true
+  // A pre-reserved hold is consumed: it is never released after payin.
+  let reserved = !preReserved
   const releaseReservation = async () => {
     if (!reserved) return
     reserved = false
@@ -1333,5 +1371,23 @@ export async function sweepBitrefillFulfillments(
   } catch (err) {
     console.warn(`[bitrefill-sweep] sweep error (non-fatal): ${err instanceof Error ? err.message : String(err)}`)
   }
+  // Creation-time capacity holds of unpaid, expired orders (bitrefill-capacity.ts).
+  try {
+    await sweepBitrefillCapacity(env, now, {
+      hasFulfillment: async (plId) => (await loadRecord(env, plId)) !== null,
+      orderState: (plId) => bitrefillCapacityOrderState(env, plId),
+    })
+  } catch (err) {
+    console.warn(`[bitrefill-sweep] capacity sweep error (non-fatal): ${err instanceof Error ? err.message : String(err)}`)
+  }
   return { scanned, acted }
+}
+
+/** Intents view of a funder-model order for the capacity release. Only an explicit answer releases. */
+export async function bitrefillCapacityOrderState(env: Env, plId: string): Promise<CapacityOrderState> {
+  if (!env.ROZO_INTENTS_API_KEY) return 'error'
+  const r = await lookupOrder(env, OPENROUTER_APP_ID, env.ROZO_INTENTS_API_KEY, plId)
+  if (r.state === 'missing') return 'missing'
+  if (r.state === 'error') return 'error'
+  return r.row?.status === 'payment_expired' ? 'unpaid_expired' : 'other'
 }

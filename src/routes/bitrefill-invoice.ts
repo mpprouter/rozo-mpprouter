@@ -32,6 +32,7 @@ import { OPENROUTER_APP_ID } from './existing-order'
 import { casUpdate } from './stripe-atomic'
 import { claimInvoiceKey } from './invoice-claim'
 import { isCeloChain } from './celo-finality'
+import { releaseBitrefillCapacityNoOrder, reserveBitrefillCapacityAtCreate } from './bitrefill-capacity'
 import {
   BITREFILL_FEE_BPS,
   bitrefillMetadataBlock,
@@ -449,7 +450,7 @@ const BASE_USDC_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
 type Lookup = { state: 'found'; row: any } | { state: 'missing' } | { state: 'error' }
 
-async function lookupOrder(env: Env, appId: string, apiKey: string | undefined, orderId: string): Promise<Lookup> {
+export async function lookupOrder(env: Env, appId: string, apiKey: string | undefined, orderId: string): Promise<Lookup> {
   try {
     const r = await fetch(
       `${intentsReadBase(env)}/payments/order/${encodeURIComponent(appId)}/${encodeURIComponent(orderId)}`,
@@ -709,6 +710,18 @@ export async function handleBitrefillFunderCreate(
   })
   const callerPays = formatUsdcAtomic(callerPaysAtomic)
 
+  // Capacity first (design 20261129 §5.1): hold the invoice amount on today's
+  // UTC ledger before any order or deposit address exists. Full = refuse;
+  // store error = refuse (fail closed). Settlement consumes this hold.
+  try {
+    const cap = await reserveBitrefillCapacityAtCreate(env, orderId, invoiceAtomic, expiresAtIso)
+    if (cap === 'full') {
+      return fail(409, 'BITREFILL_CAPACITY', 'Bitrefill payments have reached today\'s limit. Try again after 00:00 UTC.')
+    }
+  } catch {
+    return fail(503, 'RETRY_LATER', 'Could not reserve capacity for this Bitrefill invoice. Retry shortly; do not pay yet.')
+  }
+
   const intentsBody = {
     appId: OPENROUTER_APP_ID,
     orderId,
@@ -762,6 +775,12 @@ export async function handleBitrefillFunderCreate(
   }
   const text = await resp.text()
   if (!resp.ok) {
+    // A 4xx other than an orderId conflict means no order was created: give
+    // the capacity back now. 5xx / network = outcome unknown: keep the hold
+    // (the sweep releases it once intents shows no order or an expired one).
+    if (resp.status >= 400 && resp.status < 500 && !(resp.status === 409 && /orderIdConflict/i.test(text))) {
+      await releaseBitrefillCapacityNoOrder(env, orderId).catch(() => undefined)
+    }
     const rateLimited = relayUpstreamRateLimit(resp, text, { error: 'RATE_LIMITED' })
     if (rateLimited) return rateLimited
     if (resp.status === 409 && /orderIdConflict/i.test(text)) {

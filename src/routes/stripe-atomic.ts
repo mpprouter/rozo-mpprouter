@@ -111,6 +111,21 @@ export async function casCommit(env: Env, key: string, expectedVersion: number, 
   return commit.ok
 }
 
+/**
+ * Delete `key` only while it still holds exactly `expectedValue` (re-read and
+ * compared per attempt). true = deleted, false = the value changed or the key
+ * is gone.
+ */
+export async function casDeleteIfValue(env: Env, key: string, expectedValue: string): Promise<boolean> {
+  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+    const { value, version } = await casRead(env, key)
+    if (value !== expectedValue) return false
+    const commit = await doPost<CommitResponse>(env, '/commit', { key, expectedVersion: version, op: 'delete' })
+    if (commit.ok) return true
+  }
+  throw new Error(`stripe-atomic casDeleteIfValue exhausted ${MAX_CAS_RETRIES} retries for key ${key}`)
+}
+
 /** List every raw value under `prefix` in the DO (values only, no keys). */
 export async function casScan(env: Env, prefix: string): Promise<string[]> {
   const r = await doPost<{ values: string[] }>(env, '/scan', { prefix })
