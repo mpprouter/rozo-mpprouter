@@ -1829,6 +1829,26 @@ describe('capacity reserved at creation (design 20261129 §5.1)', () => {
     expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(200_000_000n)
   })
 
+  it('direct model (BITREFILL_FUNDER_SEND_ENABLED unset): creates with no capacity record, no hold, and a zero cap does not block', async () => {
+    const { env } = makeEnv({ BITREFILL_FUNDER_SEND_ENABLED: undefined, BITREFILL_SETTLE_DAILY_CAP_USD: '0' })
+    let created: any = null
+    vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (u.includes('/payments/order/')) return new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+      if (u.includes('/payment-api') && init?.method === 'POST') {
+        created = JSON.parse(String(init?.body ?? '{}'))
+        return new Response(JSON.stringify({ id: ROZO_ID, expiresAt: inMinutes(60), source: { chainId: '8453', amount: '204.5' } }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch)
+    const { status } = await create(env)
+    expect(status).toBe(200)
+    expect(created.appId).toBe('wallet_bitrefillpay')
+    expect(await readBitrefillCapacityRecord(env, PL)).toBeNull()
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBeNull()
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(0n)
+  })
+
   it('race: a full-day attempt never deletes the record a concurrent same-amount attempt holds capacity under', async () => {
     const { env } = makeEnv({ BITREFILL_SETTLE_DAILY_CAP_USD: '300' })
     await ledger.reserveBitrefillDaily(env, new Date(), 'bitrefill_other', 200_000_000n)
