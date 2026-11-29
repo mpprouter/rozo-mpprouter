@@ -519,6 +519,34 @@ describe('POST /coupon/redeem, make-whole coupons', () => {
     expect(calls.payIds).toEqual([PL])
   })
 
+  it('below-face tolerance: a $20.50 make-whole code pays its own $20 invoice', async () => {
+    const { env, calls } = setup()
+    const { body } = await issueMw(env, { amountUsd: '20.5' })
+    const r = (await (await handleRedeemCoupon(redeemReq(body.code), env)).json()) as any
+    expect(r.status).toBe('redeemed')
+    expect(r.paidAmountUsd).toBe('20')
+    expect(calls.payIds).toEqual([PL])
+  })
+
+  it('below-face tolerance never loosens the binding: other link still refused', async () => {
+    const { env, calls } = setup()
+    const { body } = await issueMw(env, { amountUsd: '20.5' })
+    const resp = await handleRedeemCoupon(
+      redeemReq(body.code, `https://payments.coinbase.com/payment-links/${OTHER_PL}`),
+      env,
+    )
+    expect(((await resp.json()) as any).error).toBe('INVALID_COUPON')
+    expect(calls.pay).toBe(0)
+  })
+
+  it('make-whole code below the $20 invoice is refused (invoice above face)', async () => {
+    const { env, calls } = setup()
+    const { body } = await issueMw(env, { amountUsd: '19.99' })
+    const resp = await handleRedeemCoupon(redeemReq(body.code), env)
+    expect(((await resp.json()) as any).error).toBe('AMOUNT_MISMATCH')
+    expect(calls.pay).toBe(0)
+  })
+
   it('refuses any other link with the uniform error, pays nothing', async () => {
     const { env, calls } = setup()
     const { body } = await issueMw(env)
