@@ -1814,7 +1814,7 @@ describe('capacity reserved at creation (design 20261129 §5.1)', () => {
     expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(204_000_000n)
   })
 
-  it('a full day refuses with BITREFILL_CAPACITY: no intents order, no deposit, no hold, no record', async () => {
+  it('a full day refuses with BITREFILL_CAPACITY: no intents order, no deposit, no hold; the record is left for the sweep', async () => {
     const { env } = makeEnv({ BITREFILL_SETTLE_DAILY_CAP_USD: '300' })
     await ledger.reserveBitrefillDaily(env, new Date(), 'bitrefill_other', 200_000_000n)
     const state = { posts: 0 }
@@ -1824,9 +1824,37 @@ describe('capacity reserved at creation (design 20261129 §5.1)', () => {
     expect(json.error).toBe('BITREFILL_CAPACITY')
     expect(json.source).toBeUndefined()
     expect(state.posts).toBe(0)
-    expect(await readBitrefillCapacityRecord(env, PL)).toBeNull()
+    expect((await readBitrefillCapacityRecord(env, PL))?.s).toBe('held')
     expect(await readBitrefillDailyHold(env, new Date(), PL)).toBeNull()
     expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(200_000_000n)
+  })
+
+  it('race: a full-day attempt never deletes the record a concurrent same-amount attempt holds capacity under', async () => {
+    const { env } = makeEnv({ BITREFILL_SETTLE_DAILY_CAP_USD: '300' })
+    await ledger.reserveBitrefillDaily(env, new Date(), 'bitrefill_other', 200_000_000n)
+    // Attempt B sees the day full (another invoice holds the room).
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))).toBe('full')
+    // Room frees up; attempt A (same amount) reserves under the same record.
+    await ledger.releaseBitrefillDaily(env, new Date(), 'bitrefill_other')
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))).toBe('ok')
+    // Interleave B's full answer again after A: the record stays.
+    await ledger.reserveBitrefillDaily(env, new Date(), 'bitrefill_other2', 96_000_000n)
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))).toBe('ok') // replay of A's hold
+    expect((await readBitrefillCapacityRecord(env, PL))).toMatchObject({ a: '204000000', s: 'held' })
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+  })
+
+  it('sweep cleanly retires a record whose ledger hold was never created (expired, unfulfilled, absent)', async () => {
+    const { env } = makeEnv({ BITREFILL_SETTLE_DAILY_CAP_USD: '0' })
+    const past = new Date(Date.now() - 60 * 60_000).toISOString()
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, past)).toBe('full')
+    const r = await sweepBitrefillCapacity(env, Date.now() + 60 * 60_000, { hasFulfillment: async () => false, orderState: async () => 'missing' })
+    expect(r.released).toBe(0)
+    expect((await readBitrefillCapacityRecord(env, PL))?.s).toBe('released')
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(0n)
+    // A released record can be re-bound by a new create.
+    ;(env as any).BITREFILL_SETTLE_DAILY_CAP_USD = '2000'
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))).toBe('ok')
   })
 
   it('any upstream failure (4xx, 429, 5xx) keeps the hold for the sweep; create never releases', async () => {

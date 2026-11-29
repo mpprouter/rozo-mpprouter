@@ -125,10 +125,10 @@ export async function reserveBitrefillCapacityAtCreate(
   // A throw from here leaves the record held (never releases a hold another
   // attempt may share); the sweep releases it if no order was created.
   const res = await reserveBitrefillDaily(env, now, plId, amountAtomic)
-  if (res === null) {
-    await casDeleteIfValue(env, key, bound.value).catch(() => false)
-    return 'full'
-  }
+  // Full: the record is left in place (a concurrent same-amount attempt may
+  // share it and hold capacity). With no ledger hold, the sweep marks it
+  // released once the order is expired, unfulfilled and absent/expired.
+  if (res === null) return 'full'
   if (res === 'replay') {
     const held = await readBitrefillDailyHold(env, now, plId)
     if (held !== amountAtomic) return 'conflict'
