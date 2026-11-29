@@ -28,7 +28,14 @@ import {
 } from '../src/routes/bitrefill-settle'
 import { bitrefillInvoiceAllowed, parseBitrefillInvoiceAllowlist } from '../src/routes/bitrefill-invoice'
 import { acquireCoinbaseExecGate, readCoinbaseExecGate } from '../src/routes/coinbase-exec-gate'
-import { readDailySpentAtomic } from '../src/routes/stripe-fulfillment'
+import { readBitrefillDailyHold, readDailySpentAtomic } from '../src/routes/stripe-fulfillment'
+import * as ledger from '../src/routes/stripe-fulfillment'
+import {
+  type CapacityOrderState,
+  readBitrefillCapacityRecord,
+  reserveBitrefillCapacityAtCreate,
+  sweepBitrefillCapacity,
+} from '../src/routes/bitrefill-capacity'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 
@@ -1756,5 +1763,321 @@ describe('tiered funders (Bitrefill = T3B)', () => {
     await run(await signedEvent(), env)
     expect('expected_funder' in calls.payBodies[0]).toBe(false)
     expect(rec(kv).bitrefill && 'funder' in rec(kv).bitrefill!).toBe(false)
+  })
+})
+
+// ── Capacity reserved at creation (design 20261129 §5.1) ────────────────────
+
+describe('capacity reserved at creation (design 20261129 §5.1)', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000
+
+  function createFetch(state: { posts: number }) {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (u.includes('/payments/order/')) {
+        return new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+      }
+      if (u.includes('/payment-api') && init?.method === 'POST') {
+        state.posts++
+        return new Response(JSON.stringify({ id: ROZO_ID, expiresAt: inMinutes(60), source: { chainId: '8453', amount: '206.04' } }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch)
+  }
+
+  async function create(env: Env) {
+    const res = await handleCreateInvoice(
+      new Request('https://mpp.test/v1/services/rozo-agent-api/create-invoice', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'bitrefill',
+          bitrefill: { invoiceId: INVOICE, address: RECEIVER, amount: '204', expiresAt: inMinutes(40) },
+          source: { chainId: '8453', tokenSymbol: 'USDC' },
+        }),
+      }),
+      env,
+    )
+    return { status: res.status, json: (await res.json()) as any }
+  }
+
+  it('create holds the invoice amount on the creation day and records that day', async () => {
+    const { env } = makeEnv()
+    const state = { posts: 0 }
+    createFetch(state)
+    const { status } = await create(env)
+    expect(status).toBe(200)
+    expect(state.posts).toBe(1)
+    const cap = await readBitrefillCapacityRecord(env, PL)
+    expect(cap).toMatchObject({ p: PL, d: new Date().toISOString().slice(0, 10), a: '204000000', s: 'held' })
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(204_000_000n)
+  })
+
+  it('a full day refuses with BITREFILL_CAPACITY: no intents order, no deposit, no hold; the record is left for the sweep', async () => {
+    const { env } = makeEnv({ BITREFILL_SETTLE_DAILY_CAP_USD: '300' })
+    await ledger.reserveBitrefillDaily(env, new Date(), 'bitrefill_other', 200_000_000n)
+    const state = { posts: 0 }
+    createFetch(state)
+    const { status, json } = await create(env)
+    expect(status).toBe(409)
+    expect(json.error).toBe('BITREFILL_CAPACITY')
+    expect(json.source).toBeUndefined()
+    expect(state.posts).toBe(0)
+    expect((await readBitrefillCapacityRecord(env, PL))?.s).toBe('held')
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBeNull()
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(200_000_000n)
+  })
+
+  it('direct model (BITREFILL_FUNDER_SEND_ENABLED unset): creates with no capacity record, no hold, and a zero cap does not block', async () => {
+    const { env } = makeEnv({ BITREFILL_FUNDER_SEND_ENABLED: undefined, BITREFILL_SETTLE_DAILY_CAP_USD: '0' })
+    let created: any = null
+    vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (u.includes('/payments/order/')) return new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+      if (u.includes('/payment-api') && init?.method === 'POST') {
+        created = JSON.parse(String(init?.body ?? '{}'))
+        return new Response(JSON.stringify({ id: ROZO_ID, expiresAt: inMinutes(60), source: { chainId: '8453', amount: '204.5' } }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch)
+    const { status } = await create(env)
+    expect(status).toBe(200)
+    expect(created.appId).toBe('wallet_bitrefillpay')
+    expect(await readBitrefillCapacityRecord(env, PL)).toBeNull()
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBeNull()
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(0n)
+  })
+
+  it('race: a full-day attempt never deletes the record a concurrent same-amount attempt holds capacity under', async () => {
+    const { env } = makeEnv({ BITREFILL_SETTLE_DAILY_CAP_USD: '300' })
+    await ledger.reserveBitrefillDaily(env, new Date(), 'bitrefill_other', 200_000_000n)
+    // Attempt B sees the day full (another invoice holds the room).
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))).toBe('full')
+    // Room frees up; attempt A (same amount) reserves under the same record.
+    await ledger.releaseBitrefillDaily(env, new Date(), 'bitrefill_other')
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))).toBe('ok')
+    // Interleave B's full answer again after A: the record stays.
+    await ledger.reserveBitrefillDaily(env, new Date(), 'bitrefill_other2', 96_000_000n)
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))).toBe('ok') // replay of A's hold
+    expect((await readBitrefillCapacityRecord(env, PL))).toMatchObject({ a: '204000000', s: 'held' })
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+  })
+
+  it('sweep cleanly retires a record whose ledger hold was never created (expired, unfulfilled, absent)', async () => {
+    const { env } = makeEnv({ BITREFILL_SETTLE_DAILY_CAP_USD: '0' })
+    const past = new Date(Date.now() - 60 * 60_000).toISOString()
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, past)).toBe('full')
+    const r = await sweepBitrefillCapacity(env, Date.now() + 60 * 60_000, { hasFulfillment: async () => false, orderState: async () => 'missing' })
+    expect(r.released).toBe(0)
+    expect((await readBitrefillCapacityRecord(env, PL))?.s).toBe('released')
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(0n)
+    // A released record can be re-bound by a new create.
+    ;(env as any).BITREFILL_SETTLE_DAILY_CAP_USD = '2000'
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))).toBe('ok')
+  })
+
+  it('any upstream failure (4xx, 429, 5xx) keeps the hold for the sweep; create never releases', async () => {
+    for (const [status, kept] of [[400, true], [429, true], [502, true]] as const) {
+      const { env } = makeEnv()
+      vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (u.includes('/payments/order/')) return new Response('{"error":{"code":"paymentNotFound"}}', { status: 404 })
+        if (u.includes('/payment-api') && init?.method === 'POST') return new Response('{"error":{"code":"invalidInput","message":"x"}}', { status })
+        return new Response('{}', { status: 200 })
+      }) as typeof fetch)
+      await create(env)
+      expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(kept ? 204_000_000n : null)
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('cross UTC day: created 23:59 day 1, settled day 2 consumes the day-1 hold and never touches day 2', async () => {
+    const { env, kv } = makeEnv({ BITREFILL_SETTLE_DAILY_CAP_USD: '300' })
+    const today = new Date()
+    const day1 = new Date(`${new Date(today.getTime() - DAY_MS).toISOString().slice(0, 10)}T23:59:00.000Z`)
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40), day1)).toBe('ok')
+    // Day 2 is already full for this amount: a settle-day reservation would fail.
+    await ledger.reserveBitrefillDaily(env, today, 'bitrefill_other', 200_000_000n)
+    const { calls } = stub({ order: await frozenOrder() })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(1)
+    expect(rec(kv).status).toBe('paid')
+    expect(rec(kv).events.some((e: any) => e.kind === 'capacity_consumed')).toBe(true)
+    expect(await readDailySpentAtomic(env, day1, 'bitrefill')).toBe(204_000_000n)
+    expect(await ledger.readBitrefillDailyConsumed(env, day1, PL)).toBe(true)
+    expect(await readDailySpentAtomic(env, today, 'bitrefill')).toBe(200_000_000n)
+    expect(await readBitrefillDailyHold(env, today, PL)).toBeNull()
+  })
+
+  it('legacy order without a capacity record keeps reserving at settle (settlement day)', async () => {
+    const { env, kv } = makeEnv()
+    expect(await readBitrefillCapacityRecord(env, PL)).toBeNull()
+    const { calls } = stub({ order: await frozenOrder() })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(1)
+    expect(rec(kv).status).toBe('paid')
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+    expect(await ledger.readBitrefillDailyConsumed(env, new Date(), PL)).toBe(false)
+  })
+
+  it('a pre-reserved hold is not released on a definite pay-invoice refusal after payin', async () => {
+    const { env, kv } = makeEnv()
+    await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))
+    stub({ order: await frozenOrder(), pay: [{ status: 422, body: { provider: 'bitrefill', ok: false, code: 'PRE_SIGN_BINDING_MISMATCH', signed: false } }] })
+    await run(await signedEvent(), env)
+    expect(rec(kv).status).toBe('failed_pay_invoice')
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+  })
+
+  it('sweep releases an unpaid, expired order; keeps it before expiry + grace and for any non-expired state', async () => {
+    const { env } = makeEnv()
+    const deps = (state: CapacityOrderState) => ({ hasFulfillment: async () => false, orderState: async () => state })
+    await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, new Date(Date.now() - 10 * 60_000).toISOString())
+    // Inside the grace window: untouched.
+    expect((await sweepBitrefillCapacity(env, Date.now(), deps('unpaid_expired'))).released).toBe(0)
+    const later = Date.now() + 60 * 60_000
+    for (const s of ['other', 'error'] as const) {
+      expect((await sweepBitrefillCapacity(env, later, deps(s))).released).toBe(0)
+      expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+    }
+    expect((await sweepBitrefillCapacity(env, later, deps('unpaid_expired'))).released).toBe(1)
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBeNull()
+    expect((await readBitrefillCapacityRecord(env, PL))?.s).toBe('released')
+  })
+
+  it('the wired sweep reads intents: payment_expired releases', async () => {
+    const { env } = makeEnv()
+    await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, new Date(Date.now() - 60 * 60_000).toISOString())
+    stub({ order: { ...(await frozenOrder()), status: 'payment_expired' } })
+    await sweepBitrefillFulfillments(env)
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBeNull()
+  })
+
+  it('never releases after payin: a payin webhook record blocks it, and a consumed hold is refused in the same CAS', async () => {
+    // Payin seen (fulfillment record exists): the wired sweep skips it even if intents said expired.
+    let { env } = makeEnv()
+    await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, new Date(Date.now() - 60 * 60_000).toISOString())
+    stub({ order: { ...(await frozenOrder()), status: 'payment_expired' } })
+    await run(await signedEvent('payment_payin_completed'), env)
+    await sweepBitrefillFulfillments(env)
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+    // Paid (consumed): even a wrong "unpaid_expired" answer cannot release it.
+    ;({ env } = makeEnv())
+    await reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40))
+    stub({ order: await frozenOrder() })
+    await run(await signedEvent(), env)
+    const r = await sweepBitrefillCapacity(env, Date.now() + 3 * 60 * 60_000, {
+      hasFulfillment: async () => false,
+      orderState: async () => 'unpaid_expired',
+    })
+    expect(r.released).toBe(0)
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+    expect((await readBitrefillCapacityRecord(env, PL))?.s).toBe('held')
+  })
+
+  it('concurrent creates for one invoice with different amounts: the first binding wins, the hold is never shrunk', async () => {
+    const { env } = makeEnv()
+    const [a, b] = await Promise.all([
+      reserveBitrefillCapacityAtCreate(env, PL, 204_000_000n, inMinutes(40)),
+      reserveBitrefillCapacityAtCreate(env, PL, 10_000_000n, inMinutes(40)),
+    ])
+    expect([a, b].sort()).toEqual(['conflict', 'ok'])
+    const winner = a === 'ok' ? 204_000_000n : 10_000_000n
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(winner)
+    expect((await readBitrefillCapacityRecord(env, PL))?.a).toBe(winner.toString())
+    // Sequential: a later attempt with another amount is refused, the same amount shares the binding.
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, winner === 204_000_000n ? 10_000_000n : 204_000_000n, inMinutes(40))).toBe('conflict')
+    expect(await reserveBitrefillCapacityAtCreate(env, PL, winner, inMinutes(40))).toBe('ok')
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(winner)
+  })
+
+  it('two concurrent same-amount creates, one 200 and one 429: the hold stays and the order settles against the creation-day hold', async () => {
+    const { env, kv } = makeEnv()
+    let posts = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (u.includes('/payments/order/')) return new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+      if (u.includes('/payment-api') && init?.method === 'POST') {
+        posts++
+        return posts === 1
+          ? new Response(JSON.stringify({ id: ROZO_ID, expiresAt: inMinutes(60), source: { chainId: '8453', amount: '206.04' } }), { status: 200 })
+          : new Response('{"error":{"code":"rateLimited","message":"slow down"}}', { status: 429, headers: { 'retry-after': '1' } })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch)
+    const [r1, r2] = await Promise.all([create(env), create(env)])
+    expect([r1.status, r2.status].sort()).toEqual([200, 429])
+    expect(posts).toBe(2)
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(204_000_000n)
+    vi.restoreAllMocks()
+    const { calls } = stub({ order: await frozenOrder() })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(1)
+    expect(rec(kv).status).toBe('paid')
+    expect(rec(kv).events.find((e: any) => e.kind === 'capacity_consumed')?.detail?.result).toBe('consumed')
+    expect(await ledger.readBitrefillDailyConsumed(env, new Date(), PL)).toBe(true)
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(204_000_000n)
+  })
+
+  it('create handler answers 409 INVOICE_CLAIMED with no order when the invoice is bound to another amount', async () => {
+    const { env } = makeEnv()
+    await reserveBitrefillCapacityAtCreate(env, PL, 10_000_000n, inMinutes(40))
+    const state = { posts: 0 }
+    createFetch(state)
+    const { status, json } = await create(env)
+    expect(status).toBe(409)
+    expect(json.error).toBe('INVOICE_CLAIMED')
+    expect(state.posts).toBe(0)
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(10_000_000n)
+  })
+
+  it('consume refuses when the hold does not match the order amount: nothing paid, manual review, alert', async () => {
+    const { env, kv } = makeEnv()
+    await reserveBitrefillCapacityAtCreate(env, PL, 10_000_000n, inMinutes(40))
+    const { calls } = stub({ order: await frozenOrder() })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(0)
+    expect(rec(kv).status).toBe('manual_review')
+    expect(rec(kv).events.some((e: any) => e.kind === 'capacity_mismatch')).toBe(true)
+    expect(calls.alerts.some((t) => t.includes('capacity hold does not match'))).toBe(true)
+    expect(await ledger.readBitrefillDailyConsumed(env, new Date(), PL)).toBe(false)
+    // Ledger-level guard too: a hold of another amount is never consumed.
+    expect(await ledger.consumeBitrefillDaily(env, new Date(), PL, 204_000_000n)).toBe('mismatch')
+  })
+
+  it('sweep: fulfilled records do not use the lookup budget, and a rotating cursor reaches every unpaid record', async () => {
+    const { env } = makeEnv()
+    const past = new Date(Date.now() - 60 * 60_000).toISOString()
+    const later = Date.now() + 60 * 60_000
+    const fulfilled = new Set<string>()
+    // 30 paid orders sorted first, then 30 unpaid ones.
+    for (let i = 0; i < 30; i++) {
+      const p = `bitrefill_a${String(i).padStart(3, '0')}`
+      fulfilled.add(p)
+      await reserveBitrefillCapacityAtCreate(env, p, 1_000_000n, past)
+    }
+    const unpaid: string[] = []
+    for (let i = 0; i < 30; i++) {
+      const p = `bitrefill_b${String(i).padStart(3, '0')}`
+      unpaid.push(p)
+      await reserveBitrefillCapacityAtCreate(env, p, 1_000_000n, past)
+    }
+    const looked: string[] = []
+    const deps = {
+      hasFulfillment: async (p: string) => fulfilled.has(p),
+      // The first 25 unpaid orders stay unreleasable ('other'), so they keep
+      // their holds and would use the whole budget every run without a cursor.
+      orderState: async (p: string): Promise<CapacityOrderState> => (looked.push(p), unpaid.indexOf(p) < 25 ? 'other' : 'unpaid_expired'),
+    }
+    const r1 = await sweepBitrefillCapacity(env, later, deps)
+    expect(r1.released).toBe(0)
+    expect(looked).toEqual(unpaid.slice(0, 25))
+    const r2 = await sweepBitrefillCapacity(env, later, deps)
+    expect(r2.released).toBe(5)
+    for (const p of unpaid.slice(25)) expect(await readBitrefillDailyHold(env, new Date(), p)).toBeNull()
+    for (const p of unpaid.slice(0, 25)) expect(await readBitrefillDailyHold(env, new Date(), p)).toBe(1_000_000n)
+    for (const p of fulfilled) expect(await readBitrefillDailyHold(env, new Date(), p)).toBe(1_000_000n)
   })
 })

@@ -491,6 +491,12 @@ export async function releaseDailySpend(
 interface BitrefillLedger {
   total: bigint
   holds: Record<string, string>
+  /**
+   * Holds that settlement has consumed (value "1"), written as optional `c`.
+   * A consumed hold is spent money: releaseUnconsumedBitrefillDaily never
+   * removes it. Every consumed id must also be a hold.
+   */
+  consumed: Record<string, '1'>
 }
 
 /**
@@ -502,8 +508,8 @@ interface BitrefillLedger {
  * silently resetting the day to zero.
  */
 export function parseBitrefillLedger(raw: string | null): BitrefillLedger {
-  if (raw === null || raw === undefined) return { total: 0n, holds: {} }
-  if (/^\d+$/.test(raw)) return { total: BigInt(raw), holds: {} }
+  if (raw === null || raw === undefined) return { total: 0n, holds: {}, consumed: {} }
+  if (/^\d+$/.test(raw)) return { total: BigInt(raw), holds: {}, consumed: {} }
   let j: unknown
   try {
     j = JSON.parse(raw)
@@ -511,7 +517,7 @@ export function parseBitrefillLedger(raw: string | null): BitrefillLedger {
     throw new Error('bitrefill daily ledger value is not parseable')
   }
   if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('bitrefill daily ledger value is not an object')
-  const { t, h } = j as { t?: unknown; h?: unknown }
+  const { t, h, c } = j as { t?: unknown; h?: unknown; c?: unknown }
   if (typeof t !== 'string' || !/^\d+$/.test(t)) throw new Error('bitrefill daily ledger total is invalid')
   if (!h || typeof h !== 'object' || Array.isArray(h)) throw new Error('bitrefill daily ledger holds are invalid')
   const holds: Record<string, string> = {}
@@ -523,11 +529,23 @@ export function parseBitrefillLedger(raw: string | null): BitrefillLedger {
   let held = 0n
   for (const v of Object.values(holds)) held += BigInt(v)
   if (held > total) throw new Error('bitrefill daily ledger total is below the sum of its holds')
-  return { total, holds }
+  const consumed: Record<string, '1'> = {}
+  if (c !== undefined) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error('bitrefill daily ledger consumed set is invalid')
+    for (const [k, v] of Object.entries(c as Record<string, unknown>)) {
+      if (v !== '1' || holds[k] === undefined) throw new Error('bitrefill daily ledger consumed entry is invalid')
+      consumed[k] = '1'
+    }
+  }
+  return { total, holds, consumed }
 }
 
 function serializeBitrefillLedger(l: BitrefillLedger): string {
-  return JSON.stringify({ t: l.total.toString(), h: l.holds })
+  // `c` only when non-empty, so a ledger without consumed holds keeps the
+  // exact pre-existing shape.
+  return Object.keys(l.consumed).length
+    ? JSON.stringify({ t: l.total.toString(), h: l.holds, c: l.consumed })
+    : JSON.stringify({ t: l.total.toString(), h: l.holds })
 }
 
 /** 'ok' = newly reserved, 'replay' = this invoice already holds it today, null = over the cap. */
@@ -555,10 +573,75 @@ export async function releaseBitrefillDaily(env: Env, now: Date, plId: string): 
     const held = l.holds[plId]
     if (held === undefined) return { op: 'noop', result: false }
     delete l.holds[plId]
+    delete l.consumed[plId]
     const next = l.total - BigInt(held)
     l.total = next < 0n ? 0n : next
     return { op: 'set', value: serializeBitrefillLedger(l), result: true }
   })
+}
+
+/**
+ * Settlement of an order whose capacity was reserved at creation: turn this
+ * invoice's hold on `day` (the creation day) into a consumed hold in ONE CAS.
+ *   'consumed'          = the creation hold existed and is now consumed;
+ *   'replay'            = already consumed (a replayed settlement);
+ *   'reserved_consumed' = the hold was gone (released), re-reserved on `day`
+ *                         within the cap and consumed in the same CAS;
+ *   'mismatch'          = the hold is for another amount: nothing changes,
+ *                         the caller must not pay;
+ *   null                = the hold was gone and `day` has no room.
+ * Never touches any other day's ledger.
+ */
+export async function consumeBitrefillDaily(
+  env: Env,
+  day: Date,
+  plId: string,
+  deltaAtomic: bigint,
+): Promise<'consumed' | 'replay' | 'reserved_consumed' | 'mismatch' | null> {
+  const cap = bitrefillDailyCapAtomic(env)
+  return casUpdate<'consumed' | 'replay' | 'reserved_consumed' | 'mismatch' | null>(env, dailySpentKey(day, 'bitrefill'), (raw) => {
+    const l = parseBitrefillLedger(raw)
+    if (l.holds[plId] !== undefined) {
+      // The hold must cover exactly the amount about to be paid.
+      if (BigInt(l.holds[plId]) !== deltaAtomic) return { op: 'noop', result: 'mismatch' }
+      if (l.consumed[plId]) return { op: 'noop', result: 'replay' }
+      l.consumed[plId] = '1'
+      return { op: 'set', value: serializeBitrefillLedger(l), result: 'consumed' }
+    }
+    if (l.total + deltaAtomic > cap) return { op: 'noop', result: null }
+    l.holds[plId] = deltaAtomic.toString()
+    l.total += deltaAtomic
+    l.consumed[plId] = '1'
+    return { op: 'set', value: serializeBitrefillLedger(l), result: 'reserved_consumed' }
+  })
+}
+
+/**
+ * Release this invoice's creation hold on `day` unless settlement consumed it
+ * (checked in the same CAS, so a settlement racing the release wins or the
+ * release wins, never both). 'released' | 'consumed' (kept) | 'none'.
+ */
+export async function releaseUnconsumedBitrefillDaily(
+  env: Env,
+  day: Date,
+  plId: string,
+): Promise<'released' | 'consumed' | 'none'> {
+  return casUpdate<'released' | 'consumed' | 'none'>(env, dailySpentKey(day, 'bitrefill'), (raw) => {
+    const l = parseBitrefillLedger(raw)
+    const held = l.holds[plId]
+    if (held === undefined) return { op: 'noop', result: 'none' }
+    if (l.consumed[plId]) return { op: 'noop', result: 'consumed' }
+    delete l.holds[plId]
+    const next = l.total - BigInt(held)
+    l.total = next < 0n ? 0n : next
+    return { op: 'set', value: serializeBitrefillLedger(l), result: 'released' }
+  })
+}
+
+/** Whether `plId`'s hold on that day has been consumed by settlement. */
+export async function readBitrefillDailyConsumed(env: Env, day: Date, plId: string): Promise<boolean> {
+  const { value } = await casRead(env, dailySpentKey(day, 'bitrefill'))
+  return parseBitrefillLedger(value).consumed[plId] === '1'
 }
 
 /** The amount `plId` holds on that day, or null. */
