@@ -259,7 +259,39 @@ export async function celoSettlementGate(
 
   const v = await verifyCeloPayinFinalized(env, terms, deps, chain)
   if (!v.ok) return { applies: true, ok: false, reason: v.reason, alert: v.alert }
+  if (chain === OPBNB_FINALITY) {
+    const c = opbnbCreditingCheck(order, v.blockHash)
+    if (!c.ok) return { applies: true, ok: false, reason: c.reason, alert: c.alert }
+  }
   return { applies: true, ok: true, txHash: terms.txHash, blockNumber: v.blockNumber, blockHash: v.blockHash }
+}
+
+/**
+ * opBNB only: the Rozo order must say how rozo-intents credited the payin,
+ * so the router never pays for a payin intents credited from another block
+ * (reorg) or without consuming the opBNB quota. Required read-only fields:
+ *   source.creditedBlockHash : block hash recorded at crediting (0x + 64 hex)
+ *   source.quotaConsumed     : exactly true once the opBNB per-day /
+ *                              outstanding quota was consumed for this order
+ * Missing, malformed or different = no payment (fail closed). Until
+ * rozo-intents-api exposes these fields every 204 order is deferred.
+ */
+export function opbnbCreditingCheck(
+  order: any,
+  verifiedBlockHash: string,
+): { ok: true } | { ok: false; reason: string; alert: boolean } {
+  const src = order?.source ?? {}
+  const h = typeof src.creditedBlockHash === 'string' ? src.creditedBlockHash.trim().toLowerCase() : ''
+  if (!/^0x[0-9a-f]{64}$/.test(h)) {
+    return { ok: false, reason: 'opBNB order carries no credited block hash (rozo-intents field missing)', alert: false }
+  }
+  if (h !== verifiedBlockHash.toLowerCase()) {
+    return { ok: false, reason: 'opBNB credited block hash differs from the finalized payin block', alert: true }
+  }
+  if (src.quotaConsumed !== true) {
+    return { ok: false, reason: 'opBNB order quota not confirmed consumed (rozo-intents field missing or false)', alert: false }
+  }
+  return { ok: true }
 }
 
 export interface CeloPayinTerms {

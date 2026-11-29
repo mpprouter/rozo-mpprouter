@@ -98,6 +98,8 @@ import {
 import { redactForAlert } from '../utils/alert-redaction'
 import { checkoutDeliveryPaused } from './checkout-control'
 import { timingSafeEqualStr } from '../utils/timing-safe'
+import { listOrderRows } from './existing-order'
+import { isOpbnbChain } from './celo-finality'
 
 // ── Tunables ─────────────────────────────────────────────────────────────────
 
@@ -1022,6 +1024,21 @@ export async function handleIssueCoupon(request: Request, env: Env): Promise<Res
       typeof body?.source === 'string' && body.source.trim()
         ? body.source.trim().slice(0, MAX_SOURCE_CHARS)
         : null
+    // opBNB (204, beta) is EXCLUDED from automatic make-whole coupons: an
+    // invoice with any opBNB order is refused and handled by hand. A failed
+    // order read (null) keeps the existing behaviour (see PR notes).
+    {
+      const rows = await listOrderRows(
+        env,
+        invoiceId.startsWith('cpis_') ? { provider: 'stripe_crypto', invoiceKey: invoiceId } : { provider: 'coinbase', linkId: invoiceId },
+      )
+      if (rows && rows.some((o: any) => isOpbnbChain(o?.source?.chainId ?? o?.source_chain_id))) {
+        return json(409, {
+          error: 'OPBNB_EXCLUDED',
+          message: 'This invoice has an opBNB-sourced order; make-whole coupons for opBNB are handled by hand.',
+        })
+      }
+    }
     return issueMakewholeCoupon(env, {
       idempotencyKey: body.idempotencyKey,
       invoiceId,

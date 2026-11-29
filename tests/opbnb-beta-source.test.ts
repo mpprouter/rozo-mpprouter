@@ -385,7 +385,12 @@ function makeGateEnv(overrides: Record<string, unknown> = {}) {
 
 interface View { finalized: number; receiptToken?: string; value?: bigint; blockHash?: string }
 
-function stubGate(rpc1: View, rpc2: View, orderAmount = '1.00') {
+function stubGate(
+  rpc1: View,
+  rpc2: View,
+  orderAmount = '1.00',
+  crediting: Record<string, unknown> = { creditedBlockHash: HASH, quotaConsumed: true },
+) {
   const calls = { pay: 0, rpc: 0 }
   const answer = (v: View, body: any) => {
     calls.rpc++
@@ -406,7 +411,7 @@ function stubGate(rpc1: View, rpc2: View, orderAmount = '1.00') {
   }
   const order = boundRozoOrder(ROZO_ID, PL, {
     status: 'payment_payin_completed',
-    source: { amount: orderAmount, chainId: '204', tokenSymbol: 'USDT', tokenAddress: OPBNB_USDT_CHECKSUM, receiverAddress: RECEIVER, txHash: TX },
+    source: { amount: orderAmount, chainId: '204', tokenSymbol: 'USDT', tokenAddress: OPBNB_USDT_CHECKSUM, receiverAddress: RECEIVER, txHash: TX, ...crediting },
   })
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input)
@@ -497,6 +502,44 @@ describe('opBNB settlement gate: webhook payin_completed (early Coinbase payment
     const { env } = makeGateEnv()
     await handleRozoWebhook(await signed(event()), env)
     expect(calls.pay).toBe(0)
+  })
+
+  it('finalized, but the order lacks the crediting fields (intents not ready): zero payment calls', async () => {
+    for (const crediting of [{}, { creditedBlockHash: HASH }, { quotaConsumed: true }, { creditedBlockHash: HASH, quotaConsumed: 'true' }]) {
+      const calls = stubGate(FIN, FIN, '1.00', crediting)
+      const { env } = makeGateEnv()
+      await handleRozoWebhook(await signed(event()), env)
+      expect(calls.pay).toBe(0)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('credited block hash differs from the finalized payin block: zero payment calls', async () => {
+    const calls = stubGate(FIN, FIN, '1.00', { creditedBlockHash: '0x' + '34'.repeat(32), quotaConsumed: true })
+    const { env } = makeGateEnv()
+    await handleRozoWebhook(await signed(event()), env)
+    expect(calls.pay).toBe(0)
+  })
+
+  it('manual /admin/pay-invoice is excluded for an opBNB invoice even when finalized', async () => {
+    const calls = stubGate(FIN, FIN)
+    const { env } = makeGateEnv()
+    await handleRozoWebhook(await signed(event()), env) // creates the record (and pays once)
+    const before = calls.pay
+    const { handleAdminPayInvoice } = await import('../src/routes/pay-invoice-admin')
+    const res = await handleAdminPayInvoice(
+      new Request('https://apiserver.mpprouter.dev/admin/pay-invoice', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test-admin-secret', 'x-admin-secret': 'test-admin-secret' },
+        body: JSON.stringify({ payment_id: PL }),
+      }),
+      env,
+    )
+    expect(calls.pay).toBe(before)
+    expect(res.status).toBe(409)
+    const j = (await res.json()) as any
+    expect(j.error?.code ?? j.code).toBe('CELO_NOT_VERIFIED')
+    expect(JSON.stringify(j)).toContain('manual pay is excluded for opBNB')
   })
 
   it('finalized on both RPCs, real USDT, exact amount: pays once', async () => {
