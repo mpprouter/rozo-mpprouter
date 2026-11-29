@@ -137,20 +137,6 @@ export async function reserveBitrefillCapacityAtCreate(
 }
 
 /**
- * Upstream definitively refused to create the order (no order exists): give
- * the hold back now. Best effort; the sweep releases it later otherwise.
- */
-export async function releaseBitrefillCapacityNoOrder(env: Env, plId: string): Promise<void> {
-  const key = bitrefillCapacityKey(plId)
-  const { value } = await casRead(env, key)
-  const rec = parseCapacityRecord(value)
-  if (!rec || rec.s !== 'held') return
-  const r = await releaseUnconsumedBitrefillDaily(env, capacityDayDate(rec.d), plId)
-  if (r === 'consumed') return
-  await casDeleteIfValue(env, key, value as string)
-}
-
-/**
  * Settlement: consume this order's own creation-day hold. Returns null when
  * the order has no capacity record (legacy: caller reserves at settle as
  * before). Never touches the settlement day's ledger.

@@ -1829,8 +1829,8 @@ describe('capacity reserved at creation (design 20261129 §5.1)', () => {
     expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(200_000_000n)
   })
 
-  it('a definite upstream 4xx gives the hold back; a 5xx keeps it', async () => {
-    for (const [status, kept] of [[400, false], [502, true]] as const) {
+  it('any upstream failure (4xx, 429, 5xx) keeps the hold for the sweep; create never releases', async () => {
+    for (const [status, kept] of [[400, true], [429, true], [502, true]] as const) {
       const { env } = makeEnv()
       vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
         const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -1942,6 +1942,35 @@ describe('capacity reserved at creation (design 20261129 §5.1)', () => {
     expect(await reserveBitrefillCapacityAtCreate(env, PL, winner === 204_000_000n ? 10_000_000n : 204_000_000n, inMinutes(40))).toBe('conflict')
     expect(await reserveBitrefillCapacityAtCreate(env, PL, winner, inMinutes(40))).toBe('ok')
     expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(winner)
+  })
+
+  it('two concurrent same-amount creates, one 200 and one 429: the hold stays and the order settles against the creation-day hold', async () => {
+    const { env, kv } = makeEnv()
+    let posts = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (u.includes('/payments/order/')) return new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+      if (u.includes('/payment-api') && init?.method === 'POST') {
+        posts++
+        return posts === 1
+          ? new Response(JSON.stringify({ id: ROZO_ID, expiresAt: inMinutes(60), source: { chainId: '8453', amount: '206.04' } }), { status: 200 })
+          : new Response('{"error":{"code":"rateLimited","message":"slow down"}}', { status: 429, headers: { 'retry-after': '1' } })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch)
+    const [r1, r2] = await Promise.all([create(env), create(env)])
+    expect([r1.status, r2.status].sort()).toEqual([200, 429])
+    expect(posts).toBe(2)
+    expect(await readBitrefillDailyHold(env, new Date(), PL)).toBe(204_000_000n)
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(204_000_000n)
+    vi.restoreAllMocks()
+    const { calls } = stub({ order: await frozenOrder() })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(1)
+    expect(rec(kv).status).toBe('paid')
+    expect(rec(kv).events.find((e: any) => e.kind === 'capacity_consumed')?.detail?.result).toBe('consumed')
+    expect(await ledger.readBitrefillDailyConsumed(env, new Date(), PL)).toBe(true)
+    expect(await readDailySpentAtomic(env, new Date(), 'bitrefill')).toBe(204_000_000n)
   })
 
   it('create handler answers 409 INVOICE_CLAIMED with no order when the invoice is bound to another amount', async () => {

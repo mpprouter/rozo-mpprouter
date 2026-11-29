@@ -32,7 +32,7 @@ import { OPENROUTER_APP_ID } from './existing-order'
 import { casUpdate } from './stripe-atomic'
 import { claimInvoiceKey } from './invoice-claim'
 import { isCeloChain } from './celo-finality'
-import { releaseBitrefillCapacityNoOrder, reserveBitrefillCapacityAtCreate } from './bitrefill-capacity'
+import { reserveBitrefillCapacityAtCreate } from './bitrefill-capacity'
 import {
   BITREFILL_FEE_BPS,
   bitrefillMetadataBlock,
@@ -778,12 +778,10 @@ export async function handleBitrefillFunderCreate(
   }
   const text = await resp.text()
   if (!resp.ok) {
-    // A 4xx other than an orderId conflict means no order was created: give
-    // the capacity back now. 5xx / network = outcome unknown: keep the hold
-    // (the sweep releases it once intents shows no order or an expired one).
-    if (resp.status >= 400 && resp.status < 500 && !(resp.status === 409 && /orderIdConflict/i.test(text))) {
-      await releaseBitrefillCapacityNoOrder(env, orderId).catch(() => undefined)
-    }
+    // Never release capacity here: a concurrent same-amount attempt may share
+    // this hold and have created the order. The sweep releases it only once
+    // the order is past expiry, has no fulfillment and intents shows it
+    // missing or payment_expired.
     const rateLimited = relayUpstreamRateLimit(resp, text, { error: 'RATE_LIMITED' })
     if (rateLimited) return rateLimited
     if (resp.status === 409 && /orderIdConflict/i.test(text)) {
