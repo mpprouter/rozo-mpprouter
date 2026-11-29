@@ -305,7 +305,7 @@ async function checkStuck(env: Env, plId: string, rec: FulfillmentRecord, now: n
   if (!raw) return
   const safe = pickCoinbaseCallerSafe(raw)
   if (safe?.settled) {
-    await adoptLostSettlement(env, plId, rec, safe, now)
+    await adoptLostSettlement(env, plId, rec, safe, now, coinbaseCaptureMs(raw))
     return
   }
   if (coinbaseFailedOrExpired(safe, now)) return
@@ -355,8 +355,34 @@ async function checkStuck(env: Env, plId: string, rec: FulfillmentRecord, now: n
 //     invoices recur (another 10.50 went out 13 minutes earlier that day).
 // Never pays. Unknown on-chain answer → no change, retried next tick.
 const GATE_TRANSFER_WINDOW_MS = 5 * MIN
+// When Coinbase reports when it captured, the funder transfer (the capture
+// itself pulls the funder's USDC) must also land no later than capture time
+// plus this slack (clock skew between Coinbase and Base block time; 4de56fc1:
+// transfer 12:11:00, updatedAt 12:11:04). This narrows the window so a second
+// same-priced invoice paid by the shared funder minutes later (4de56fc1:
+// another 10.50 at 12:13:46) no longer makes the proof ambiguous.
+export const CAPTURE_SLACK_MS = 60 * 1000
 
-async function adoptLostSettlement(env: Env, plId: string, rec: FulfillmentRecord, safe: any, now: number): Promise<void> {
+// Capture time from the raw Coinbase response, for the on-chain proof only
+// (never added to the caller-safe object). v3 payment sessions: `updatedAt`,
+// only when the status is CAPTURE_SUCCEEDED (the last status change is then
+// the capture). v1 payment links: no capture time is exposed, null.
+export function coinbaseCaptureMs(raw: any): number | null {
+  if (!raw || typeof raw.paymentSessionId !== 'string') return null
+  if (raw.status !== 'PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED') return null
+  if (typeof raw.updatedAt !== 'string') return null
+  const t = Date.parse(raw.updatedAt)
+  return Number.isFinite(t) ? t : null
+}
+
+async function adoptLostSettlement(
+  env: Env,
+  plId: string,
+  rec: FulfillmentRecord,
+  safe: any,
+  now: number,
+  captureMs: number | null = null,
+): Promise<void> {
   if (!rec.rozoPaymentId) return
   const gate = await readCoinbaseExecGate(env, plId)
   if (!gate || gate.holder.startsWith('coupon:') || gate.rozoPaymentId !== rec.rozoPaymentId) return
@@ -386,7 +412,13 @@ async function adoptLostSettlement(env: Env, plId: string, rec: FulfillmentRecor
   } else if (funderTiersEnabled(env)) {
     return
   }
-  const paid = await funderTransferExists(payer, amount, gateMs, GATE_TRANSFER_WINDOW_MS, env.BASE_RPC_URL)
+  // Window: [gate, gate + 5 min], cut at capture + slack when Coinbase gave a
+  // capture time. Capture before the gate (minus slack) means someone else
+  // paid: the window is empty and nothing is adopted.
+  let windowMs = GATE_TRANSFER_WINDOW_MS
+  if (captureMs !== null) windowMs = Math.min(windowMs, captureMs + CAPTURE_SLACK_MS - gateMs)
+  if (windowMs < 0) return
+  const paid = await funderTransferExists(payer, amount, gateMs, windowMs, env.BASE_RPC_URL)
   if (paid !== true) return
   const nowIso = new Date(now).toISOString()
   const from = rec.status
@@ -395,7 +427,13 @@ async function adoptLostSettlement(env: Env, plId: string, rec: FulfillmentRecor
   rec.events.push({
     kind: 'sweep_coinbase_settled',
     at: nowIso,
-    detail: { from, coinbase_status: safe.status, gate_holder: gate.holder, funder_transfer_seen: true },
+    detail: {
+      from,
+      coinbase_status: safe.status,
+      gate_holder: gate.holder,
+      funder_transfer_seen: true,
+      capture_bounded: captureMs !== null,
+    },
   })
   const saved = await saveRecordGuarded(env, plId, rec)
   if (saved.status === 'paid') await reportDelivered(env, plId, saved, now)
