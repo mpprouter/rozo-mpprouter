@@ -36,7 +36,7 @@ import {
   readCoinbaseExecGate,
   releaseCoinbaseExecGate,
 } from './coinbase-exec-gate'
-import { casUpdate } from './stripe-atomic'
+import { casRead, casUpdate } from './stripe-atomic'
 import { findExistingOrder } from './existing-order'
 import { lookupBudget } from './existing-order-endpoint'
 import { checkoutDeliveryPaused, recordPausedDelivery } from './checkout-control'
@@ -219,6 +219,9 @@ export interface FulfillmentRecord {
   bitrefillUnknownOrigin?: boolean
   // Only while status is `pay_refused_retry` (kept afterwards for audit).
   payRefusalRetry?: PayRefusalRetryState
+  // Set only when a retry ended its wait without the DO once-mark: the runner
+  // whose marker survives the save sends the one alert.
+  retryAlertMarker?: string
   bitrefill?: {
     invoiceId: string
     nonce: string
@@ -1880,10 +1883,11 @@ function parseRetrySlot(raw: string | null): RetrySlot {
   return { n: PAY_REFUSAL_RETRY_MAX_ATTEMPTS, final: false, phase: 'done', token: '', at: '' }
 }
 
-// A `sending` slot older than this is abandoned: its worker died after the
-// send commit (a single attempt is one fetch inside one cron invocation, far
-// shorter). The attempt counts as used; the next retry (which re-reads
-// Coinbase first) or the give-up may proceed. Agent-set.
+// A `sending` slot older than this, whose outcome the record does not show, is
+// abandoned: its worker died after the send commit (a single attempt is one
+// fetch inside one cron invocation, far shorter). The signer may have signed,
+// so it becomes an unknown outcome (pay_invoice_unknown, resolved from
+// Coinbase by the sweep) and no further retry is sent. Agent-set.
 export const PAY_REFUSAL_RETRY_STALE_SENDING_MS = 15 * 60 * 1000
 
 function slotOlderThan(cur: RetrySlot, now: number, ms: number): boolean {
@@ -1907,11 +1911,12 @@ async function claimRetryAttempt(
   return casUpdate<{ token: string; n: number } | null>(env, payRefusalRetryKey(plId), (raw) => {
     const cur = parseRetrySlot(raw)
     if (cur.final) return { op: 'noop', result: null }
-    let n = recordAttempts + 1
-    if (cur.phase === 'sending' && cur.n > recordAttempts) {
-      if (!slotOlderThan(cur, now, PAY_REFUSAL_RETRY_STALE_SENDING_MS)) return { op: 'noop', result: null }
-      n = cur.n + 1
-    } else if (cur.phase !== 'sending' && cur.n >= n) {
+    const n = recordAttempts + 1
+    // A send whose outcome the record does not show is never followed by
+    // another send (it may have signed); retryRefusedPayInvoice routes an
+    // abandoned one to the unknown-outcome path instead.
+    if (cur.phase === 'sending' && cur.n > recordAttempts) return { op: 'noop', result: null }
+    if (cur.phase !== 'sending' && cur.n >= n) {
       const abandoned = cur.n === n && cur.phase === 'claimed' && slotOlderThan(cur, now, PAY_REFUSAL_RETRY_STALE_CLAIM_MS)
       if (!abandoned) return { op: 'noop', result: null }
     }
@@ -1946,25 +1951,21 @@ async function finishRetrySend(env: Env, plId: string, n: number, token: string)
  */
 // 'won' = this call set the final mark (alert); 'already' = set earlier (save
 // the terminal status again, no second alert: an earlier giveUp may have died
-// before its save); 'busy' = an attempt is being sent, do nothing. An
-// abandoned `sending` slot (PAY_REFUSAL_RETRY_STALE_SENDING_MS) is not busy;
-// `force` (hard deadline only) ignores the phase.
+// before its save); 'busy' = another runner's send whose outcome the record
+// does not show (in flight, or abandoned: that one goes to the unknown-outcome
+// path, never to failed_pay_invoice). `force` (hard deadline and the unknown
+// routing) ignores the phase.
 async function claimRetryFinal(
   env: Env,
   plId: string,
-  now: number,
+  recordAttempts: number,
   ownToken?: string,
   force = false,
 ): Promise<'won' | 'already' | 'busy'> {
   return casUpdate<'won' | 'already' | 'busy'>(env, payRefusalRetryKey(plId), (raw) => {
     const cur = parseRetrySlot(raw)
     if (cur.final) return { op: 'noop', result: 'already' }
-    if (
-      !force &&
-      cur.phase === 'sending' &&
-      cur.token !== ownToken &&
-      !slotOlderThan(cur, now, PAY_REFUSAL_RETRY_STALE_SENDING_MS)
-    ) {
+    if (!force && cur.phase === 'sending' && cur.n > recordAttempts && cur.token !== ownToken) {
       return { op: 'noop', result: 'busy' }
     }
     return { op: 'set', value: JSON.stringify({ ...cur, phase: 'done', final: true }), result: 'won' }
@@ -2028,27 +2029,41 @@ export async function retryRefusedPayInvoice(
   // Terminal: failed_pay_invoice, one alert. The DO final mark comes FIRST and
   // is refused while another runner's attempt is being sent, so the record
   // never turns terminal (and admin-clearable) under an in-flight request.
-  // `hard` (hard deadline): forces the final mark and goes terminal even if
-  // the DO cannot be reached; the alert then fires without the DO once-mark.
-  const giveUp = async (reason: string, detail?: unknown, hard = false): Promise<FulfillmentRecord | null> => {
+  // `force` (hard deadline, unknown routing): forces the final mark and ends
+  // the wait even if the DO cannot be reached. Without the DO once-mark the
+  // alert goes only to the last writer of this record's alert marker (read back
+  // after the save): a missed alert is possible, a double alert is not.
+  const endWait = async (
+    status: 'failed_pay_invoice' | 'pay_invoice_unknown',
+    reason: string,
+    eventKind: string,
+    detail?: unknown,
+    force = false,
+  ): Promise<FulfillmentRecord | null> => {
     let doError: string | null = null
-    const fin = await claimRetryFinal(env, plId, now, token, hard).catch((err) => {
+    const fin = await claimRetryFinal(env, plId, state.attempts, token, force).catch((err) => {
       doError = err instanceof Error ? err.message.slice(0, 200) : 'DO error'
-      return hard ? ('won' as const) : ('busy' as const)
+      return force ? ('unavailable' as const) : ('busy' as const)
     })
     if (fin === 'busy') return null
+    const marker = crypto.randomUUID()
     const r = rec as FulfillmentRecord
-    r.status = 'failed_pay_invoice'
+    r.status = status
+    if (status === 'pay_invoice_unknown') r.payingAt = nowIso
     r.failureReason = `${reason} (last refusal ${state.lastStatus} ${state.lastCode}; ${state.attempts} automatic retries sent)`
+    if (fin === 'unavailable') r.retryAlertMarker = marker
     r.events.push({
-      kind: 'pay_refusal_retry_gave_up',
+      kind: eventKind,
       at: nowIso,
       detail: { reason, attempts: state.attempts, ...(doError ? { final_mark_unavailable: doError } : {}) },
     })
     const saved = await saveRecordGuarded(env, plId, r)
-    if (fin === 'won' && saved.status === 'failed_pay_invoice') {
+    const ownsAlert =
+      saved.status === status &&
+      (fin === 'won' || (fin === 'unavailable' && (await loadRecord(env, plId))?.retryAlertMarker === marker))
+    if (ownsAlert) {
       await sendInvoiceFailureAlert(env, {
-        kind: 'failed_pay_invoice',
+        kind: status,
         plId,
         invoiceAtomic,
         funderBalanceAtomic: null,
@@ -2059,9 +2074,36 @@ export async function retryRefusedPayInvoice(
     }
     return saved
   }
+  const giveUp = (reason: string, detail?: unknown, hard = false) =>
+    endWait('failed_pay_invoice', reason, 'pay_refusal_retry_gave_up', detail, hard)
 
   const firstMs = Date.parse(state.firstRefusedAt)
   const age = Number.isFinite(firstMs) ? now - firstMs : Infinity
+
+  // A send whose outcome this record does not show (stale save, crash before
+  // the outcome write) may have signed: never retried. Once abandoned (or at
+  // the hard deadline) it becomes an unknown outcome, which the sweep resolves
+  // from Coinbase (paid / manual_review); gate and claim stay held. A DO read
+  // failure here falls through to the hard deadline below.
+  let slot: RetrySlot | null = null
+  try {
+    slot = parseRetrySlot((await casRead(env, payRefusalRetryKey(plId))).value)
+  } catch {
+    slot = null
+  }
+  if (slot && !slot.final && slot.phase === 'sending' && slot.n > state.attempts) {
+    if (age > PAY_REFUSAL_RETRY_HARD_DEADLINE_MS || slotOlderThan(slot, now, PAY_REFUSAL_RETRY_STALE_SENDING_MS)) {
+      return endWait(
+        'pay_invoice_unknown',
+        `automatic retry ${slot.n} was sent but its outcome was never recorded (outcome unknown)`,
+        'pay_refusal_retry_send_abandoned',
+        { attempt: slot.n, send_committed_at: slot.at },
+        true,
+      )
+    }
+    return null
+  }
+
   // Hard deadline first: nothing (pause, DO phase, DO errors) can skip it, and
   // it never sends. See PAY_REFUSAL_RETRY_HARD_DEADLINE_MS for why no retry
   // request can still be in flight at this age.

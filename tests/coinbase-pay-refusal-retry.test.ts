@@ -394,17 +394,36 @@ describe('stranding bounds (codex round 2 follow-ups)', () => {
     await tick(env, 4)
     expect(calls.pay).toHaveLength(1)
     expect(rec(kv).status).toBe('pay_refused_retry')
+    // At the hard deadline the unresolved send becomes an unknown outcome
+    // (it may have signed): never failed_pay_invoice, never a send.
     await tick(env, 3 * 60 + 1)
-    expect(rec(kv).status).toBe('failed_pay_invoice')
-    expect(rec(kv).failureReason).toContain('hard deadline')
+    expect(rec(kv).status).toBe('pay_invoice_unknown')
     expect(calls.dingtalk).toHaveLength(1)
-    expect(calls.dingtalk[0]).toContain('Invoice fulfillment FAILED')
-    await tick(env, 4 * 60)
+    expect(calls.dingtalk[0]).toContain('UNKNOWN')
+    await tick(env, 3 * 60 + 2)
     expect(calls.dingtalk).toHaveLength(1)
     expect(calls.pay).toHaveLength(1)
   })
 
-  it('crash before the DO done mark (record shows the refusal): the next retry proceeds', async () => {
+  it('crash before the DO done mark without a persisted outcome: unknown outcome, zero further sends', async () => {
+    const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID }, [{ status: 200, body: CAPTURED_BODY }])
+    // Attempt 1 committed to send, the worker died before writing anything.
+    await setSlot(env, { n: 1, final: false, phase: 'sending', token: 'lost', at: new Date(Date.now()).toISOString() })
+    await tick(env, 10) // 10 min: possibly still in flight, nothing happens
+    expect(calls.pay).toHaveLength(1)
+    expect(rec(kv).status).toBe('pay_refused_retry')
+    await tick(env, 20) // abandoned: unknown outcome, no send
+    expect(rec(kv).status).toBe('pay_invoice_unknown')
+    expect(rec(kv).events.some((e) => e.kind === 'pay_refusal_retry_send_abandoned')).toBe(true)
+    expect(calls.dingtalk).toHaveLength(1)
+    for (const m of [22, 30, 60]) await tick(env, m)
+    // The signer is called at most once per attempt: the webhook attempt only.
+    expect(calls.pay).toHaveLength(1)
+    expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
+    expect((await readInvoiceClaim(env, PL))?.channel).toBe('crypto')
+  })
+
+  it('lost done mark after a persisted refusal (a definite no-send): the next retry proceeds', async () => {
     const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID }, [
       { status: 409, body: UNDERPAID },
       { status: 200, body: CAPTURED_BODY },
@@ -416,16 +435,6 @@ describe('stranding bounds (codex round 2 follow-ups)', () => {
     await tick(env, 8)
     expect(calls.pay).toHaveLength(3)
     expect(rec(kv).status).toBe('paid')
-  })
-
-  it('an abandoned sending slot counts as used; the next attempt proceeds after re-reading Coinbase', async () => {
-    const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID })
-    await setSlot(env, { n: 1, final: false, phase: 'sending', token: 'lost', at: new Date(Date.now()).toISOString() })
-    await tick(env, 10) // 10 min old: still treated as in flight
-    expect(calls.pay).toHaveLength(1)
-    await tick(env, 20) // abandoned: attempt 1 used, attempt 2 sent
-    expect(calls.pay).toHaveLength(2)
-    expect(rec(kv).payRefusalRetry?.attempts).toBe(2)
   })
 
   it('a long checkout pause still ends terminal with one alert and never sends', async () => {
@@ -455,6 +464,24 @@ describe('stranding bounds (codex round 2 follow-ups)', () => {
     expect(r.status).toBe('failed_pay_invoice')
     expect(r.events.some((e) => e.kind === 'pay_refusal_retry_gave_up' && (e.detail as any)?.final_mark_unavailable)).toBe(true)
     expect(calls.dingtalk).toHaveLength(1)
+    expect(calls.pay).toHaveLength(1)
+  })
+
+  it('hard deadline, DO throwing, two overlapping sweeps: one terminal record, exactly one alert', async () => {
+    const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID })
+    ;(env as any).ATOMIC_STORE = {
+      idFromName: () => {
+        throw new Error('DO down')
+      },
+      get: () => {
+        throw new Error('DO down')
+      },
+    }
+    const at = Date.now() + 3 * 60 * MIN + MIN
+    await Promise.all([sweepCoinbaseFulfillments(env, at), sweepCoinbaseFulfillments(env, at)])
+    expect(rec(kv).status).toBe('failed_pay_invoice')
+    expect(calls.dingtalk).toHaveLength(1)
+    expect(calls.dingtalk[0]).toContain('Invoice fulfillment FAILED')
     expect(calls.pay).toHaveLength(1)
   })
 })
