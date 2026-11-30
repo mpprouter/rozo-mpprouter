@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   semgrep:
-    if: github.event_name != 'workflow_dispatch' || github.ref_name == github.event.repository.default_branch
+    if: github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     name: semgrep-ce/scan
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -104,7 +104,7 @@ jobs:
                   raise ValueError
               if not all(isinstance(name, str) for name in paths) or not all(isinstance(e, dict) for e in errors):
                   raise ValueError
-              return errors, len(findings), set(paths)
+              return errors, len(findings), {Path(path).as_posix() for path in paths}
 
           try:
               base = os.environ.get("PR_BASE")
