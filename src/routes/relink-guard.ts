@@ -17,7 +17,26 @@
  *  3. rozo-intents-api's read-only omni scan (tx-match ?q=<order id>, which
  *     reads the canonical USDC/USDT balance of EVERY EVM deposit address the
  *     order ever handed out, rotated-away legs included, on every recovery
- *     chain, and detects swept forwarders) answers `nothing_found`.
+ *     chain, and detects swept forwarders) proves the order unfunded:
+ *       - a funds verdict (already_paid, funds_on_expected_chain,
+ *         funds_on_other_chain, funds_in_substitute_token,
+ *         funds_in_other_token, swept_unattributed) blocks as
+ *         `previous_order_funds_found`;
+ *       - `nothing_found` passes, EXCEPT when the order's current pay-in leg
+ *         is Solana (the scan never reads Solana, so it only covered
+ *         rotated-away EVM legs): then step 4 must pass too;
+ *       - `unsupported_chain` (no EVM leg the scan can read) passes only for
+ *         a Solana pay-in leg that passes step 4; for Stellar, TRON, TON, a
+ *         shared-hub stub or anything else it blocks as
+ *         `previous_order_unverifiable`;
+ *       - `lookup_failed`, any unknown verdict, or no definitive answer
+ *         blocks as `previous_order_unverifiable` (never as funds found);
+ *  4. Solana pay-in leg only (relink-solana.ts): the order's own pool
+ *     deposit address (source.receiverAddress, no memo) and every token
+ *     account it owns show no inbound credit in any transaction and zero
+ *     balances. Evidence of a credit blocks as `previous_order_funds_found`;
+ *     an RPC error, timeout, busy address, odd shape or a hub-memo row blocks
+ *     as `previous_order_unverifiable`.
  *
  * Anything else fails closed. The guard never writes anything and never
  * touches the old order: late payments to it are still recognised by the
@@ -26,6 +45,7 @@
  * record the provider invoice can still only be settled once.
  */
 import type { Env } from '../index'
+import { checkSolanaDepositUnfunded, isSolanaLegRow, solanaDepositAddressOf } from './relink-solana'
 
 export const TX_MATCH_URL = 'https://intentapiv4.rozo.ai/functions/v1/tx-match'
 
@@ -38,7 +58,11 @@ export type RelinkBlockReason =
   | 'previous_order_funded'
   /** The on-chain scan found funds on (or swept from) one of its addresses. */
   | 'previous_order_funds_found'
-  /** The scan could not give a definitive answer (rate limit, outage, shape). */
+  /**
+   * No definitive answer: scan rate limit, outage or shape, lookup_failed, an
+   * unknown verdict, a network the scan cannot read (Stellar, TRON, TON), or a
+   * Solana check that could not prove the address untouched.
+   */
   | 'previous_order_unverifiable'
 
 export type RelinkCheck =
@@ -192,7 +216,7 @@ async function scanVerdict(orderId: string): Promise<string | null> {
 }
 
 /** Guard one earlier order for the link. Never throws. */
-export async function checkPreviousOrderUnfunded(_env: Env, row: any): Promise<RelinkCheck> {
+export async function checkPreviousOrderUnfunded(env: Env, row: any): Promise<RelinkCheck> {
   const status = row?.status ?? row?.payment_status ?? null
   const id = typeof row?.id === 'string' ? row.id : null
   if (rowFundingEvidence(row)) return blocked(row, 'previous_order_funded')
@@ -202,10 +226,46 @@ export async function checkPreviousOrderUnfunded(_env: Env, row: any): Promise<R
   if (id && custodyQuoteExpiredUnfunded(row)) return { ok: true }
   if (status !== 'payment_expired' || !id) return blocked(row, 'previous_order_not_closed')
   const verdict = await scanVerdict(id)
-  if (verdict === 'nothing_found') return { ok: true }
   if (verdict === null) return blocked(row, 'previous_order_unverifiable')
   if (verdict === 'status_changed') return blocked(row, 'previous_order_not_closed')
-  return blocked(row, 'previous_order_funds_found')
+  if (SCAN_FUNDS_VERDICTS.has(verdict)) return blocked(row, 'previous_order_funds_found')
+  if (verdict !== 'nothing_found' && verdict !== 'unsupported_chain') {
+    // lookup_failed, or a verdict this guard does not know: not proven either way.
+    return blocked(row, 'previous_order_unverifiable')
+  }
+  // The scan only reads EVM legs. A Solana pay-in leg is invisible to it
+  // (unsupported_chain, or nothing_found when only rotated-away EVM legs were
+  // read), so it needs its own on-chain proof.
+  if (isSolanaLegRow(row)) return checkSolanaLeg(env, row)
+  if (verdict === 'nothing_found') return { ok: true }
+  // Stellar, TRON, TON, a shared-hub EVM stub leg, anything else: unreadable.
+  return blocked(row, 'previous_order_unverifiable')
+}
+
+/**
+ * tx-match verdicts (rozo-intents-api shared/payin-scan-core.ts ScanVerdict)
+ * that mean funds reached, or were swept from, one of the order's addresses.
+ */
+const SCAN_FUNDS_VERDICTS: ReadonlySet<string> = new Set([
+  'already_paid',
+  'funds_on_expected_chain',
+  'funds_on_other_chain',
+  'funds_in_substitute_token',
+  'funds_in_other_token',
+  'swept_unattributed',
+])
+
+async function checkSolanaLeg(env: Env, row: any): Promise<RelinkCheck> {
+  const owner = solanaDepositAddressOf(row)
+  // Missing address, or a shared hub + memo order: no per-order address to read.
+  if (!owner) return blocked(row, 'previous_order_unverifiable')
+  const res = await checkSolanaDepositUnfunded(owner, env?.X402_SOLANA_RPC_URL)
+  if (res.kind === 'unfunded') return { ok: true }
+  console.log(
+    `[relink-guard] solana leg ${String(row?.id ?? '').slice(0, 8)} ${res.kind}: ` +
+      (res.kind === 'funds_found' ? res.evidence : res.why),
+  )
+  return blocked(row, res.kind === 'funds_found' ? 'previous_order_funds_found' : 'previous_order_unverifiable')
 }
 
 /** Guard every earlier order; the first failure wins. Never throws. */
