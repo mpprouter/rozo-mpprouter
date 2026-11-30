@@ -9,7 +9,10 @@
 //       - webhook holder: KV fulfillment record status is `manual_review` or
 //         `failed_pay_invoice` (never paying / capture_pending /
 //         pay_invoice_unknown / paid / payin_seen: an unknown outcome is only
-//         clearable after the sweep has moved it to manual_review);
+//         clearable after the sweep has moved it to manual_review; never
+//         pay_refused_retry either: the sweep's automatic retry runs under
+//         this gate holder and is clearable only once it went terminal
+//         failed_pay_invoice);
 //       - coupon holder (`coupon:<code>:<attemptId>`): the coupon record is in
 //         `manual_review` for this same attempt and link;
 //   (b) Coinbase returns an explicitly recognized NOT-settled state
@@ -45,6 +48,7 @@ const MIN_EVIDENCE_CHARS = 20
 const MAX_EVIDENCE_CHARS = 1000
 
 const COUPON_HOLDER_RE = /^coupon:(\d{8}|\d{10}):(.+)$/
+// Deliberately without pay_refused_retry (automatic retry still running).
 const WEBHOOK_CLEARABLE = new Set(['manual_review', 'failed_pay_invoice'])
 // A manual pay whose outcome is unknown (request threw or 5xx) is clearable only
 // after this long, mirroring the webhook rule that an unknown outcome waits for

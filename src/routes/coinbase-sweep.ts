@@ -1,9 +1,16 @@
 // Cron reconciliation for Coinbase invoice fulfillments (webhook.ts records).
 //
 // Side effects: rewrites KV fulfillment records, sends DingTalk alerts, and
-// reports delivery to Rozo (POST /payments/<id>/delivered). It NEVER calls
-// pay-invoice: a stuck or ambiguous payment is resolved by READING Coinbase,
-// and anything that would need a second payment goes to a human.
+// reports delivery to Rozo (POST /payments/<id>/delivered). It never calls
+// pay-invoice for a stuck or ambiguous payment: those are resolved by READING
+// Coinbase, and anything that would need a second payment goes to a human.
+// The one exception is step 0 below, where no earlier request signed anything.
+//
+//   0. pay_refused_retry whose next attempt is due: the signer gave a definite
+//      unsigned refusal with a retryable code (webhook.ts
+//      PAY_REFUSAL_RETRYABLE_CODES). Re-sent under the same exec gate holder
+//      after Coinbase reads explicitly unsettled, a bounded number of times
+//      (retryRefusedPayInvoice), then failed_pay_invoice + one alert.
 //
 // Per record (≤ SWEEP_MAX_RECORDS acted on per run):
 //   1. capture_pending or pay_invoice_unknown (pay request sent, outcome not
@@ -42,8 +49,10 @@ import {
   isCoinbasePaymentId,
   loadRecord,
   maskAddresses,
+  payRefusalRetryDue,
   pickCoinbaseCallerSafe,
   reportDeliveredToRozo,
+  retryRefusedPayInvoice,
   saveRecordGuarded,
 } from './webhook'
 
@@ -65,7 +74,7 @@ export const DELIVERED_MAX_ATTEMPTS = 5
 // After a "payout not done yet" 409, wait this long before asking Rozo again.
 const DELIVERED_PENDING_RECHECK_MS = 6 * MIN
 
-type Action = 'confirm' | 'stuck' | 'deliver'
+type Action = 'confirm' | 'retry' | 'stuck' | 'deliver'
 
 function ms(iso: string | null | undefined): number | null {
   if (!iso) return null
@@ -99,6 +108,7 @@ function payingSinceMs(rec: FulfillmentRecord): number | null {
 
 function classify(env: Env, rec: FulfillmentRecord, now: number): Action | null {
   if (rec.status === 'capture_pending' || rec.status === 'pay_invoice_unknown') return 'confirm'
+  if (rec.status === 'pay_refused_retry') return payRefusalRetryDue(rec, now) ? 'retry' : null
   if (rec.status === 'paying') {
     const since = payingSinceMs(rec)
     return since !== null && now - since > PAYING_STALE_MS ? 'confirm' : null
@@ -514,7 +524,7 @@ export async function sweepCoinbaseFulfillments(
       cursor = (res as { cursor?: string }).cursor
       if (!cursor) break
     }
-    const rank: Record<Action, number> = { confirm: 0, deliver: 1, stuck: 2 }
+    const rank: Record<Action, number> = { confirm: 0, retry: 1, deliver: 2, stuck: 3 }
     // Within one action, never-pending records first, then the longest-waiting
     // pending ones, so a burst of pending delivered reports rotates fairly.
     const pendingOrder = (r: FulfillmentRecord) => ms(r.deliveredPendingAt ?? null) ?? -1
@@ -525,7 +535,10 @@ export async function sweepCoinbaseFulfillments(
       acted++
       try {
         if (action === 'confirm') await confirmFromCoinbase(env, plId, rec, now)
-        else if (action === 'stuck') await checkStuck(env, plId, rec, now)
+        else if (action === 'retry') {
+          const saved = await retryRefusedPayInvoice(env, plId, now)
+          if (saved?.status === 'paid') await reportDelivered(env, plId, saved, now)
+        } else if (action === 'stuck') await checkStuck(env, plId, rec, now)
         else await deliverIfSettled(env, plId, rec, now)
       } catch (err) {
         console.warn(

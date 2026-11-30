@@ -937,11 +937,13 @@ describe('Coinbase settle: tiered funders', () => {
   })
 
   it('a not-paid-out code without signed:false, or a different 409 code, stays a terminal refusal', async () => {
+    // ORDER_UNDERPAID signed:false is retried automatically since 2026-11-30
+    // (tests/coinbase-pay-refusal-retry.test.ts).
     for (const body of [
       { code: 'ORDER_NOT_PAID_OUT' },
       { code: 'ORDER_NOT_PAID_OUT', signed: true },
       { code: 'funder_tier_mismatch', signed: false },
-      { code: 'ORDER_UNDERPAID', signed: false },
+      { code: 'ORDER_INVOICE_MISMATCH', signed: false },
     ]) {
       const st = raceStub(T2, '105.00')
       st.orderStatus = 'payment_payout_completed'
@@ -953,12 +955,13 @@ describe('Coinbase settle: tiered funders', () => {
     }
   })
 
-  it('flag off: a 409 ORDER_NOT_PAID_OUT body is a terminal refusal as before', async () => {
+  it('flag off: a 409 ORDER_NOT_PAID_OUT body never steps back; it waits for the gated automatic retry', async () => {
     const st = raceStub(LEGACY, '105.00')
     st.orderStatus = 'payment_payout_completed'
     st.payAnswers.push({ status: 409, body: NOT_PAID_OUT })
     const { env, kv } = makeEnv()
     await handleRozoWebhook(await signed(ev('105.00')), env)
-    expect(rec(kv).status).toBe('failed_pay_invoice')
+    expect(rec(kv).status).toBe('pay_refused_retry')
+    expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
   })
 })

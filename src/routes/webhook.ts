@@ -29,8 +29,14 @@ import {
   reconcileStripeRecordWithProvider,
 } from './stripe-fulfillment'
 import { redactForAlert } from '../utils/alert-redaction'
-import { claimInvoiceKey } from './invoice-claim'
-import { acquireCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exec-gate'
+import { claimInvoiceKey, readInvoiceClaim } from './invoice-claim'
+import {
+  acquireCoinbaseExecGate,
+  coinbaseExplicitlyUnsettled,
+  readCoinbaseExecGate,
+  releaseCoinbaseExecGate,
+} from './coinbase-exec-gate'
+import { casUpdate } from './stripe-atomic'
 import { findExistingOrder } from './existing-order'
 import { lookupBudget } from './existing-order-endpoint'
 import { checkoutDeliveryPaused, recordPausedDelivery } from './checkout-control'
@@ -131,6 +137,12 @@ export type FulfillmentStatus =
   // payInvoiceRefusedBeforeSend): agentapi rejected the request before it
   // signed anything, so nothing was paid. Terminal; needs a human.
   | 'failed_pay_invoice'
+  // pay-invoice answered a definite unsigned refusal whose code can change
+  // with time or a signer fix (PAY_REFUSAL_RETRYABLE_CODES). NOT terminal:
+  // the cron sweep re-sends pay-invoice under the SAME exec gate holder a
+  // bounded number of times (retryRefusedPayInvoice), then moves it to
+  // `failed_pay_invoice`. The exec gate and the invoice claim stay held.
+  | 'pay_refused_retry'
   // The pay request was sent but its outcome is unknown: transport error,
   // timeout or 5xx. The payment may have gone out, so this is terminal for
   // paying (never re-paid, the exec gate is never released). The cron sweep
@@ -205,6 +217,8 @@ export interface FulfillmentRecord {
   // for such records; if it later reads used, the record becomes paid
   // (manual_review -> paid is a rank increase, allowed by saveRecordGuarded).
   bitrefillUnknownOrigin?: boolean
+  // Only while status is `pay_refused_retry` (kept afterwards for audit).
+  payRefusalRetry?: PayRefusalRetryState
   bitrefill?: {
     invoiceId: string
     nonce: string
@@ -230,6 +244,69 @@ export const TERMINAL_STATUSES: ReadonlySet<FulfillmentStatus> = new Set<Fulfill
   'failed_pay_invoice',
   'order_binding_failed',
 ])
+
+/** Automatic retry bookkeeping for a `pay_refused_retry` record. */
+export interface PayRefusalRetryState {
+  // Retries already sent by the sweep (0 right after the webhook's refusal).
+  attempts: number
+  nextAttemptAt: string
+  firstRefusedAt: string
+  // Exec gate holder the first attempt took. Every retry requires the gate to
+  // still be held by exactly this holder and never takes or releases it.
+  gateHolder: string
+  lastStatus: number
+  lastCode: string
+  // The exact optional fields of the first pay-invoice request, replayed.
+  expectedFunder?: string
+  rozoPaymentId?: string
+  paymentKind?: string
+}
+
+/**
+ * Signer refusal codes (HTTP 4xx, body `signed: false`) that are retried
+ * automatically. Only codes whose answer can change with time or with a signer
+ * fix. Never: ORDER_INVOICE_MISMATCH / ORDER_MISMATCH (wrong order for this
+ * invoice), ORDER_RECEIVER_BLOCKED (blocklisted receiver), ORDER_NOT_FOUND /
+ * ORDER_REF_MALFORMED, funder_tier_mismatch / funder_tier_refused (tier
+ * disagreement), PRE_SIGN_BINDING_MISMATCH and the test invoice guard. Signer
+ * 5xx answers (ORDER_UNREADABLE, TIER_GUARD_*) are not definite refusals and
+ * stay `pay_invoice_unknown`.
+ */
+export const PAY_REFUSAL_RETRYABLE_CODES: ReadonlySet<string> = new Set([
+  // The order's delivered amount plus the signer's underpay band does not
+  // cover the invoice. Fixed by a signer band / config change (order 0b70af8f,
+  // 2026-11-30: refused, signer fixed the same night, record stayed terminal).
+  'ORDER_UNDERPAID',
+  // The signer read the order before its payout status was visible (read
+  // lag). Changes with time. Tiers on, a first-attempt refusal is handled by
+  // the existing awaiting-payout path; this covers a retry seeing it.
+  'ORDER_NOT_PAID_OUT',
+  // Same as ORDER_NOT_PAID_OUT for TRON / TON alpha orders.
+  'ALPHA_ORDER_NOT_PAID_OUT',
+])
+
+// Operational numbers, agent-set (founder 2026-11-30: may be chosen by the
+// agent). Retries sent after the first refusal, the wait before each one
+// (index 0 = before the first retry; the cron ticks every 2 min, so each wait
+// is a lower bound), and a hard give-up measured from the first refusal that
+// also bounds ticks skipped while paused or while Coinbase cannot be read.
+export const PAY_REFUSAL_RETRY_MAX_ATTEMPTS = 5
+export const PAY_REFUSAL_RETRY_DELAYS_MS: readonly number[] = [2, 4, 6, 8, 10].map((m) => m * 60 * 1000)
+export const PAY_REFUSAL_RETRY_GIVE_UP_MS = 2 * 60 * 60 * 1000
+
+/**
+ * The retryable refusal code when pay-invoice answered a definite unsigned
+ * refusal (4xx per payInvoiceRefusedBeforeSend, parsed body with
+ * `signed === false`) whose code is in PAY_REFUSAL_RETRYABLE_CODES; null for
+ * everything else (2xx, 5xx, transport error, unparseable body, `signed`
+ * missing or true, any other code).
+ */
+export function payRefusalRetryCode(status: number, body: any): string | null {
+  if (!payInvoiceRefusedBeforeSend(status)) return null
+  if (body === null || typeof body !== 'object' || body.signed !== false) return null
+  const code = typeof body.code === 'string' ? body.code : null
+  return code && PAY_REFUSAL_RETRYABLE_CODES.has(code) ? code : null
+}
 
 export function fulfillmentKvKey(plId: string) {
   return `invoice-fulfillment:${plId}`
@@ -283,6 +360,11 @@ const STATUS_RANK: Record<FulfillmentStatus, number> = {
   payin_seen: 0,
   failed_insufficient_balance: 0,
   paying: 1,
+  // Above paying (the refusal answer lands over the attempt's `paying`) and
+  // below every terminal status, so no stale pre-pay or `paying` write can
+  // replace it. The sweep's retry enters `paying` with a checked direct write
+  // (enterPayingForRetry), never through the guarded save.
+  pay_refused_retry: 1.5,
   capture_pending: 2,
   pay_invoice_unknown: 2,
   manual_review: 3,
@@ -1036,7 +1118,7 @@ export async function settleCoinbaseEvent(
     rec,
     rozoPaymentId,
     settlesEvent,
-    TERMINAL_STATUSES.has(rec.status) || rec.status === 'paying',
+    TERMINAL_STATUSES.has(rec.status) || rec.status === 'paying' || rec.status === 'pay_refused_retry',
   )
   if (settling === 'duplicate') {
     rec.events.push({
@@ -1079,6 +1161,13 @@ export async function settleCoinbaseEvent(
   if (TERMINAL_STATUSES.has(rec.status)) {
     await saveRecordGuarded(env, plId, rec)
     return { ok: true, alreadyTerminal: rec.status, plId }
+  }
+
+  // A refused attempt is waiting for its automatic retry (cron sweep,
+  // retryRefusedPayInvoice), which holds the exec gate. No event pays it.
+  if (rec.status === 'pay_refused_retry') {
+    await saveRecordGuarded(env, plId, rec)
+    return { ok: true, pay_refusal_retry_pending: true, plId }
   }
 
   // 7. Decide whether to attempt pay-invoice for this event.
@@ -1542,6 +1631,10 @@ export async function settleCoinbaseEvent(
 
   // 10. Trigger pay-invoice. From here the gate is never released.
   let payResult: { ok: boolean; status: number; body: any }
+  // The order the binding re-read (its destination is the tier wallet).
+  const payOrderId = typeof binding.order?.id === 'string' ? binding.order.id : rozoPaymentId ?? undefined
+  // Alpha orders only (flag on): the signer routes by this field.
+  const payKindField = payKind === FUNDER_ALPHA_KIND ? payKind : undefined
   try {
     payResult = await callAgentApiPayInvoice(
       env,
@@ -1549,10 +1642,8 @@ export async function settleCoinbaseEvent(
       undefined,
       { line: 'checkout', waitUntil },
       funder.expectedFunder,
-      // The order the binding re-read (its destination is the tier wallet).
-      typeof binding.order?.id === 'string' ? binding.order.id : rozoPaymentId ?? undefined,
-      // Alpha orders only (flag on): the signer routes by this field.
-      payKind === FUNDER_ALPHA_KIND ? payKind : undefined,
+      payOrderId,
+      payKindField,
     )
   } catch (err: any) {
     payResult = { ok: false, status: 0, body: { error: err?.message ?? 'fetch threw' } }
@@ -1601,6 +1692,35 @@ export async function settleCoinbaseEvent(
     await stepBackFromPaying(env, plId, rec)
     await releaseCoinbaseExecGate(env, plId, eventId).catch(() => false)
     return deferAwaitingPayout(env, plId, null, eventId, eventType, rozoPaymentId, readPaymentStatus(binding.order))
+  } else if (payRefusalRetryCode(payResult.status, payResult.body)) {
+    // Definite unsigned refusal with a code that can change (see
+    // PAY_REFUSAL_RETRYABLE_CODES). Nothing was signed: give the day's
+    // headroom back. Not terminal and no alert yet: the cron sweep retries
+    // under this same exec gate holder (the gate and the invoice claim stay
+    // held) and alerts once when the retries run out.
+    await releaseReservation()
+    const code = payRefusalRetryCode(payResult.status, payResult.body) as string
+    const nowIso = new Date().toISOString()
+    rec.status = 'pay_refused_retry'
+    rec.failureReason = `agentapi pay-invoice ${payResult.status} ${code} (nothing signed; automatic retry scheduled)`
+    rec.payRefusalRetry = {
+      attempts: 0,
+      nextAttemptAt: new Date(Date.now() + PAY_REFUSAL_RETRY_DELAYS_MS[0]).toISOString(),
+      firstRefusedAt: nowIso,
+      gateHolder: eventId,
+      lastStatus: payResult.status,
+      lastCode: code,
+      ...(funder.expectedFunder ? { expectedFunder: funder.expectedFunder } : {}),
+      ...(payOrderId ? { rozoPaymentId: payOrderId } : {}),
+      ...(payKindField ? { paymentKind: payKindField } : {}),
+    }
+    rec.events.push({
+      kind: 'pay_invoice_refused_retry_scheduled',
+      at: nowIso,
+      event_id: eventId,
+      detail: { status: payResult.status, code, next_attempt_at: rec.payRefusalRetry.nextAttemptAt },
+    })
+    console.log(`[webhook] pay-invoice refused (${code}, nothing signed) for ${plId}; automatic retry scheduled`)
   } else if (payInvoiceRefusedBeforeSend(payResult.status)) {
     // A definite 4xx refusal means nothing was paid: give the day's headroom
     // back. Terminal, needs a human (the exec gate stays held; only the
@@ -1685,6 +1805,287 @@ export async function settleCoinbaseEvent(
     coinbaseResult: payResult.ok ? payResult.body : null,
     error: payResult.ok ? null : payResult.body,
   }
+}
+
+// ── Automatic retry of a definite unsigned refusal ──────────────────────────
+//
+// A `pay_refused_retry` record (see PAY_REFUSAL_RETRYABLE_CODES) is retried by
+// the cron sweep. Fund safety, in order:
+//   - nothing was signed by any earlier attempt (definite 4xx, signed:false);
+//   - Coinbase must read explicitly NOT settled right before the retry
+//     (coinbaseExplicitlyUnsettled); settled, expired or unrecognized → stop;
+//   - the exec gate must still be held by the first attempt's holder and the
+//     invoice claim by this crypto ref; the retry never takes, releases or
+//     re-keys either, so coupon / admin / UPI paths stay excluded throughout;
+//   - each attempt number is taken once in the DO (linearizable), so two
+//     overlapping sweeps can never both send attempt n;
+//   - the record enters `paying` before the send, so a crash mid-call is
+//     resolved by the sweep's Coinbase confirm path (never re-paid).
+
+export function payRefusalRetryKey(plId: string): string {
+  return `coinbase-pay-refusal-retry:v1:${plId}`
+}
+
+type RetrySlot = { n: number; final: boolean }
+
+function parseRetrySlot(raw: string | null): RetrySlot {
+  try {
+    const v = raw ? JSON.parse(raw) : null
+    if (v && typeof v.n === 'number') return { n: v.n, final: v.final === true }
+  } catch {
+    /* corrupt: treated as empty below, attempts are still bounded */
+  }
+  return { n: 0, final: false }
+}
+
+/** Take attempt `n` exactly once; refused once the retry has gone final. */
+async function claimRetryAttempt(env: Env, plId: string, n: number): Promise<boolean> {
+  return casUpdate<boolean>(env, payRefusalRetryKey(plId), (raw) => {
+    const cur = parseRetrySlot(raw)
+    if (cur.final || cur.n >= n) return { op: 'noop', result: false }
+    return { op: 'set', value: JSON.stringify({ n, final: false }), result: true }
+  })
+}
+
+/** Mark the retry final exactly once (the one terminal alert). */
+async function claimRetryFinal(env: Env, plId: string): Promise<boolean> {
+  return casUpdate<boolean>(env, payRefusalRetryKey(plId), (raw) => {
+    const cur = parseRetrySlot(raw)
+    if (cur.final) return { op: 'noop', result: false }
+    return { op: 'set', value: JSON.stringify({ n: cur.n, final: true }), result: true }
+  })
+}
+
+/** Due for the sweep: waiting record whose next attempt time has come. */
+export function payRefusalRetryDue(rec: FulfillmentRecord, now: number): boolean {
+  if (rec.status !== 'pay_refused_retry' || !rec.payRefusalRetry) return false
+  const next = Date.parse(rec.payRefusalRetry.nextAttemptAt)
+  return !Number.isFinite(next) || now >= next
+}
+
+/**
+ * Moves a `pay_refused_retry` record to `paying` before a retry is sent. The
+ * guarded save never lowers a status, so this writes directly, but only while
+ * the stored record is still waiting on this same attempt count.
+ */
+async function enterPayingForRetry(
+  env: Env,
+  plId: string,
+  rec: FulfillmentRecord,
+  attemptsBefore: number,
+): Promise<FulfillmentRecord | null> {
+  const stored = await loadRecord(env, plId)
+  if (!stored || stored.status !== 'pay_refused_retry' || stored.payRefusalRetry?.attempts !== attemptsBefore) return null
+  const out: FulfillmentRecord = {
+    ...stored,
+    ...rec,
+    events: mergeEvents(stored.events, rec.events),
+    webhookEventIds: Array.from(new Set([...(stored.webhookEventIds ?? []), ...(rec.webhookEventIds ?? [])])),
+  }
+  await saveRecord(env, plId, out)
+  return out
+}
+
+/**
+ * One sweep step for a due `pay_refused_retry` record. Returns the saved
+ * record when it changed, null when nothing was done this tick. Never throws
+ * on upstream failures (the sweep also catches).
+ */
+export async function retryRefusedPayInvoice(
+  env: Env,
+  plId: string,
+  now: number = Date.now(),
+): Promise<FulfillmentRecord | null> {
+  let rec = await loadRecord(env, plId)
+  if (!rec || !payRefusalRetryDue(rec, now)) return null
+  const state = rec.payRefusalRetry as PayRefusalRetryState
+  const nowIso = new Date(now).toISOString()
+  let invoiceAtomic: bigint | null = null
+  try {
+    invoiceAtomic = rec.invoiceAmountAtomic ? BigInt(rec.invoiceAmountAtomic) : null
+  } catch {
+    invoiceAtomic = null
+  }
+
+  // Terminal: failed_pay_invoice, one alert (the DO final mark makes it once).
+  const giveUp = async (reason: string, detail?: unknown): Promise<FulfillmentRecord> => {
+    const r = rec as FulfillmentRecord
+    r.status = 'failed_pay_invoice'
+    r.failureReason = `${reason} (last refusal ${state.lastStatus} ${state.lastCode}; ${state.attempts} automatic retries sent)`
+    r.events.push({ kind: 'pay_refusal_retry_gave_up', at: nowIso, detail: { reason, attempts: state.attempts } })
+    const saved = await saveRecordGuarded(env, plId, r)
+    if (saved.status === 'failed_pay_invoice' && (await claimRetryFinal(env, plId).catch(() => false))) {
+      await sendInvoiceFailureAlert(env, {
+        kind: 'failed_pay_invoice',
+        plId,
+        invoiceAtomic,
+        funderBalanceAtomic: null,
+        failureReason: r.failureReason,
+        ...(detail !== undefined ? { detail: JSON.stringify(detail) } : {}),
+        ...(state.expectedFunder ? { funderAddress: state.expectedFunder } : {}),
+      })
+    }
+    return saved
+  }
+
+  const firstMs = Date.parse(state.firstRefusedAt)
+  const windowEnded = !Number.isFinite(firstMs) || now - firstMs > PAY_REFUSAL_RETRY_GIVE_UP_MS
+  // No attempt slot above the maximum can exist, so nothing is in flight.
+  if (state.attempts >= PAY_REFUSAL_RETRY_MAX_ATTEMPTS) return giveUp('automatic retries exhausted')
+  // Emergency stop: no send, no attempt used. Checked before the slot is
+  // taken so a pause never burns attempts.
+  if (await checkoutDeliveryPaused(env)) return null
+
+  // Every step below runs for one runner per attempt number (DO CAS).
+  const n = state.attempts + 1
+  if (!(await claimRetryAttempt(env, plId, n))) {
+    // Another runner holds slot n. Past the window, its worker is long gone
+    // (a crash after the claim, before the record write): stop for good.
+    return windowEnded ? giveUp('automatic retry window ended') : null
+  }
+  if (windowEnded) return giveUp('automatic retry window ended')
+
+  // Schedules the next retry, or gives up when this was the last one.
+  const refusedAgain = async (status: number, code: string, body: unknown): Promise<FulfillmentRecord> => {
+    const r = rec as FulfillmentRecord
+    state.attempts = n
+    state.lastStatus = status
+    state.lastCode = code
+    if (n >= PAY_REFUSAL_RETRY_MAX_ATTEMPTS) return giveUp('automatic retries exhausted', body)
+    state.nextAttemptAt = new Date(now + PAY_REFUSAL_RETRY_DELAYS_MS[n]).toISOString()
+    r.status = 'pay_refused_retry'
+    r.payingAt = null
+    r.payRefusalRetry = state
+    r.failureReason = `agentapi pay-invoice ${status} ${code} (nothing signed; automatic retry ${n}/${PAY_REFUSAL_RETRY_MAX_ATTEMPTS} refused)`
+    r.events.push({
+      kind: 'pay_refusal_retry_refused',
+      at: nowIso,
+      detail: { attempt: n, status, code, next_attempt_at: state.nextAttemptAt },
+    })
+    console.log(`[coinbase-sweep] pay-invoice retry ${n} refused (${code}) for ${plId}; next at ${state.nextAttemptAt}`)
+    return r
+  }
+
+  // Coinbase must explicitly say NOT settled. Unreadable: this attempt is
+  // used without sending (bounded), the next one reads again.
+  const raw = await fetchCoinbasePayment(plId)
+  if (!raw) {
+    const r = await refusedAgain(0, 'COINBASE_UNREADABLE', { error: 'Coinbase status unreadable; nothing sent' })
+    return r.status === 'pay_refused_retry' ? saveRecordGuarded(env, plId, r) : r
+  }
+  if (pickCoinbaseCallerSafe(raw)?.settled) {
+    return giveUp('Coinbase already settled; the router retry paid nothing', { coinbase_status: raw?.status ?? null })
+  }
+  const unsettled = coinbaseExplicitlyUnsettled(raw)
+  if (!unsettled) {
+    return giveUp('Coinbase invoice is not payable (not recognized as unsettled)', { coinbase_status: raw?.status ?? null })
+  }
+
+  // Same exec gate holder and same crypto claim as the refused attempt.
+  const gate = await readCoinbaseExecGate(env, plId)
+  if (!gate || gate.holder !== state.gateHolder) {
+    return giveUp('exec gate no longer held by the refused attempt', { holder: gate?.holder ?? null })
+  }
+  const claim = await readInvoiceClaim(env, plId)
+  if (!claim || claim.channel !== 'crypto' || claim.ref !== plId) {
+    return giveUp('invoice claim no longer held by this crypto settlement', { channel: claim?.channel ?? null })
+  }
+
+  // Daily cap, as on the first attempt. Over the cap (or ledger down with the
+  // cap enforced) uses this attempt without sending.
+  const spendDay = new Date(now)
+  let reserved = false
+  let capRefusal: string | null = null
+  if (invoiceAtomic !== null) {
+    try {
+      if ((await reserveDailySpend(env, spendDay, invoiceAtomic, 'coinbase')) === null) capRefusal = 'coinbase daily settlement cap reached'
+      else reserved = true
+    } catch {
+      if (coinbaseDailyCapAtomic(env) !== null) capRefusal = 'coinbase daily ledger unavailable'
+    }
+  }
+  const release = async () => {
+    if (!reserved) return
+    reserved = false
+    await releaseDailySpend(env, spendDay, invoiceAtomic as bigint, 'coinbase').catch(() => undefined)
+  }
+
+  if (capRefusal) {
+    const r = await refusedAgain(0, 'DAILY_CAP', { error: capRefusal })
+    // Still waiting: the same status over the stored waiting record is an
+    // ordinary guarded save; anything higher stored wins.
+    return r.status === 'pay_refused_retry' ? saveRecordGuarded(env, plId, r) : r
+  }
+
+  rec.status = 'paying'
+  rec.payingAt = nowIso
+  rec.events.push({ kind: 'pay_refusal_retry_attempt', at: nowIso, detail: { attempt: n, gate_holder: state.gateHolder } })
+  const paying = await enterPayingForRetry(env, plId, rec, state.attempts)
+  if (!paying) {
+    await release()
+    return null
+  }
+  rec = paying
+  console.log(`[coinbase-sweep] pay-invoice retry ${n}/${PAY_REFUSAL_RETRY_MAX_ATTEMPTS} for ${plId}`)
+
+  let payResult: { ok: boolean; status: number; body: any }
+  try {
+    payResult = await callAgentApiPayInvoice(
+      env,
+      plId,
+      undefined,
+      { line: 'checkout' },
+      state.expectedFunder,
+      state.rozoPaymentId,
+      state.paymentKind,
+    )
+  } catch (err: any) {
+    payResult = { ok: false, status: 0, body: { error: err?.message ?? 'fetch threw' } }
+  }
+
+  const doneIso = new Date().toISOString()
+  const retryCode = payRefusalRetryCode(payResult.status, payResult.body)
+  if (payResult.ok && payInvoiceCaptured(payResult.body)) {
+    rec.status = 'paid'
+    rec.paidAt = doneIso
+    rec.coinbaseResult = payResult.body
+    rec.events.push({ kind: 'pay_refusal_retry_succeeded', at: doneIso, detail: { attempt: n, status: payResult.status } })
+  } else if (payResult.ok) {
+    rec.status = 'capture_pending'
+    rec.coinbaseResult = payResult.body
+    rec.events.push({
+      kind: 'pay_invoice_capture_pending',
+      at: doneIso,
+      detail: { attempt: n, status: payResult.status, session_status: payResult.body?.coinbase?.session?.status ?? null },
+    })
+  } else if (retryCode) {
+    await release()
+    rec = await refusedAgain(payResult.status, retryCode, payResult.body)
+    if (rec.status !== 'pay_refused_retry') return rec
+  } else if (payInvoiceRefusedBeforeSend(payResult.status)) {
+    // Definite refusal with a code that is not retried: terminal, one alert.
+    await release()
+    state.attempts = n
+    state.lastStatus = payResult.status
+    state.lastCode = typeof payResult.body?.code === 'string' ? payResult.body.code : 'no_code'
+    return giveUp(`agentapi pay-invoice ${payResult.status} on retry ${n}, not retryable`, payResult.body)
+  } else {
+    // Transport error, timeout or 5xx: the payment may have gone out. Same as
+    // the first attempt: reservation kept, gate kept, the sweep confirms.
+    rec.status = 'pay_invoice_unknown'
+    rec.failureReason = `agentapi pay-invoice ${payResult.status} (outcome unknown, retry ${n})`
+    rec.events.push({ kind: 'pay_invoice_unknown', at: doneIso, detail: { attempt: n, status: payResult.status, body: payResult.body } })
+    await sendInvoiceFailureAlert(env, {
+      kind: 'pay_invoice_unknown',
+      plId,
+      invoiceAtomic,
+      funderBalanceAtomic: null,
+      failureReason: rec.failureReason,
+      detail: JSON.stringify(payResult.body),
+      ...(state.expectedFunder ? { funderAddress: state.expectedFunder } : {}),
+    })
+  }
+  return saveRecordGuarded(env, plId, rec)
 }
 
 // ── Order binding ──────────────────────────────────────────────────────────
@@ -1996,6 +2397,8 @@ const ROUTER_STATES_IMPLYING_PAYIN = new Set([
   'paid',
   'capture_pending',
   'pay_invoice_unknown',
+  // Only reached after a pay attempt, i.e. after the payout landed.
+  'pay_refused_retry',
   'manual_review',
   'claimed_by_other_channel',
 ])
