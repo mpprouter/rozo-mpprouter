@@ -72,13 +72,16 @@ jobs:
             }
             test -s "$file"
             sum=$(sha256sum "$file" | cut -d ' ' -f 1)
-            echo "Semgrep rules $pack SHA-256: $sum" >> "$GITHUB_STEP_SUMMARY"
+            echo "Semgrep rules $pack SHA-256: $sum" | tee -a "$GITHUB_STEP_SUMMARY"
           done
       - name: Scan current JS/TS sources across remote branch tips (trusted weekly workflow)
         if: (github.event.schedule == '17 13 * * 2' || github.event_name == 'workflow_dispatch')
         run: |
           python3 -I tests/ci/test_scan_branch_sources.py
-          python3 -I scripts/ci/scan-branch-sources.py
+          status=0
+          python3 -I scripts/ci/scan-branch-sources.py || status=$?
+          if [ -s "$GITHUB_STEP_SUMMARY" ]; then head -n 6 "$GITHUB_STEP_SUMMARY"; fi
+          exit "$status"
       - name: Scan TypeScript, Node.js, and secrets (advisory findings)
         if: ${{ !cancelled() && steps.rules.outcome == 'success' }}
         env:
@@ -99,7 +102,8 @@ jobs:
             echo "::error::Semgrep process failed."
             exit 1
           fi
-          python3 -I - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PYTHON'
+          status=0
+          python3 -I - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PYTHON' || status=$?
           from collections import Counter
           import json, os, subprocess, sys, tempfile
           from pathlib import Path
@@ -181,3 +185,5 @@ jobs:
           if errors or missing or (not scanned and not base):
               sys.exit("Semgrep reported incomplete coverage.")
           PYTHON
+          if [ -s "$GITHUB_STEP_SUMMARY" ]; then cat "$GITHUB_STEP_SUMMARY"; fi
+          exit "$status"
