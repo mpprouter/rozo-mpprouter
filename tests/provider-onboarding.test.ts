@@ -24,6 +24,9 @@ import {
   listCatalogWithOverlay,
 } from '../src/services/catalog-overlay'
 import {
+  listPublishedProviders,
+  putProviderRecord,
+  rebuildIndex,
   validateRegistration,
   validateApiBaseUrl,
   routesForProvider,
@@ -691,6 +694,77 @@ describe('no refund is ever paid out of our pool for a direct route', () => {
       'utf8',
     )
     expect(src).toContain("'not-applicable-direct-settlement'")
+  })
+})
+
+describe('registry index integrity', () => {
+  const key = 'providerIndex:v1'
+  beforeEach(resetProviderCache)
+
+  it('preserves the stored index when a public read has cached an empty fallback', async () => {
+    const env = makeEnv()
+    await publish(env, makeRecord())
+    const original = env.MPP_STORE.store.get(key)
+    const read = vi.spyOn(env.MPP_STORE, 'get')
+    read.mockRejectedValueOnce(new Error('KV unavailable'))
+    expect(await listPublishedProviders(env)).toEqual([])
+    read.mockRejectedValueOnce(new Error('KV unavailable'))
+    await expect(putProviderRecord(env, makeRecord({ id: 'second' }))).rejects.toThrow('KV unavailable')
+    expect(env.MPP_STORE.store.get(key)).toBe(original)
+    await putProviderRecord(env, makeRecord({ id: 'second' }))
+    expect((await listPublishedProviders(env)).map(p => p.id)).toEqual(['acme', 'second'])
+  })
+
+  it('keeps a newer successful write cached when an older public read returns late', async () => {
+    const env = makeEnv()
+    await publish(env, makeRecord())
+    const original = env.MPP_STORE.store.get(key)
+    let finish!: (value: string) => void
+    vi.spyOn(env.MPP_STORE, 'get').mockImplementationOnce(() => new Promise<string>(resolve => { finish = resolve }))
+    const pending = listPublishedProviders(env)
+    await putProviderRecord(env, makeRecord({ id: 'second' }))
+    finish(original)
+    await pending
+    expect((await listPublishedProviders(env)).map(p => p.id)).toEqual(['acme', 'second'])
+  })
+
+  it.each(['{', '{}', '{"providers":[null]}', JSON.stringify({ providers: [makeRecord(), makeRecord()] })])('preserves malformed stored indexes', async raw => {
+    const env = makeEnv()
+    await env.MPP_STORE.put(key, raw)
+    await expect(putProviderRecord(env, makeRecord())).rejects.toThrow()
+    expect(env.MPP_STORE.store.get(key)).toBe(raw)
+  })
+
+  it('bootstraps a missing index with previously registered providers', async () => {
+    const env = makeEnv()
+    await env.MPP_STORE.put('provider:acme', JSON.stringify(makeRecord()))
+    await putProviderRecord(env, makeRecord({ id: 'second' }))
+    expect((await listPublishedProviders(env)).map(p => p.id)).toEqual(['acme', 'second'])
+  })
+
+  it('retains the previous index when a listed record cannot be recovered', async () => {
+    const env = makeEnv()
+    await publish(env, makeRecord())
+    const original = env.MPP_STORE.store.get(key)
+    await env.MPP_STORE.put('provider:second', '{')
+    await expect(rebuildIndex(env)).rejects.toThrow()
+    expect(env.MPP_STORE.store.get(key)).toBe(original)
+  })
+
+  it('never publishes an incomplete page or advances the cache on a write error', async () => {
+    const env = makeEnv()
+    await publish(env, makeRecord())
+    const original = env.MPP_STORE.store.get(key)
+    vi.spyOn(env.MPP_STORE, 'list').mockResolvedValueOnce({ keys: [], list_complete: false })
+    await expect(rebuildIndex(env)).rejects.toThrow('Incomplete provider listing')
+    const put = env.MPP_STORE.put.bind(env.MPP_STORE)
+    env.MPP_STORE.put = async (k: string, value: string) => {
+      if (k === key) throw new Error('write failed')
+      await put(k, value)
+    }
+    await expect(putProviderRecord(env, makeRecord({ id: 'second' }))).rejects.toThrow('write failed')
+    expect(env.MPP_STORE.store.get(key)).toBe(original)
+    expect((await listPublishedProviders(env)).map(p => p.id)).toEqual(['acme'])
   })
 })
 

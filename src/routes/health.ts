@@ -44,14 +44,14 @@ export async function handleHealth(env: Env): Promise<Response> {
     enabled: env.X402_ENABLED === 'true',
   }
 
-  // KV store check
+  // Read availability of the edge KV binding, including cached misses. The
+  // old probe deleted this key, so this requires no sentinel provisioning.
+  results.kv_probe = 'read'
   try {
-    await env.MPP_STORE.put('health:check', 'ok')
-    const val = await env.MPP_STORE.get('health:check')
-    await env.MPP_STORE.delete('health:check')
-    results.kv_store = val === 'ok' ? 'ok' : 'mismatch'
-  } catch (e: any) {
-    results.kv_store = `error: ${e.message}`
+    await env.MPP_STORE.get('health:check')
+    results.kv_store = 'ok'
+  } catch {
+    results.kv_store = 'error: read failed'
   }
 
   return new Response(JSON.stringify(results, null, 2), {
