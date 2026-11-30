@@ -34,6 +34,7 @@ import { decimalToAtomic } from './invoice-provider'
 import { funderTiersEnabled } from '../funder-address'
 import {
   type FulfillmentRecord,
+  COINBASE_PAYING_STALE_MS,
   FUNDER_WALLET,
   fetchCoinbasePayment,
   fetchRozoPaymentById,
@@ -54,7 +55,6 @@ export const SWEEP_MAX_RECORDS = 20
 const MAX_LIST_PAGES = 5
 
 const MIN = 60 * 1000
-const PAYING_STALE_MS = 10 * MIN
 const PENDING_GIVE_UP_MS = 30 * MIN
 const QUERY_FAIL_ALERT_MS = 30 * MIN
 const STUCK_ALERT_MS = 10 * MIN
@@ -101,7 +101,7 @@ function classify(env: Env, rec: FulfillmentRecord, now: number): Action | null 
   if (rec.status === 'capture_pending' || rec.status === 'pay_invoice_unknown') return 'confirm'
   if (rec.status === 'paying') {
     const since = payingSinceMs(rec)
-    return since !== null && now - since > PAYING_STALE_MS ? 'confirm' : null
+    return since !== null && now - since > COINBASE_PAYING_STALE_MS ? 'confirm' : null
   }
   if (rec.status === 'payin_seen' || rec.status === 'failed_insufficient_balance') {
     if (rec.alertedStuck || !rec.rozoPaymentId) return null

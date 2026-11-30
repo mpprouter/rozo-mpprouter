@@ -29,8 +29,8 @@ import {
   reconcileStripeRecordWithProvider,
 } from './stripe-fulfillment'
 import { redactForAlert } from '../utils/alert-redaction'
-import { claimInvoiceKey } from './invoice-claim'
-import { acquireCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exec-gate'
+import { claimInvoiceKey, readInvoiceClaim } from './invoice-claim'
+import { acquireCoinbaseExecGate, coinbaseExplicitlyUnsettled, readCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exec-gate'
 import { findExistingOrder } from './existing-order'
 import { lookupBudget } from './existing-order-endpoint'
 import { checkoutDeliveryPaused, recordPausedDelivery } from './checkout-control'
@@ -537,6 +537,21 @@ export interface PayInvoiceExpectedBinding {
  */
 export function payInvoiceRefusedBeforeSend(status: number): boolean {
   return status >= 400 && status < 500 && status !== 408 && status !== 499
+}
+
+const PAYOUT_READ_RETRIES = 2
+const PAYOUT_READ_DELAY_MS = 3_000
+export const COINBASE_PAYING_STALE_MS = 10 * 60_000
+
+async function stillPayable(plId: string, invoiceAtomic: bigint): Promise<boolean> {
+  try {
+    const raw = await fetchCoinbaseInvoicePayload(plId, AbortSignal.timeout(BINDING_READ_TIMEOUT_MS))
+    if (!coinbaseExplicitlyUnsettled(raw)) return false
+    const invoice = await normalizeCoinbasePayment(raw)
+    return invoice.payable && invoice.invoiceKey === plId && invoice.stablecoinAmountAtomic === invoiceAtomic.toString()
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -1541,19 +1556,47 @@ export async function settleCoinbaseEvent(
   }
 
   // 10. Trigger pay-invoice. From here the gate is never released.
-  let payResult: { ok: boolean; status: number; body: any }
+  const send = () => callAgentApiPayInvoice(
+    env, plId, undefined, { line: 'checkout', waitUntil }, funder.expectedFunder,
+    typeof binding.order?.id === 'string' ? binding.order.id : rozoPaymentId ?? undefined,
+    payKind === FUNDER_ALPHA_KIND ? payKind : undefined,
+  )
+  // The tier-wallet path already defers payout lag to its queue.
+  if (!funder.expectedFunder && !await stillPayable(plId, invoiceAtomic)) {
+    await releaseReservation()
+    rec.status = 'manual_review'
+    rec.failureReason = 'Coinbase invoice could not be confirmed unpaid and payable before signing'
+    rec = await saveRecordGuarded(env, plId, rec)
+    await sendInvoiceFailureAlert(env, {
+      kind: 'failed_pay_invoice', plId, invoiceAtomic, funderBalanceAtomic: balance, funderAddress,
+      failureReason: rec.failureReason ?? 'check Coinbase before any manual payment',
+    })
+    return { ok: true, plId, status: rec.status }
+  }
+  let payResult: Awaited<ReturnType<typeof send>>
   try {
-    payResult = await callAgentApiPayInvoice(
-      env,
-      plId,
-      undefined,
-      { line: 'checkout', waitUntil },
-      funder.expectedFunder,
-      // The order the binding re-read (its destination is the tier wallet).
-      typeof binding.order?.id === 'string' ? binding.order.id : rozoPaymentId ?? undefined,
-      // Alpha orders only (flag on): the signer routes by this field.
-      payKind === FUNDER_ALPHA_KIND ? payKind : undefined,
-    )
+    payResult = await send()
+    for (let retry = 0; !funder.expectedFunder && retry < PAYOUT_READ_RETRIES &&
+      isSignerNotPaidOutYet(payResult.status, payResult.body); retry++) {
+      await new Promise<void>(resolve => setTimeout(resolve, PAYOUT_READ_DELAY_MS))
+      const [holder, claim, paused] = await Promise.all([
+        readCoinbaseExecGate(env, plId),
+        readInvoiceClaim(env, plId),
+        checkoutDeliveryPaused(env),
+      ])
+      // Stay under the original reservation and gate. A late Worker must
+      // never resume sending after the sweep can have taken over paying.
+      if (holder?.holder !== eventId || holder.at !== gate.gate.at ||
+          claim?.channel !== 'crypto' || claim.ref !== plId) {
+        return { ok: true, plId, status: rec.status, deferred: 'coinbase_reconciliation' }
+      }
+      const payable = !paused && await stillPayable(plId, invoiceAtomic)
+      if (Date.now() - Date.parse(gate.gate.at) >= COINBASE_PAYING_STALE_MS) {
+        return { ok: true, plId, status: rec.status, deferred: 'coinbase_reconciliation' }
+      }
+      if (!payable || new Date().toISOString().slice(0, 10) !== spendDay.toISOString().slice(0, 10)) break
+      payResult = await send()
+    }
   } catch (err: any) {
     payResult = { ok: false, status: 0, body: { error: err?.message ?? 'fetch threw' } }
   }

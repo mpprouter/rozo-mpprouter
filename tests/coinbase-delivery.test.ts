@@ -814,9 +814,11 @@ describe('sweepCoinbaseFulfillments', () => {
   })
 
   it('delivery reporting is off unless ROZO_DELIVERED_REPORT_ENABLED=true (no POST, no attempts)', async () => {
-    const { calls } = stubFetch({ coinbase: boundCoinbaseLink(PL, '1.00', { status: 'COMPLETED', usageCount: 1 }) })
+    const { calls, up } = stubFetch()
     const { env, kv } = makeEnv({ ROZO_DELIVERED_REPORT_ENABLED: undefined })
     await handleRozoWebhook(await signedWebhookRequest(payoutEvent()), env)
+    expect(calls.pay).toBe(1)
+    up.coinbase = boundCoinbaseLink(PL, '1.00', { status: 'COMPLETED', usageCount: 1 })
     await sweepCoinbaseFulfillments(env)
     expect(readRec(kv).status).toBe('paid')
     expect(calls.delivered).toHaveLength(0)
