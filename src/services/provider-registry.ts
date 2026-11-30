@@ -496,6 +496,15 @@ export async function putProviderRecord(env: Env, record: ProviderRecord): Promi
   await refreshIndex(env, record)
 }
 
+function parseRegistryJson(raw: string): any {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    // Native parse errors can include excerpts from the stored record in logs.
+    throw new Error('Invalid provider registry JSON')
+  }
+}
+
 /** Read every authoritative row before publishing any reconstruction. */
 async function collectPublishedProviders(env: Env): Promise<ProviderRecord[]> {
   const providers: ProviderRecord[] = []
@@ -505,7 +514,7 @@ async function collectPublishedProviders(env: Env): Promise<ProviderRecord[]> {
     const page = await env.MPP_STORE.list({ prefix: RECORD_PREFIX, cursor })
     for (const key of page.keys) {
       const raw = await env.MPP_STORE.get(key.name)
-      const record: ProviderRecord | null = raw === null ? null : JSON.parse(raw)
+      const record: ProviderRecord | null = raw === null ? null : parseRegistryJson(raw)
       if (!record || typeof record.id !== 'string' || RECORD_PREFIX + record.id !== key.name ||
           !['pending', 'published', 'suspended'].includes(record.status)) {
         throw new Error('Incomplete provider record during index rebuild')
@@ -547,9 +556,10 @@ async function refreshIndex(env: Env, changed: ProviderRecord): Promise<void> {
   const raw = await env.MPP_STORE.get(INDEX_KEY)
   const providers: ProviderRecord[] = raw === null
     ? await collectPublishedProviders(env)
-    : JSON.parse(raw)?.providers
+    : parseRegistryJson(raw)?.providers
   if (!Array.isArray(providers) ||
-      !providers.every(p => p && typeof p.id === 'string' && p.id && p.status === 'published')) {
+      !providers.every(p => p && typeof p.id === 'string' && p.id && p.status === 'published') ||
+      new Set(providers.map(p => p.id)).size !== providers.length) {
     throw new Error('Invalid provider index')
   }
   const others = providers.filter(p => p.id !== changed.id)

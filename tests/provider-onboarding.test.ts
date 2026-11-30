@@ -728,7 +728,7 @@ describe('registry index integrity', () => {
     expect((await listPublishedProviders(env)).map(p => p.id)).toEqual(['acme', 'second'])
   })
 
-  it.each(['{', '{}', '{"providers":[null]}'])('preserves malformed stored indexes', async raw => {
+  it.each(['{', '{}', '{"providers":[null]}', JSON.stringify({ providers: [makeRecord(), makeRecord()] })])('preserves malformed stored indexes', async raw => {
     const env = makeEnv()
     await env.MPP_STORE.put(key, raw)
     await expect(putProviderRecord(env, makeRecord())).rejects.toThrow()
