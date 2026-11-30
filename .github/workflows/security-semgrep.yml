@@ -6,27 +6,61 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '17 13 * * 2,5'
+    - cron: '17 13 * * 2'
+    - cron: '17 13 * * 5'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: semgrep-${{ github.ref }}
+  group: semgrep-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   semgrep:
     name: semgrep-ce/scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
-      image: semgrep/semgrep
+      image: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 # 1.187.0
     steps:
-      - uses: actions/checkout@v4
-      - name: Scan TypeScript, Node.js, and secrets (advisory baseline)
-        run: >-
-          semgrep scan
-          --config p/typescript
-          --config p/nodejs
-          --config p/secrets
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: ${{ (github.event.schedule == '17 13 * * 2' || github.event_name == 'pull_request') && '0' || '1' }}
+          persist-credentials: false
+      - name: Scan current JS/TS sources across remote branch tips (trusted weekly workflow)
+        if: github.event.schedule == '17 13 * * 2'
+        run: |
+          python3 -I tests/ci/test_scan_branch_sources.py
+          python3 -I scripts/ci/scan-branch-sources.py
+      - name: Scan TypeScript, Node.js, and secrets (advisory findings)
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          report="$RUNNER_TEMP/semgrep.json"
+          set --
+          if [ -n "$PR_BASE" ]; then
+            git cat-file -e "${PR_BASE}^{commit}"
+            set -- --baseline-commit "$PR_BASE"
+          fi
+          semgrep scan "$@" --config p/typescript --config p/nodejs --config p/secrets \
+            --metrics=off --quiet --json --output "$report"
+          python3 -I - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PYTHON'
+          import html, json, os, sys
+          from pathlib import Path
+          data = json.loads(Path(sys.argv[1]).read_text())
+          if not isinstance(data["errors"], list) or not isinstance(data["results"], list):
+              sys.exit("Semgrep did not complete a valid scan")
+          for error in data["errors"]:
+              kind = error.get("type", "scanner error")
+              kind = kind[0] if isinstance(kind, list) and kind else kind
+              print(f"<pre>Incomplete: {html.escape(str(kind)[:80])} {html.escape(str(error.get('path', '')))}</pre>")
+          if data["errors"] or (not data["paths"]["scanned"] and not os.environ.get("PR_BASE")):
+              sys.exit("Semgrep reported incomplete coverage")
+          if not data["paths"]["scanned"]:
+              print("No eligible changed files in the PR differential scan.")
+          print(f"Semgrep scanned {len(data['paths']['scanned'])} files. "
+                f"Advisory findings: {len(data['results'])}.")
+          PYTHON
