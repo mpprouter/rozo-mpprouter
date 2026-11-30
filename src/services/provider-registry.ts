@@ -496,26 +496,35 @@ export async function putProviderRecord(env: Env, record: ProviderRecord): Promi
   await refreshIndex(env, record)
 }
 
-/**
- * Rebuild the index from the authoritative records.
- *
- * The recovery path for a lost index write, and the only place that pays
- * for a `list()`. Not on any request path.
- */
-export async function rebuildIndex(env: Env): Promise<ProviderIndex> {
+/** Read every authoritative row before publishing any reconstruction. */
+async function collectPublishedProviders(env: Env): Promise<ProviderRecord[]> {
   const providers: ProviderRecord[] = []
+  const cursors = new Set<string>()
   let cursor: string | undefined
-  do {
+  for (;;) {
     const page = await env.MPP_STORE.list({ prefix: RECORD_PREFIX, cursor })
     for (const key of page.keys) {
-      if (providers.length >= MAX_PROVIDERS) break
-      const rec = await getProviderRecord(env, key.name.slice(RECORD_PREFIX.length))
-      if (rec && rec.status === 'published') providers.push(rec)
+      const raw = await env.MPP_STORE.get(key.name)
+      const record: ProviderRecord | null = raw === null ? null : JSON.parse(raw)
+      if (!record || typeof record.id !== 'string' || RECORD_PREFIX + record.id !== key.name ||
+          !['pending', 'published', 'suspended'].includes(record.status)) {
+        throw new Error('Incomplete provider record during index rebuild')
+      }
+      if (record.status === 'published') providers.push(record)
+      if (providers.length > MAX_PROVIDERS) {
+        throw new ProviderValidationError('id', 'Provider registry is full.')
+      }
     }
-    cursor = page.list_complete ? undefined : page.cursor
-  } while (cursor && providers.length < MAX_PROVIDERS)
+    if (page.list_complete) return providers
+    if (!page.cursor || cursors.has(page.cursor)) throw new Error('Incomplete provider listing')
+    cursor = page.cursor
+    cursors.add(cursor)
+  }
+}
 
-  const index: ProviderIndex = { providers, builtAt: new Date().toISOString() }
+/** Rebuild only after all pages and records have been read successfully. */
+export async function rebuildIndex(env: Env): Promise<ProviderIndex> {
+  const index = { providers: await collectPublishedProviders(env), builtAt: new Date().toISOString() }
   await writeIndex(env, index)
   return index
 }
@@ -533,8 +542,17 @@ export async function rebuildIndex(env: Env): Promise<ProviderIndex> {
  * would be machinery guarding an event that does not happen.
  */
 async function refreshIndex(env: Env, changed: ProviderRecord): Promise<void> {
-  const current = await readIndex(env)
-  const others = current.providers.filter(p => p.id !== changed.id)
+  // Public reads may serve an empty overlay on error. A writer must observe
+  // the stored index itself, including on a retry after a failed public read.
+  const raw = await env.MPP_STORE.get(INDEX_KEY)
+  const providers: ProviderRecord[] = raw === null
+    ? await collectPublishedProviders(env)
+    : JSON.parse(raw)?.providers
+  if (!Array.isArray(providers) ||
+      !providers.every(p => p && typeof p.id === 'string' && p.id && p.status === 'published')) {
+    throw new Error('Invalid provider index')
+  }
+  const others = providers.filter(p => p.id !== changed.id)
   const next =
     changed.status === 'published' ? [...others, changed] : others
   if (next.length > MAX_PROVIDERS) {
@@ -563,6 +581,8 @@ async function readIndex(env: Env | undefined): Promise<ProviderIndex> {
   if (cache && cache.expiresAt > now) return cache.value
   if (inFlight) return inFlight
 
+  // A committed write can publish a newer cache while the KV read is pending.
+  const atStart = cache
   inFlight = (async () => {
     try {
       // `env?.` and not just `env.MPP_STORE?.` — a catalog surface may be
@@ -573,12 +593,12 @@ async function readIndex(env: Env | undefined): Promise<ProviderIndex> {
       const parsed = raw ? (JSON.parse(raw) as ProviderIndex) : EMPTY_INDEX
       const value =
         parsed && Array.isArray(parsed.providers) ? parsed : EMPTY_INDEX
-      cache = { value, expiresAt: Date.now() + CACHE_MS }
+      if (cache === atStart) cache = { value, expiresAt: Date.now() + CACHE_MS }
       return value
     } catch {
       // A registry read must never take the catalog down with it. An empty
       // overlay degrades to exactly today's behaviour: 674 snapshot routes.
-      cache = { value: EMPTY_INDEX, expiresAt: Date.now() + CACHE_MS }
+      if (cache === atStart) cache = { value: EMPTY_INDEX, expiresAt: Date.now() + CACHE_MS }
       return EMPTY_INDEX
     } finally {
       inFlight = null
@@ -589,8 +609,8 @@ async function readIndex(env: Env | undefined): Promise<ProviderIndex> {
 }
 
 async function writeIndex(env: Env, index: ProviderIndex): Promise<void> {
-  cache = { value: index, expiresAt: Date.now() + CACHE_MS }
   await env.MPP_STORE.put(INDEX_KEY, JSON.stringify(index))
+  cache = { value: index, expiresAt: Date.now() + CACHE_MS }
 }
 
 /** Every published provider. Snapshot routes are not included. */
