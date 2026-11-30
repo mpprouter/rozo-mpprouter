@@ -6,27 +6,186 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '17 13 * * 2,5'
+    - cron: '17 13 * * 2'
+    - cron: '17 13 * * 5'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: semgrep-${{ github.ref }}
+  group: semgrep-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   semgrep:
+    if: github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     name: semgrep-ce/scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
-      image: semgrep/semgrep
+      image: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 # 1.187.0
     steps:
-      - uses: actions/checkout@v4
-      - name: Scan TypeScript, Node.js, and secrets (advisory baseline)
-        run: >-
-          semgrep scan
-          --config p/typescript
-          --config p/nodejs
-          --config p/secrets
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Trust the mounted repository path in this job container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Fetch scan history without printing branch inventory
+        if: (github.event.schedule == '17 13 * * 2' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          CURRENT: ${{ github.sha }}
+        run: |
+          set -eu
+          if [ -n "$PR_BASE" ]; then
+            set -- "$PR_BASE" "$CURRENT"
+          else
+            set -- '+refs/heads/*:refs/remotes/origin/*'
+          fi
+          umask 077
+          errors="$RUNNER_TEMP/fetch-errors"
+          trap 'rm -f "$errors"' EXIT
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch --quiet \
+            --unshallow --no-tags --no-recurse-submodules origin "$@" >/dev/null 2>"$errors" || {
+            reason=transport
+            if grep -qi 'dubious ownership' "$errors"; then reason=repository-permissions; fi
+            if grep -qi 'not our ref\|couldn.t find remote ref\|unadvertised object' "$errors"; then reason=commit-unavailable; fi
+            if grep -qi 'unshallow on a complete' "$errors"; then reason=unexpected-checkout-depth; fi
+            echo "::error::Scan history fetch failed ($reason)."
+            exit 1
+          }
+      - name: Freeze official registry rules for this run
+        id: rules
+        run: |
+          set -eu
+          umask 077
+          rules="$RUNNER_TEMP/semgrep-rules"
+          mkdir "$rules"
+          for pack in typescript nodejs secrets; do
+            file="$rules/$pack.yaml"
+            curl -fsS --proto '=https' --connect-timeout 10 --max-time 60 --retry 2 \
+              "https://semgrep.dev/c/p/$pack" -o "$file" 2>/dev/null || {
+              echo "::error::Rule download failed."
+              exit 1
+            }
+            test -s "$file"
+            sum=$(sha256sum "$file" | cut -d ' ' -f 1)
+            echo "Semgrep rules $pack SHA-256: $sum" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Scan current JS/TS sources across remote branch tips (trusted weekly workflow)
+        if: (github.event.schedule == '17 13 * * 2' || github.event_name == 'workflow_dispatch')
+        run: |
+          python3 -I tests/ci/test_scan_branch_sources.py
+          status=0
+          python3 -I scripts/ci/scan-branch-sources.py || status=$?
+          if [ -s "$GITHUB_STEP_SUMMARY" ]; then head -n 6 "$GITHUB_STEP_SUMMARY"; fi
+          exit "$status"
+      - name: Scan TypeScript, Node.js, and secrets (advisory findings)
+        if: ${{ !cancelled() && steps.rules.outcome == 'success' }}
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          umask 077
+          report="$RUNNER_TEMP/semgrep.json"
+          trap 'rm -f "$report"' EXIT
+          status=0
+          python3 -I - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PYTHON' || status=$?
+          from collections import Counter
+          import json, os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          def read_report(path):
+              data = json.loads(path.read_text())
+              errors, findings, paths = data["errors"], data["results"], data["paths"]["scanned"]
+              if not all(isinstance(value, list) for value in (errors, findings, paths)):
+                  raise ValueError
+              if not all(isinstance(name, str) for name in paths) or not all(isinstance(e, dict) for e in errors):
+                  raise ValueError
+              return errors, len(findings), {Path(path).as_posix() for path in paths}
+
+          try:
+              base = os.environ.get("PR_BASE")
+              git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+              inventory = (["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only",
+                            "--diff-filter=ACM", "-z", base, "HEAD"] if base else ["ls-files", "-z"])
+              names = subprocess.check_output([*git, *inventory], stderr=subprocess.DEVNULL).split(b"\0")
+              files = []
+              for raw in filter(None, names):
+                  path = Path(os.fsdecode(raw))
+                  if not path.is_symlink() and path.is_file():
+                      files.append(path)
+              rules = Path(os.environ["RUNNER_TEMP"]) / "semgrep-rules"
+              args = ["semgrep", "scan", "--disable-version-check", "--oss-only", "--disable-nosem",
+                      "--no-git-ignore", "--metrics=off", "--quiet", "--json"]
+              for pack in ("typescript", "nodejs", "secrets"):
+                  args.extend(["--config", str(rules / (pack + ".yaml"))])
+              # A baseline filters findings but still parses unchanged files
+              # by default. Restrict PR parsing to the verified changed paths.
+              if not base or files:
+                  targets = ["./" + path.as_posix() for path in files] if base else ["."]
+                  compare = ["--baseline-commit", base] if base else []
+                  subprocess.run([*args, *compare, "--output", sys.argv[1], "--", *targets],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                  errors, findings, scanned = read_report(Path(sys.argv[1]))
+              else:
+                  errors, findings, scanned = [], 0, set()
+              extensions = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
+              missing = set()
+              for path in files:
+                  if path.suffix.lower() in extensions:
+                      missing.add(path.as_posix())
+              missing.difference_update(scanned)
+
+              # CE can skip module suffixes and files covered by repository ignores.
+              # Analyze those exact regular blobs using ordinary language suffixes.
+              if missing:
+                  with tempfile.TemporaryDirectory() as temp:
+                      work = Path(temp)
+                      corpus = work / "src"
+                      corpus.mkdir()
+                      (corpus / ".semgrepignore").write_text("# all sources in scope\n")
+                      mapped = {}
+                      total = 0
+                      suffixes = {".cts": ".ts", ".mts": ".ts", ".cjs": ".js", ".mjs": ".js"}
+                      for index, original in enumerate(sorted(missing)):
+                          suffix = Path(original).suffix.lower()
+                          name = str(index) + suffixes.get(suffix, suffix)
+                          obj = "HEAD:" + original
+                          size = int(subprocess.check_output([*git, "cat-file", "-s", obj], stderr=subprocess.DEVNULL))
+                          total += size
+                          if size > 4 * 1024 * 1024 or total > 512 * 1024 * 1024:
+                              raise ValueError
+                          with (corpus / name).open("xb") as out:
+                              subprocess.run([*git, "cat-file", "blob", obj], stdout=out,
+                                             stderr=subprocess.DEVNULL, check=True)
+                          mapped[name] = original
+                      extra = work / "scan.json"
+                      subprocess.run([*args, "--max-target-bytes=0", "--output", str(extra), "."],
+                                     cwd=corpus, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                      more_errors, more_findings, more_paths = read_report(extra)
+                      errors.extend(more_errors)
+                      findings += more_findings
+                      recovered = {mapped[name] for name in more_paths}
+                      scanned.update(recovered)
+                      missing.difference_update(recovered)
+
+              known = {"PartialParsing", "Timeout", "MatchingError", "ParseError", "OutOfMemory"}
+              categories = Counter()
+              for item in errors:
+                  kind = item["type"]
+                  kind = kind[0] if isinstance(kind, list) and kind else kind
+                  categories[kind if isinstance(kind, str) and kind in known else "ScannerError"] += 1
+          except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+              sys.exit("Invalid report, source inventory, or scanner execution.")
+          print(f"Files scanned: {len(scanned)}. Advisory findings: {findings}. "
+                f"Scanner errors: {len(errors)}. Missing sources: {len(missing)}.")
+          for category, count in sorted(categories.items()):
+              print(f"{category}: {count}.")
+          if errors or missing or (not scanned and not base):
+              sys.exit("Semgrep reported incomplete coverage.")
+          PYTHON
+          if [ -s "$GITHUB_STEP_SUMMARY" ]; then cat "$GITHUB_STEP_SUMMARY"; fi
+          exit "$status"
