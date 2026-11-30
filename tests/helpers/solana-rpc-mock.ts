@@ -18,6 +18,7 @@ export const PAYER = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin'
 /** The real build tx: fee payer creates both ATAs, owner untouched. */
 export function buildTx() {
   return {
+    slot: 470947815,
     meta: {
       err: null,
       preBalances: [138777489, 0, 0, 1, 0, 3388612899, 563055488440, 214030024851, 240130698],
@@ -43,6 +44,7 @@ export function buildTx() {
 /** A customer USDC transfer of `amount` base units into the owner's USDC ATA. */
 export function usdcTransferTx(amount: string) {
   return {
+    slot: 470950000,
     meta: {
       err: null,
       preBalances: [5000000, 2039280, 1488440],
@@ -64,9 +66,10 @@ export function usdcTransferTx(amount: string) {
   }
 }
 
-/** Native SOL sent to the owner. */
-export function solTransferTx(lamports: number) {
+/** Native SOL sent to the owner at `slot` (default: after the build slot). */
+export function solTransferTx(lamports: number, slot = 470950000) {
   return {
+    slot,
     meta: {
       err: null,
       preBalances: [10_000_000_000, 0, 1],
@@ -81,11 +84,15 @@ export function solTransferTx(lamports: number) {
 export interface ChainState {
   sigs: Record<string, string[]>
   lamports: number
-  tokenAccounts: Array<{ pubkey: string; amount: string }>
+  /** program defaults to the legacy SPL Token program. */
+  tokenAccounts: Array<{ pubkey: string; amount: string; program?: string }>
   txs: Record<string, unknown>
   /** Override one method's raw JSON-RPC answer (or throw). */
-  fail?: (method: string) => Response | 'throw' | null
+  fail?: (method: string, params: any[]) => Response | 'throw' | null
 }
+
+export const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+export const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 
 /** A clean, untouched pool address: only the build tx, zero balances. */
 export function cleanChain(): ChainState {
@@ -100,7 +107,7 @@ export function cleanChain(): ChainState {
 /** Answer one Solana JSON-RPC request body from `state`. */
 export function solanaRpcAnswer(state: ChainState, body: any): Response {
   const { method, params, id } = body
-  const forced = state.fail?.(method)
+  const forced = state.fail?.(method, params)
   if (forced === 'throw') throw new Error('rpc down')
   if (forced) return forced
   const ok = (result: unknown) => Response.json({ jsonrpc: '2.0', id, result })
@@ -112,7 +119,7 @@ export function solanaRpcAnswer(state: ChainState, body: any): Response {
     case 'getTokenAccountsByOwner':
       return ok({
         context: { slot: 1 },
-        value: state.tokenAccounts.map((a) => ({
+        value: state.tokenAccounts.filter((a) => (a.program ?? TOKEN_PROGRAM) === params[1]?.programId).map((a) => ({
           pubkey: a.pubkey,
           account: { data: { parsed: { info: { owner: OWNER, tokenAmount: { amount: a.amount } } } } },
         })),

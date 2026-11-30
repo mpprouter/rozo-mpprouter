@@ -24,14 +24,18 @@
  * So an untouched address shows only our own build (and possibly close)
  * transactions, none of which ever increases the owner's lamports or any token
  * balance it owns. The check: read the signatures of the owner, its USDC and
- * USDT ATAs and any other token account it owns, read every one of those
- * transactions, and require that none credited the owner (lamports) or a token
- * account owned by it, plus zero current balances. Anything else is not
- * "nothing received":
- *  - evidence of an inbound credit or a non-zero balance -> 'funds_found';
+ * USDT ATAs and any other token account it owns (SPL Token and Token-2022),
+ * read every one of those transactions, and require that none credited a
+ * token account owned by it, none credited the owner's lamports at or after
+ * the build slot, every token balance is zero, and the owner's lamports are
+ * fully explained by pre-build credits (normally 0; intents records such a
+ * non-customer baseline at build time). Anything else is not "nothing
+ * received":
+ *  - evidence of an inbound credit or a non-zero token balance -> 'funds_found';
  *  - an RPC error, timeout, rate limit, unexpected shape, a busy address
- *    (signature cap reached), a token account we did not read, or a hub-memo /
- *    malformed row -> 'unverifiable'.
+ *    (signature cap reached), a token account we did not read, an owner
+ *    lamport balance no read transaction explains, or a hub-memo / malformed
+ *    row -> 'unverifiable'.
  * Never throws, never writes.
  */
 import { address, getAddressEncoder, getProgramDerivedAddress } from '@solana/kit'
@@ -42,6 +46,7 @@ export const SOLANA_PUBLIC_RPC = 'https://api.mainnet-beta.solana.com'
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 const USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 const ATA_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'
 
 /** An address with this many signatures (or more) is not a fresh pool address. */
@@ -139,6 +144,13 @@ function accountKeyAt(keys: any[], i: number): string | null {
  * when the tx touches an owner token account outside `known`.
  */
 export function inboundCreditIn(tx: any, owner: string, known: ReadonlySet<string>): string | null {
+  const lamports = ownerLamportCredit(tx, owner)
+  if (lamports > 0n) return `lamports+${lamports}`
+  return tokenCreditIn(tx, owner, known)
+}
+
+/** Lamports credited to `owner` by one jsonParsed transaction (0n if none). */
+export function ownerLamportCredit(tx: any, owner: string): bigint {
   const meta = tx?.meta
   const keys = tx?.transaction?.message?.accountKeys
   if (!meta || !Array.isArray(keys)) throw new Unverifiable('tx: shape')
@@ -147,13 +159,39 @@ export function inboundCreditIn(tx: any, owner: string, known: ReadonlySet<strin
   if (!Array.isArray(pre) || !Array.isArray(post) || pre.length !== keys.length || post.length !== keys.length) {
     throw new Unverifiable('tx: balances shape')
   }
+  let credit = 0n
   for (let i = 0; i < keys.length; i++) {
     const k = accountKeyAt(keys, i)
     if (k === null) throw new Unverifiable('tx: key shape')
     if (k !== owner) continue
-    if (typeof pre[i] !== 'number' || typeof post[i] !== 'number') throw new Unverifiable('tx: lamports shape')
-    if (post[i] > pre[i]) return `lamports+${post[i] - pre[i]}`
+    if (!Number.isSafeInteger(pre[i]) || !Number.isSafeInteger(post[i])) throw new Unverifiable('tx: lamports shape')
+    if (post[i] > pre[i]) credit += BigInt(post[i] - pre[i])
   }
+  return credit
+}
+
+/**
+ * Our pool build tx: it creates BOTH of the owner's USDC and USDT ATAs (they
+ * appear after it and not before it). rozo-intents-api replenishPool
+ * (sol-intent-pool.ts:421-428) sends it while the pool row is still
+ * 'building', i.e. before any order can be assigned the address.
+ */
+function isAtaCreationTx(tx: any, usdcAta: string, usdtAta: string): boolean {
+  const keys = tx?.transaction?.message?.accountKeys
+  const preTok = tx?.meta?.preTokenBalances ?? []
+  const postTok = tx?.meta?.postTokenBalances ?? []
+  if (!Array.isArray(keys) || !Array.isArray(preTok) || !Array.isArray(postTok)) return false
+  const keysOf = (list: any[]) => new Set(list.map((b) => accountKeyAt(keys, b?.accountIndex)))
+  const before = keysOf(preTok)
+  const after = keysOf(postTok)
+  return after.has(usdcAta) && after.has(usdtAta) && !before.has(usdcAta) && !before.has(usdtAta)
+}
+
+/** Increase on any token account the owner owns, as evidence, or null. */
+function tokenCreditIn(tx: any, owner: string, known: ReadonlySet<string>): string | null {
+  const meta = tx?.meta
+  const keys = tx?.transaction?.message?.accountKeys
+  if (!meta || !Array.isArray(keys)) throw new Unverifiable('tx: shape')
   const preTok = meta.preTokenBalances ?? []
   const postTok = meta.postTokenBalances ?? []
   if (!Array.isArray(preTok) || !Array.isArray(postTok)) throw new Unverifiable('tx: token balances shape')
@@ -191,21 +229,29 @@ export async function checkSolanaDepositUnfunded(owner: string, rpcUrl?: string)
     const [usdcAta, usdtAta] = await Promise.all([ataOf(owner, USDC_MINT), ataOf(owner, USDT_MINT)])
     const known = new Set<string>([usdcAta, usdtAta])
 
-    const [ownerSigs, usdcSigs, usdtSigs, lamports, tokenAccounts] = await Promise.all([
+    const tokenAccountsOf = (programId: string) =>
+      rpc('getTokenAccountsByOwner', [owner, { programId }, { encoding: 'jsonParsed', commitment: 'confirmed' }])
+    const [ownerSigs, usdcSigs, usdtSigs, lamports, splAccounts, token2022Accounts] = await Promise.all([
       signaturesOf(rpc, owner),
       signaturesOf(rpc, usdcAta),
       signaturesOf(rpc, usdtAta),
       rpc('getBalance', [owner, { commitment: 'confirmed' }]),
-      rpc('getTokenAccountsByOwner', [owner, { programId: TOKEN_PROGRAM }, { encoding: 'jsonParsed', commitment: 'confirmed' }]),
+      tokenAccountsOf(TOKEN_PROGRAM),
+      tokenAccountsOf(TOKEN_2022_PROGRAM),
     ])
 
-    if (typeof lamports?.value !== 'number') return { kind: 'unverifiable', why: 'getBalance: shape' }
-    if (lamports.value > 0) return { kind: 'funds_found', evidence: `owner balance ${lamports.value} lamports` }
+    if (!Number.isSafeInteger(lamports?.value) || lamports.value < 0) {
+      return { kind: 'unverifiable', why: 'getBalance: shape' }
+    }
 
-    const accts = tokenAccounts?.value
-    if (!Array.isArray(accts)) return { kind: 'unverifiable', why: 'getTokenAccountsByOwner: shape' }
+    // Every token account the owner has, under both token programs.
+    const splList = splAccounts?.value
+    const t22List = token2022Accounts?.value
+    if (!Array.isArray(splList) || !Array.isArray(t22List)) {
+      return { kind: 'unverifiable', why: 'getTokenAccountsByOwner: shape' }
+    }
     const extras: string[] = []
-    for (const a of accts) {
+    for (const a of [...splList, ...t22List]) {
       const pubkey = a?.pubkey
       const amount = a?.account?.data?.parsed?.info?.tokenAmount?.amount
       if (typeof pubkey !== 'string' || typeof amount !== 'string' || !UINT_RE.test(amount)) {
@@ -225,10 +271,41 @@ export async function checkSolanaDepositUnfunded(owner: string, rpcUrl?: string)
         rpc('getTransaction', [s, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }]),
       ),
     )
+    if (txs.some((t) => !t)) return { kind: 'unverifiable', why: 'transaction not found' }
+
+    // The build slot: the earliest tx that created both ATAs. Before it the
+    // pool row was 'building' (not assignable, not on the webhook), so no
+    // customer could have had this address yet.
+    let buildSlot: number | null = null
+    for (const t of txs) {
+      if (isAtaCreationTx(t, usdcAta, usdtAta) && Number.isSafeInteger(t.slot)) {
+        buildSlot = buildSlot === null ? t.slot : Math.min(buildSlot, t.slot)
+      }
+    }
+
+    let preBuildLamports = 0n
     for (let i = 0; i < txs.length; i++) {
-      if (!txs[i]) return { kind: 'unverifiable', why: 'transaction not found' }
-      const credit = inboundCreditIn(txs[i], owner, known)
-      if (credit) return { kind: 'funds_found', evidence: `${sigs[i]}: ${credit}` }
+      const token = tokenCreditIn(txs[i], owner, known)
+      if (token) return { kind: 'funds_found', evidence: `${sigs[i]}: ${token}` }
+      const lamportCredit = ownerLamportCredit(txs[i], owner)
+      if (lamportCredit === 0n) continue
+      // A credit strictly before the build slot is the non-customer native
+      // baseline intents records at build time (record_sol_pool_native_baseline,
+      // sol-intent-pool.ts:1035-1046). Any later credit could be a customer.
+      if (buildSlot !== null && Number.isSafeInteger(txs[i].slot) && txs[i].slot < buildSlot) {
+        preBuildLamports += lamportCredit
+        continue
+      }
+      return { kind: 'funds_found', evidence: `${sigs[i]}: lamports+${lamportCredit}` }
+    }
+
+    // A built, unpaid owner rests at 0 lamports (the fee payer pays every fee
+    // and rent; sweeps drain it to exactly 0). A balance is acceptable only
+    // when the pre-build baseline credits fully explain it. A balance no read
+    // tx explains is ambiguous: not proof of a customer payment, not proof of
+    // nothing either.
+    if (BigInt(lamports.value) > preBuildLamports) {
+      return { kind: 'unverifiable', why: `owner balance ${lamports.value} lamports not explained by a read transaction` }
     }
     return { kind: 'unfunded' }
   } catch (e) {

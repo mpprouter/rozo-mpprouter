@@ -17,7 +17,9 @@ import {
   cleanChain,
   FEE_PAYER,
   OWNER,
+  PAYER,
   solanaRpcAnswer,
+  TOKEN_2022_PROGRAM,
   solTransferTx,
   usdcTransferTx,
   USDC_ATA,
@@ -97,9 +99,82 @@ describe('checkSolanaDepositUnfunded', () => {
     expect((await checkSolanaDepositUnfunded(OWNER)).kind).toBe('funds_found')
   })
 
-  it('non-zero owner lamports -> funds_found', async () => {
+  it('owner lamports no read tx explains -> unverifiable (not told "payment received")', async () => {
     state.lamports = 1_000_000
+    const r = await checkSolanaDepositUnfunded(OWNER)
+    expect(r.kind).toBe('unverifiable')
+    expect((r as any).why).toMatch(/not explained/)
+  })
+
+  it('a pre-build native baseline (credited before the build slot) -> unfunded', async () => {
+    state.sigs[OWNER] = ['early', BUILD_SIG]
+    state.txs.early = solTransferTx(1_000_000, 470947000)
+    state.lamports = 1_000_000
+    expect(await checkSolanaDepositUnfunded(OWNER)).toEqual({ kind: 'unfunded' })
+  })
+
+  it('a pre-build baseline does not cover a larger balance -> unverifiable', async () => {
+    state.sigs[OWNER] = ['early', BUILD_SIG]
+    state.txs.early = solTransferTx(1_000_000, 470947000)
+    state.lamports = 2_000_000
+    expect((await checkSolanaDepositUnfunded(OWNER)).kind).toBe('unverifiable')
+  })
+
+  it('a native credit in the build slot itself or later -> funds_found', async () => {
+    for (const slot of [470947815, 470947816]) {
+      state = cleanChain()
+      state.sigs[OWNER] = ['sol', BUILD_SIG]
+      state.txs.sol = solTransferTx(1_000_000, slot)
+      expect((await checkSolanaDepositUnfunded(OWNER)).kind).toBe('funds_found')
+    }
+  })
+
+  it('a native credit when no build tx was found -> funds_found (no baseline exemption)', async () => {
+    state.sigs = { [OWNER]: ['early'] }
+    state.txs = { early: solTransferTx(1_000_000, 1) }
     expect((await checkSolanaDepositUnfunded(OWNER)).kind).toBe('funds_found')
+  })
+
+  it('a Token-2022 account with a balance -> funds_found', async () => {
+    state.tokenAccounts.push({ pubkey: 'T22acct1111111111111111111111111111111111', amount: '7', program: TOKEN_2022_PROGRAM })
+    expect((await checkSolanaDepositUnfunded(OWNER)).kind).toBe('funds_found')
+  })
+
+  it('an empty Token-2022 account is read like any extra token account', async () => {
+    const t22 = 'T22acct1111111111111111111111111111111111'
+    state.tokenAccounts.push({ pubkey: t22, amount: '0', program: TOKEN_2022_PROGRAM })
+    state.sigs[t22] = ['t22credit']
+    state.txs.t22credit = {
+      slot: 470950000,
+      meta: {
+        preBalances: [1, 1],
+        postBalances: [1, 1],
+        preTokenBalances: [{ accountIndex: 1, owner: OWNER, uiTokenAmount: { amount: '0' } }],
+        postTokenBalances: [{ accountIndex: 1, owner: OWNER, uiTokenAmount: { amount: '3' } }],
+      },
+      transaction: { message: { accountKeys: [PAYER, t22] } },
+    }
+    expect((await checkSolanaDepositUnfunded(OWNER)).kind).toBe('funds_found')
+  })
+
+  it('Token-2022 enumeration RPC error -> unverifiable', async () => {
+    state.fail = (m, p) =>
+      m === 'getTokenAccountsByOwner' && p?.[1]?.programId === TOKEN_2022_PROGRAM
+        ? new Response('boom', { status: 503 })
+        : null
+    expect((await checkSolanaDepositUnfunded(OWNER)).kind).toBe('unverifiable')
+  })
+
+  it('no Token-2022 accounts: both programs are enumerated and the ok path is unchanged', async () => {
+    expect(await checkSolanaDepositUnfunded(OWNER)).toEqual({ kind: 'unfunded' })
+    expect(rpcCalls.filter((c) => c.method === 'getTokenAccountsByOwner')).toHaveLength(2)
+  })
+
+  it('too many token accounts across both programs -> unverifiable', async () => {
+    for (let i = 0; i < 4; i++) {
+      state.tokenAccounts.push({ pubkey: `Extra${i}111111111111111111111111111111111`, amount: '0', program: i % 2 ? TOKEN_2022_PROGRAM : undefined })
+    }
+    expect((await checkSolanaDepositUnfunded(OWNER)).kind).toBe('unverifiable')
   })
 
   it('non-zero token account balance -> funds_found', async () => {

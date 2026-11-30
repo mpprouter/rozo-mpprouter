@@ -558,7 +558,6 @@ describe('earlier order whose pay-in leg tx-match cannot read', () => {
       s.txs.sol = solTransferTx(1_000_000)
     }],
     ['a non-zero token balance', (s: ChainState) => { s.tokenAccounts[0].amount = '1' }],
-    ['a non-zero owner balance', (s: ChainState) => { s.lamports = 5000 }],
   ])('Solana order, %s -> 409 ORDER_ALREADY_ACTIVE funds_found', async (_k, mutate) => {
     for (const verdict of ['unsupported_chain', 'nothing_found']) {
       installFetchMock()
@@ -590,6 +589,17 @@ describe('earlier order whose pay-in leg tx-match cannot read', () => {
     expect(json.rozoPaymentId).toBe(old.id)
     expect(json.status).toBe('payment_expired')
     expect(json.expiresAt).toBe(PAST)
+    expect(createCalls).toEqual([])
+  })
+
+  it('Solana order, owner lamports with no crediting tx read -> unverifiable, not "received a payment"', async () => {
+    seedSolanaOrder(LINK)
+    solana.lamports = 5000
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain')
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.code).toBe('PAYMENT_EXPIRED')
+    expect(json.reason).toBe('previous_order_unverifiable')
     expect(createCalls).toEqual([])
   })
 
