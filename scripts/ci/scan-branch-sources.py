@@ -84,8 +84,10 @@ def scan():
         if not targets:
             raise RuntimeError("no JavaScript or TypeScript sources inventoried")
         report = work / "scan.json"
+        rule_dir = Path(os.environ["RUNNER_TEMP"]) / "semgrep-rules"
         process = subprocess.run([
-            "semgrep", "scan", "--config", "p/typescript", "--config", "p/nodejs",
+            "semgrep", "scan", "--disable-version-check", "--oss-only", "--config", str(rule_dir / "typescript.yaml"),
+            "--config", str(rule_dir / "nodejs.yaml"),
             "--disable-nosem", "--no-git-ignore", "--metrics=off", "--max-target-bytes=0",
             "--quiet", "--json", "--output", str(report), ".",
         ], cwd=corpus, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -100,6 +102,8 @@ def scan():
         unattributed = bool(process.returncode)
         details = []
         for error in errors:
+            if not isinstance(error, dict):
+                raise ValueError("invalid error record")
             name = Path(error.get("path") or "").as_posix()
             kind = error.get("type")
             if isinstance(kind, list):

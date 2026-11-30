@@ -24,7 +24,7 @@ class BranchSources(unittest.TestCase):
         os.chdir(self.repo)
         self.enterContext(patch.dict(os.environ, {
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-            "GITHUB_STEP_SUMMARY": str(self.repo / "summary"),
+            "GITHUB_STEP_SUMMARY": str(self.repo / "summary"), "RUNNER_TEMP": str(self.repo),
         }))
         self.git("init", "-q", "--template=", "-b", "main")
         Path("module.ts").write_text('throw Error("this code must not execute")\n')
@@ -50,8 +50,6 @@ class BranchSources(unittest.TestCase):
         def run_or_scan(cmd, *args, **kwargs):
             if cmd[0] != "semgrep":
                 return run(cmd, *args, **kwargs)
-            if outcome == "process error":
-                raise subprocess.CalledProcessError(2, ["semgrep"])
             source = kwargs["cwd"]
             included = sorted(p.relative_to(source).as_posix() for p in source.rglob("*.ts"))
             self.assertEqual(len(included), 2)
@@ -61,7 +59,7 @@ class BranchSources(unittest.TestCase):
                 report = {"paths": {"scanned": included if outcome != "missing file" else []},
                           "results": [], "errors": [{"type": "Timeout", "path": included[0]}] if outcome == "timeout" else []}
                 Path(cmd[cmd.index("--output") + 1]).write_text(json.dumps(report))
-            return subprocess.CompletedProcess(cmd, 0)
+            return subprocess.CompletedProcess(cmd, 2 if outcome == "process error" else 0)
 
         with patch.object(subprocess, "run", side_effect=run_or_scan):
             yield
@@ -84,6 +82,7 @@ class BranchSources(unittest.TestCase):
         self.assertIn("incomplete", summary)
         self.assertIn("Missing from scanner report", summary)
         self.assertIn("Timeout:", summary)
+        self.assertIn("Scanner process failed.", summary)
 
 
 if __name__ == "__main__":
