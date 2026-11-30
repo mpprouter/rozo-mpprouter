@@ -10,6 +10,7 @@ import {
   handleRozoWebhook,
   payRefusalRetryCode,
   retryRefusedPayInvoice,
+  saveRecordGuarded,
   PAY_REFUSAL_RETRY_DELAYS_MS,
   PAY_REFUSAL_RETRY_MAX_ATTEMPTS,
   type FulfillmentRecord,
@@ -327,6 +328,54 @@ describe('sweep retry', () => {
     release()
     await Promise.all([p1, p2])
     expect(calls.pay).toHaveLength(2)
+  })
+})
+
+describe('in-flight retry coordination (codex P1 follow-ups)', () => {
+  it('past the window, a runner cannot go terminal while another attempt is being sent', async () => {
+    const { env, kv, calls, up } = await refusedFirst({ status: 409, body: UNDERPAID }, [{ status: 200, body: CAPTURED_BODY }])
+    let release!: () => void
+    up.payGate = new Promise<void>((r) => (release = r))
+    const p1 = retryRefusedPayInvoice(env, PL, Date.now() + 3 * MIN)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calls.pay).toHaveLength(2) // attempt 1 is in flight
+    // A stale runner far past the window reads the waiting copy.
+    const stale = rec(kv)
+    stale.status = 'pay_refused_retry'
+    const realGet = kv.get
+    kv.get = async (k: string) => (k === KEY ? JSON.stringify(stale) : realGet(k))
+    expect(await retryRefusedPayInvoice(env, PL, Date.now() + 5 * 60 * MIN)).toBeNull()
+    kv.get = realGet
+    expect(rec(kv).status).toBe('paying')
+    expect(calls.dingtalk).toHaveLength(0)
+    release()
+    await p1
+    expect(rec(kv).status).toBe('paid')
+    expect(calls.pay).toHaveLength(2)
+    expect(calls.dingtalk).toHaveLength(0)
+  })
+
+  it('a stale waiting write never replaces the paying of an in-flight retry', async () => {
+    const { env, kv, up } = await refusedFirst({ status: 409, body: UNDERPAID }, ['throw'])
+    const staleWaiting = rec(kv)
+    let release!: () => void
+    up.payGate = new Promise<void>((r) => (release = r))
+    const p1 = retryRefusedPayInvoice(env, PL, Date.now() + 3 * MIN)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(rec(kv).status).toBe('paying')
+    // A webhook event that loaded the record before the retry started saves it.
+    await saveRecordGuarded(env, PL, staleWaiting)
+    expect(rec(kv).status).toBe('paying')
+    release()
+    await p1
+    expect(rec(kv).status).toBe('pay_invoice_unknown')
+  })
+
+  it('the retry may still record its own refusal over its paying', async () => {
+    const { env, kv } = await refusedFirst({ status: 409, body: UNDERPAID })
+    await retryRefusedPayInvoice(env, PL, Date.now() + 3 * MIN)
+    expect(rec(kv).status).toBe('pay_refused_retry')
+    expect(rec(kv).payRefusalRetry?.attempts).toBe(1)
   })
 })
 

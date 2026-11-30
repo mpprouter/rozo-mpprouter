@@ -387,6 +387,19 @@ function keepStoredStatus(stored: FulfillmentStatus, next: FulfillmentStatus): b
 }
 
 /**
+ * A `pay_refused_retry` write must not replace the `paying` of a retry that is
+ * being sent (that would hide an in-flight request from the sweep's confirm
+ * path). Only the retry's own outcome, which carries a higher attempt count,
+ * may: a stale copy (webhook event, slow writer) carries the count from
+ * before the retry entered `paying`. The webhook's first refusal is not
+ * affected: its stored `paying` has no retry state yet.
+ */
+function staleRetryWait(stored: FulfillmentRecord, rec: FulfillmentRecord): boolean {
+  if (stored.status !== 'paying' || rec.status !== 'pay_refused_retry' || !stored.payRefusalRetry) return false
+  return (rec.payRefusalRetry?.attempts ?? -1) <= stored.payRefusalRetry.attempts
+}
+
+/**
  * Save with a re-read so the webhook and the cron sweep cannot roll each other
  * back: a write never lowers the stored status rank (STATUS_RANK); on a kept
  * status the events are still merged. `deliveredReported` and the one-shot
@@ -405,7 +418,7 @@ export async function saveRecordGuarded(
   const stored = await loadRecord(env, plId)
   let out: FulfillmentRecord = rec
   if (stored) {
-    const keepStored = keepStoredStatus(stored.status, rec.status)
+    const keepStored = keepStoredStatus(stored.status, rec.status) || staleRetryWait(stored, rec)
     const base = keepStored ? stored : rec
     out = {
       ...base,
@@ -1826,33 +1839,81 @@ export function payRefusalRetryKey(plId: string): string {
   return `coinbase-pay-refusal-retry:v1:${plId}`
 }
 
-type RetrySlot = { n: number; final: boolean }
+// DO state machine for one invoice's retries (linearizable):
+//   claimed  → a runner owns attempt n (token) but has sent nothing;
+//   sending  → that runner committed to send (beginRetrySend); only it can
+//              finish it (finishRetrySend) and no final mark is possible;
+//   done     → attempt n ended (record written).
+// `final` (the one terminal transition and alert) is refused while an attempt
+// is `sending`, and a `claimed` runner whose slot went final can never begin
+// sending. A runner that crashed after `sending` left the record in `paying`,
+// which the sweep's Coinbase confirm path resolves (never this retry path).
+type RetrySlot = { n: number; final: boolean; phase: 'claimed' | 'sending' | 'done'; token: string; at: string }
+
+// A `claimed` slot older than this was abandoned before sending (the worker
+// died between the claim and the send commit); the same attempt number may be
+// re-claimed. Well above any single cron invocation. Agent-set.
+export const PAY_REFUSAL_RETRY_STALE_CLAIM_MS = 15 * 60 * 1000
 
 function parseRetrySlot(raw: string | null): RetrySlot {
+  if (!raw) return { n: 0, final: false, phase: 'done', token: '', at: '' }
   try {
-    const v = raw ? JSON.parse(raw) : null
-    if (v && typeof v.n === 'number') return { n: v.n, final: v.final === true }
+    const v = JSON.parse(raw)
+    if (v && typeof v.n === 'number' && (v.phase === 'claimed' || v.phase === 'sending' || v.phase === 'done')) {
+      return { n: v.n, final: v.final === true, phase: v.phase, token: String(v.token ?? ''), at: String(v.at ?? '') }
+    }
   } catch {
-    /* corrupt: treated as empty below, attempts are still bounded */
+    /* corrupt: fail closed below */
   }
-  return { n: 0, final: false }
+  // Corrupt: no further attempt can be claimed; only the final mark remains.
+  return { n: PAY_REFUSAL_RETRY_MAX_ATTEMPTS, final: false, phase: 'done', token: '', at: '' }
 }
 
-/** Take attempt `n` exactly once; refused once the retry has gone final. */
-async function claimRetryAttempt(env: Env, plId: string, n: number): Promise<boolean> {
-  return casUpdate<boolean>(env, payRefusalRetryKey(plId), (raw) => {
+/** Take attempt `n` once (or re-take an abandoned, never-sent claim of n). Returns the owner token. */
+async function claimRetryAttempt(env: Env, plId: string, n: number, now: number): Promise<string | null> {
+  const token = crypto.randomUUID()
+  return casUpdate<string | null>(env, payRefusalRetryKey(plId), (raw) => {
     const cur = parseRetrySlot(raw)
-    if (cur.final || cur.n >= n) return { op: 'noop', result: false }
-    return { op: 'set', value: JSON.stringify({ n, final: false }), result: true }
+    const abandoned =
+      cur.n === n && cur.phase === 'claimed' && !(now - Date.parse(cur.at) < PAY_REFUSAL_RETRY_STALE_CLAIM_MS)
+    if (cur.final || cur.phase === 'sending' || (cur.n >= n && !abandoned)) return { op: 'noop', result: null }
+    const next: RetrySlot = { n, final: false, phase: 'claimed', token, at: new Date(now).toISOString() }
+    return { op: 'set', value: JSON.stringify(next), result: token }
   })
 }
 
-/** Mark the retry final exactly once (the one terminal alert). */
-async function claimRetryFinal(env: Env, plId: string): Promise<boolean> {
+/** Commit to send attempt `n`: only its owner, only while not final. */
+async function beginRetrySend(env: Env, plId: string, n: number, token: string): Promise<boolean> {
   return casUpdate<boolean>(env, payRefusalRetryKey(plId), (raw) => {
     const cur = parseRetrySlot(raw)
-    if (cur.final) return { op: 'noop', result: false }
-    return { op: 'set', value: JSON.stringify({ n: cur.n, final: true }), result: true }
+    if (cur.final || cur.n !== n || cur.token !== token || cur.phase !== 'claimed') return { op: 'noop', result: false }
+    return { op: 'set', value: JSON.stringify({ ...cur, phase: 'sending' }), result: true }
+  })
+}
+
+/** Attempt `n` ended (its outcome is written). Never throws. */
+async function finishRetrySend(env: Env, plId: string, n: number, token: string): Promise<void> {
+  await casUpdate<null>(env, payRefusalRetryKey(plId), (raw) => {
+    const cur = parseRetrySlot(raw)
+    if (cur.n !== n || cur.token !== token) return { op: 'noop', result: null }
+    return { op: 'set', value: JSON.stringify({ ...cur, phase: 'done' }), result: null }
+  }).catch(() => undefined)
+}
+
+/**
+ * Mark the retry final exactly once (the one terminal transition and alert).
+ * Refused while an attempt is being sent (an in-flight request may still pay);
+ * `ownToken` lets the owner of a sending attempt finalize its own outcome.
+ */
+// 'won' = this call set the final mark (alert); 'already' = set earlier (save
+// the terminal status again, no second alert: an earlier giveUp may have died
+// before its save); 'busy' = an attempt is being sent, do nothing.
+async function claimRetryFinal(env: Env, plId: string, ownToken?: string): Promise<'won' | 'already' | 'busy'> {
+  return casUpdate<'won' | 'already' | 'busy'>(env, payRefusalRetryKey(plId), (raw) => {
+    const cur = parseRetrySlot(raw)
+    if (cur.final) return { op: 'noop', result: 'already' }
+    if (cur.phase === 'sending' && cur.token !== ownToken) return { op: 'noop', result: 'busy' }
+    return { op: 'set', value: JSON.stringify({ ...cur, phase: 'done', final: true }), result: 'won' }
   })
 }
 
@@ -1907,14 +1968,21 @@ export async function retryRefusedPayInvoice(
     invoiceAtomic = null
   }
 
-  // Terminal: failed_pay_invoice, one alert (the DO final mark makes it once).
-  const giveUp = async (reason: string, detail?: unknown): Promise<FulfillmentRecord> => {
+  // Owner token of the attempt this runner claimed (none before the claim).
+  let token: string | undefined
+
+  // Terminal: failed_pay_invoice, one alert. The DO final mark comes FIRST and
+  // is refused while another runner's attempt is being sent, so the record
+  // never turns terminal (and admin-clearable) under an in-flight request.
+  const giveUp = async (reason: string, detail?: unknown): Promise<FulfillmentRecord | null> => {
+    const fin = await claimRetryFinal(env, plId, token).catch(() => 'busy' as const)
+    if (fin === 'busy') return null
     const r = rec as FulfillmentRecord
     r.status = 'failed_pay_invoice'
     r.failureReason = `${reason} (last refusal ${state.lastStatus} ${state.lastCode}; ${state.attempts} automatic retries sent)`
     r.events.push({ kind: 'pay_refusal_retry_gave_up', at: nowIso, detail: { reason, attempts: state.attempts } })
     const saved = await saveRecordGuarded(env, plId, r)
-    if (saved.status === 'failed_pay_invoice' && (await claimRetryFinal(env, plId).catch(() => false))) {
+    if (fin === 'won' && saved.status === 'failed_pay_invoice') {
       await sendInvoiceFailureAlert(env, {
         kind: 'failed_pay_invoice',
         plId,
@@ -1938,15 +2006,17 @@ export async function retryRefusedPayInvoice(
 
   // Every step below runs for one runner per attempt number (DO CAS).
   const n = state.attempts + 1
-  if (!(await claimRetryAttempt(env, plId, n))) {
-    // Another runner holds slot n. Past the window, its worker is long gone
-    // (a crash after the claim, before the record write): stop for good.
+  token = (await claimRetryAttempt(env, plId, n, now)) ?? undefined
+  if (!token) {
+    // Another runner holds slot n. Past the window, stop for good: the final
+    // mark is refused while that runner is sending, and once it is set the
+    // other runner can no longer begin sending.
     return windowEnded ? giveUp('automatic retry window ended') : null
   }
   if (windowEnded) return giveUp('automatic retry window ended')
 
   // Schedules the next retry, or gives up when this was the last one.
-  const refusedAgain = async (status: number, code: string, body: unknown): Promise<FulfillmentRecord> => {
+  const refusedAgain = async (status: number, code: string, body: unknown): Promise<FulfillmentRecord | null> => {
     const r = rec as FulfillmentRecord
     state.attempts = n
     state.lastStatus = status
@@ -1968,10 +2038,16 @@ export async function retryRefusedPayInvoice(
 
   // Coinbase must explicitly say NOT settled. Unreadable: this attempt is
   // used without sending (bounded), the next one reads again.
+  // Saves a still-waiting record and ends this (unsent) attempt.
+  const saveWaiting = async (r: FulfillmentRecord | null): Promise<FulfillmentRecord | null> => {
+    if (!r || r.status !== 'pay_refused_retry') return r
+    const saved = await saveRecordGuarded(env, plId, r)
+    await finishRetrySend(env, plId, n, token as string)
+    return saved
+  }
   const raw = await fetchCoinbasePayment(plId)
   if (!raw) {
-    const r = await refusedAgain(0, 'COINBASE_UNREADABLE', { error: 'Coinbase status unreadable; nothing sent' })
-    return r.status === 'pay_refused_retry' ? saveRecordGuarded(env, plId, r) : r
+    return saveWaiting(await refusedAgain(0, 'COINBASE_UNREADABLE', { error: 'Coinbase status unreadable; nothing sent' }))
   }
   if (pickCoinbaseCallerSafe(raw)?.settled) {
     return giveUp('Coinbase already settled; the router retry paid nothing', { coinbase_status: raw?.status ?? null })
@@ -2011,10 +2087,9 @@ export async function retryRefusedPayInvoice(
   }
 
   if (capRefusal) {
-    const r = await refusedAgain(0, 'DAILY_CAP', { error: capRefusal })
     // Still waiting: the same status over the stored waiting record is an
     // ordinary guarded save; anything higher stored wins.
-    return r.status === 'pay_refused_retry' ? saveRecordGuarded(env, plId, r) : r
+    return saveWaiting(await refusedAgain(0, 'DAILY_CAP', { error: capRefusal }))
   }
 
   rec.status = 'paying'
@@ -2026,6 +2101,14 @@ export async function retryRefusedPayInvoice(
     return null
   }
   rec = paying
+  // Commit to send in the DO. Refused only when the retry went final (its
+  // terminal save outranks this `paying`) or the claim was superseded; either
+  // way nothing is sent, and a `paying` left behind is resolved from Coinbase
+  // by the sweep's confirm path.
+  if (!(await beginRetrySend(env, plId, n, token))) {
+    await release()
+    return null
+  }
   console.log(`[coinbase-sweep] pay-invoice retry ${n}/${PAY_REFUSAL_RETRY_MAX_ATTEMPTS} for ${plId}`)
 
   let payResult: { ok: boolean; status: number; body: any }
@@ -2060,8 +2143,7 @@ export async function retryRefusedPayInvoice(
     })
   } else if (retryCode) {
     await release()
-    rec = await refusedAgain(payResult.status, retryCode, payResult.body)
-    if (rec.status !== 'pay_refused_retry') return rec
+    return saveWaiting(await refusedAgain(payResult.status, retryCode, payResult.body))
   } else if (payInvoiceRefusedBeforeSend(payResult.status)) {
     // Definite refusal with a code that is not retried: terminal, one alert.
     await release()
@@ -2085,7 +2167,9 @@ export async function retryRefusedPayInvoice(
       ...(state.expectedFunder ? { funderAddress: state.expectedFunder } : {}),
     })
   }
-  return saveRecordGuarded(env, plId, rec)
+  const saved = await saveRecordGuarded(env, plId, rec)
+  await finishRetrySend(env, plId, n, token)
+  return saved
 }
 
 // ── Order binding ──────────────────────────────────────────────────────────
