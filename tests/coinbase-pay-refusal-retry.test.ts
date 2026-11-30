@@ -9,6 +9,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   handleRozoWebhook,
   payRefusalRetryCode,
+  payRefusalRetryKey,
   retryRefusedPayInvoice,
   saveRecordGuarded,
   PAY_REFUSAL_RETRY_DELAYS_MS,
@@ -19,7 +20,7 @@ import { sweepCoinbaseFulfillments } from '../src/routes/coinbase-sweep'
 import { readCoinbaseExecGate } from '../src/routes/coinbase-exec-gate'
 import { handleCoinbaseExecGateClear } from '../src/routes/coinbase-exec-gate-admin'
 import { readInvoiceClaim } from '../src/routes/invoice-claim'
-import { casUpdate } from '../src/routes/stripe-atomic'
+import { casRead, casUpdate } from '../src/routes/stripe-atomic'
 import { CHECKOUT_CONTROL_KEY } from '../src/routes/checkout-control'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
@@ -339,12 +340,14 @@ describe('in-flight retry coordination (codex P1 follow-ups)', () => {
     const p1 = retryRefusedPayInvoice(env, PL, Date.now() + 3 * MIN)
     await new Promise((r) => setTimeout(r, 20))
     expect(calls.pay).toHaveLength(2) // attempt 1 is in flight
-    // A stale runner far past the window reads the waiting copy.
+    // A stale runner reads a waiting copy whose 2 h window has ended (before
+    // the hard deadline) while attempt 1 is a minute into its send.
     const stale = rec(kv)
     stale.status = 'pay_refused_retry'
+    stale.payRefusalRetry!.firstRefusedAt = new Date(Date.now() - 125 * MIN).toISOString()
     const realGet = kv.get
     kv.get = async (k: string) => (k === KEY ? JSON.stringify(stale) : realGet(k))
-    expect(await retryRefusedPayInvoice(env, PL, Date.now() + 5 * 60 * MIN)).toBeNull()
+    expect(await retryRefusedPayInvoice(env, PL, Date.now() + 4 * MIN)).toBeNull()
     kv.get = realGet
     expect(rec(kv).status).toBe('paying')
     expect(calls.dingtalk).toHaveLength(0)
@@ -376,6 +379,83 @@ describe('in-flight retry coordination (codex P1 follow-ups)', () => {
     await retryRefusedPayInvoice(env, PL, Date.now() + 3 * MIN)
     expect(rec(kv).status).toBe('pay_refused_retry')
     expect(rec(kv).payRefusalRetry?.attempts).toBe(1)
+  })
+})
+
+describe('stranding bounds (codex round 2 follow-ups)', () => {
+  const setSlot = (env: Env, slot: Record<string, unknown>) =>
+    casUpdate(env, payRefusalRetryKey(PL), () => ({ op: 'set', value: JSON.stringify(slot), result: null }))
+  const slotOf = async (env: Env) => JSON.parse((await casRead(env, payRefusalRetryKey(PL))).value as string)
+
+  it('crash after a stale save (record waiting, DO sending): no send, then terminal with one alert at the hard deadline', async () => {
+    const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID })
+    // Fresh `sending` slot for attempt 1 that the record never learned about.
+    await setSlot(env, { n: 1, final: false, phase: 'sending', token: 'lost', at: new Date(Date.now() + 3 * MIN).toISOString() })
+    await tick(env, 4)
+    expect(calls.pay).toHaveLength(1)
+    expect(rec(kv).status).toBe('pay_refused_retry')
+    await tick(env, 3 * 60 + 1)
+    expect(rec(kv).status).toBe('failed_pay_invoice')
+    expect(rec(kv).failureReason).toContain('hard deadline')
+    expect(calls.dingtalk).toHaveLength(1)
+    expect(calls.dingtalk[0]).toContain('Invoice fulfillment FAILED')
+    await tick(env, 4 * 60)
+    expect(calls.dingtalk).toHaveLength(1)
+    expect(calls.pay).toHaveLength(1)
+  })
+
+  it('crash before the DO done mark (record shows the refusal): the next retry proceeds', async () => {
+    const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID }, [
+      { status: 409, body: UNDERPAID },
+      { status: 200, body: CAPTURED_BODY },
+    ])
+    await tick(env, 3)
+    expect(rec(kv).payRefusalRetry?.attempts).toBe(1)
+    const s = await slotOf(env)
+    await setSlot(env, { ...s, phase: 'sending' }) // done mark lost
+    await tick(env, 8)
+    expect(calls.pay).toHaveLength(3)
+    expect(rec(kv).status).toBe('paid')
+  })
+
+  it('an abandoned sending slot counts as used; the next attempt proceeds after re-reading Coinbase', async () => {
+    const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID })
+    await setSlot(env, { n: 1, final: false, phase: 'sending', token: 'lost', at: new Date(Date.now()).toISOString() })
+    await tick(env, 10) // 10 min old: still treated as in flight
+    expect(calls.pay).toHaveLength(1)
+    await tick(env, 20) // abandoned: attempt 1 used, attempt 2 sent
+    expect(calls.pay).toHaveLength(2)
+    expect(rec(kv).payRefusalRetry?.attempts).toBe(2)
+  })
+
+  it('a long checkout pause still ends terminal with one alert and never sends', async () => {
+    const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID })
+    await casUpdate(env, CHECKOUT_CONTROL_KEY, () => ({ op: 'set', value: JSON.stringify({ paused: true }), result: null }))
+    for (const m of [3, 30, 60, 119]) await tick(env, m)
+    expect(rec(kv).status).toBe('pay_refused_retry')
+    await tick(env, 121)
+    expect(rec(kv).status).toBe('failed_pay_invoice')
+    await tick(env, 3 * 60 + 5)
+    expect(calls.dingtalk).toHaveLength(1)
+    expect(calls.pay).toHaveLength(1)
+  })
+
+  it('hard deadline with the DO unreachable: terminal, alerted, noted in the event, never sends', async () => {
+    const { env, kv, calls } = await refusedFirst({ status: 409, body: UNDERPAID })
+    ;(env as any).ATOMIC_STORE = {
+      idFromName: () => {
+        throw new Error('DO down')
+      },
+      get: () => {
+        throw new Error('DO down')
+      },
+    }
+    await retryRefusedPayInvoice(env, PL, Date.now() + 3 * 60 * MIN + MIN)
+    const r = rec(kv)
+    expect(r.status).toBe('failed_pay_invoice')
+    expect(r.events.some((e) => e.kind === 'pay_refusal_retry_gave_up' && (e.detail as any)?.final_mark_unavailable)).toBe(true)
+    expect(calls.dingtalk).toHaveLength(1)
+    expect(calls.pay).toHaveLength(1)
   })
 })
 

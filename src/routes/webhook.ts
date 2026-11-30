@@ -293,6 +293,13 @@ export const PAY_REFUSAL_RETRYABLE_CODES: ReadonlySet<string> = new Set([
 export const PAY_REFUSAL_RETRY_MAX_ATTEMPTS = 5
 export const PAY_REFUSAL_RETRY_DELAYS_MS: readonly number[] = [2, 4, 6, 8, 10].map((m) => m * 60 * 1000)
 export const PAY_REFUSAL_RETRY_GIVE_UP_MS = 2 * 60 * 60 * 1000
+// Hard deadline from the first refusal that nothing skips (pause, DO state, DO
+// errors): a `pay_refused_retry` record this old goes terminal with one alert
+// and is never sent. No retry request can still be in flight at this age: a
+// send starts only inside the 2 h window above, from a cron invocation, and a
+// Worker invocation (fetch subrequests included) cannot outlive its 15 minute
+// scheduled-handler wall clock, so any send has ended well before 3 h.
+export const PAY_REFUSAL_RETRY_HARD_DEADLINE_MS = 3 * 60 * 60 * 1000
 
 /**
  * The retryable refusal code when pay-invoice answered a definite unsigned
@@ -1846,8 +1853,12 @@ export function payRefusalRetryKey(plId: string): string {
 //   done     → attempt n ended (record written).
 // `final` (the one terminal transition and alert) is refused while an attempt
 // is `sending`, and a `claimed` runner whose slot went final can never begin
-// sending. A runner that crashed after `sending` left the record in `paying`,
-// which the sweep's Coinbase confirm path resolves (never this retry path).
+// sending. A runner that crashed after `sending` normally left the record in
+// `paying`, which the sweep's Coinbase confirm path resolves. If the record
+// shows a waiting state instead (stale save, lost done mark), the slot is
+// recovered when the record already holds its outcome, or treated as used once
+// older than PAY_REFUSAL_RETRY_STALE_SENDING_MS; the hard deadline
+// (PAY_REFUSAL_RETRY_HARD_DEADLINE_MS) ends any record regardless.
 type RetrySlot = { n: number; final: boolean; phase: 'claimed' | 'sending' | 'done'; token: string; at: string }
 
 // A `claimed` slot older than this was abandoned before sending (the worker
@@ -1869,16 +1880,44 @@ function parseRetrySlot(raw: string | null): RetrySlot {
   return { n: PAY_REFUSAL_RETRY_MAX_ATTEMPTS, final: false, phase: 'done', token: '', at: '' }
 }
 
-/** Take attempt `n` once (or re-take an abandoned, never-sent claim of n). Returns the owner token. */
-async function claimRetryAttempt(env: Env, plId: string, n: number, now: number): Promise<string | null> {
+// A `sending` slot older than this is abandoned: its worker died after the
+// send commit (a single attempt is one fetch inside one cron invocation, far
+// shorter). The attempt counts as used; the next retry (which re-reads
+// Coinbase first) or the give-up may proceed. Agent-set.
+export const PAY_REFUSAL_RETRY_STALE_SENDING_MS = 15 * 60 * 1000
+
+function slotOlderThan(cur: RetrySlot, now: number, ms: number): boolean {
+  return !(now - Date.parse(cur.at) < ms)
+}
+
+/**
+ * Take the next attempt after the record's `recordAttempts`. Returns the owner
+ * token and attempt number, or null. A `sending` slot blocks unless the record
+ * already shows its outcome (cur.n <= recordAttempts, a crash before the done
+ * mark) or it is abandoned (then it counts as used: next is cur.n + 1). A
+ * `claimed` slot that never sent may be re-taken once stale.
+ */
+async function claimRetryAttempt(
+  env: Env,
+  plId: string,
+  recordAttempts: number,
+  now: number,
+): Promise<{ token: string; n: number } | null> {
   const token = crypto.randomUUID()
-  return casUpdate<string | null>(env, payRefusalRetryKey(plId), (raw) => {
+  return casUpdate<{ token: string; n: number } | null>(env, payRefusalRetryKey(plId), (raw) => {
     const cur = parseRetrySlot(raw)
-    const abandoned =
-      cur.n === n && cur.phase === 'claimed' && !(now - Date.parse(cur.at) < PAY_REFUSAL_RETRY_STALE_CLAIM_MS)
-    if (cur.final || cur.phase === 'sending' || (cur.n >= n && !abandoned)) return { op: 'noop', result: null }
+    if (cur.final) return { op: 'noop', result: null }
+    let n = recordAttempts + 1
+    if (cur.phase === 'sending' && cur.n > recordAttempts) {
+      if (!slotOlderThan(cur, now, PAY_REFUSAL_RETRY_STALE_SENDING_MS)) return { op: 'noop', result: null }
+      n = cur.n + 1
+    } else if (cur.phase !== 'sending' && cur.n >= n) {
+      const abandoned = cur.n === n && cur.phase === 'claimed' && slotOlderThan(cur, now, PAY_REFUSAL_RETRY_STALE_CLAIM_MS)
+      if (!abandoned) return { op: 'noop', result: null }
+    }
+    if (n > PAY_REFUSAL_RETRY_MAX_ATTEMPTS) return { op: 'noop', result: null }
     const next: RetrySlot = { n, final: false, phase: 'claimed', token, at: new Date(now).toISOString() }
-    return { op: 'set', value: JSON.stringify(next), result: token }
+    return { op: 'set', value: JSON.stringify(next), result: { token, n } }
   })
 }
 
@@ -1907,12 +1946,27 @@ async function finishRetrySend(env: Env, plId: string, n: number, token: string)
  */
 // 'won' = this call set the final mark (alert); 'already' = set earlier (save
 // the terminal status again, no second alert: an earlier giveUp may have died
-// before its save); 'busy' = an attempt is being sent, do nothing.
-async function claimRetryFinal(env: Env, plId: string, ownToken?: string): Promise<'won' | 'already' | 'busy'> {
+// before its save); 'busy' = an attempt is being sent, do nothing. An
+// abandoned `sending` slot (PAY_REFUSAL_RETRY_STALE_SENDING_MS) is not busy;
+// `force` (hard deadline only) ignores the phase.
+async function claimRetryFinal(
+  env: Env,
+  plId: string,
+  now: number,
+  ownToken?: string,
+  force = false,
+): Promise<'won' | 'already' | 'busy'> {
   return casUpdate<'won' | 'already' | 'busy'>(env, payRefusalRetryKey(plId), (raw) => {
     const cur = parseRetrySlot(raw)
     if (cur.final) return { op: 'noop', result: 'already' }
-    if (cur.phase === 'sending' && cur.token !== ownToken) return { op: 'noop', result: 'busy' }
+    if (
+      !force &&
+      cur.phase === 'sending' &&
+      cur.token !== ownToken &&
+      !slotOlderThan(cur, now, PAY_REFUSAL_RETRY_STALE_SENDING_MS)
+    ) {
+      return { op: 'noop', result: 'busy' }
+    }
     return { op: 'set', value: JSON.stringify({ ...cur, phase: 'done', final: true }), result: 'won' }
   })
 }
@@ -1974,13 +2028,23 @@ export async function retryRefusedPayInvoice(
   // Terminal: failed_pay_invoice, one alert. The DO final mark comes FIRST and
   // is refused while another runner's attempt is being sent, so the record
   // never turns terminal (and admin-clearable) under an in-flight request.
-  const giveUp = async (reason: string, detail?: unknown): Promise<FulfillmentRecord | null> => {
-    const fin = await claimRetryFinal(env, plId, token).catch(() => 'busy' as const)
+  // `hard` (hard deadline): forces the final mark and goes terminal even if
+  // the DO cannot be reached; the alert then fires without the DO once-mark.
+  const giveUp = async (reason: string, detail?: unknown, hard = false): Promise<FulfillmentRecord | null> => {
+    let doError: string | null = null
+    const fin = await claimRetryFinal(env, plId, now, token, hard).catch((err) => {
+      doError = err instanceof Error ? err.message.slice(0, 200) : 'DO error'
+      return hard ? ('won' as const) : ('busy' as const)
+    })
     if (fin === 'busy') return null
     const r = rec as FulfillmentRecord
     r.status = 'failed_pay_invoice'
     r.failureReason = `${reason} (last refusal ${state.lastStatus} ${state.lastCode}; ${state.attempts} automatic retries sent)`
-    r.events.push({ kind: 'pay_refusal_retry_gave_up', at: nowIso, detail: { reason, attempts: state.attempts } })
+    r.events.push({
+      kind: 'pay_refusal_retry_gave_up',
+      at: nowIso,
+      detail: { reason, attempts: state.attempts, ...(doError ? { final_mark_unavailable: doError } : {}) },
+    })
     const saved = await saveRecordGuarded(env, plId, r)
     if (fin === 'won' && saved.status === 'failed_pay_invoice') {
       await sendInvoiceFailureAlert(env, {
@@ -1997,23 +2061,27 @@ export async function retryRefusedPayInvoice(
   }
 
   const firstMs = Date.parse(state.firstRefusedAt)
-  const windowEnded = !Number.isFinite(firstMs) || now - firstMs > PAY_REFUSAL_RETRY_GIVE_UP_MS
+  const age = Number.isFinite(firstMs) ? now - firstMs : Infinity
+  // Hard deadline first: nothing (pause, DO phase, DO errors) can skip it, and
+  // it never sends. See PAY_REFUSAL_RETRY_HARD_DEADLINE_MS for why no retry
+  // request can still be in flight at this age.
+  if (age > PAY_REFUSAL_RETRY_HARD_DEADLINE_MS) return giveUp('automatic retry hard deadline reached', undefined, true)
+  const windowEnded = age > PAY_REFUSAL_RETRY_GIVE_UP_MS
   // No attempt slot above the maximum can exist, so nothing is in flight.
   if (state.attempts >= PAY_REFUSAL_RETRY_MAX_ATTEMPTS) return giveUp('automatic retries exhausted')
+  // Before the pause check, so a long pause still ends terminal.
+  if (windowEnded) return giveUp('automatic retry window ended')
   // Emergency stop: no send, no attempt used. Checked before the slot is
   // taken so a pause never burns attempts.
   if (await checkoutDeliveryPaused(env)) return null
 
   // Every step below runs for one runner per attempt number (DO CAS).
-  const n = state.attempts + 1
-  token = (await claimRetryAttempt(env, plId, n, now)) ?? undefined
-  if (!token) {
-    // Another runner holds slot n. Past the window, stop for good: the final
-    // mark is refused while that runner is sending, and once it is set the
-    // other runner can no longer begin sending.
-    return windowEnded ? giveUp('automatic retry window ended') : null
-  }
-  if (windowEnded) return giveUp('automatic retry window ended')
+  const claimed = await claimRetryAttempt(env, plId, state.attempts, now)
+  token = claimed?.token
+  const n = claimed?.n ?? state.attempts + 1
+  // Another runner holds the slot (or it is final). The window give-up above
+  // and the hard deadline bound this.
+  if (!token) return null
 
   // Schedules the next retry, or gives up when this was the last one.
   const refusedAgain = async (status: number, code: string, body: unknown): Promise<FulfillmentRecord | null> => {
