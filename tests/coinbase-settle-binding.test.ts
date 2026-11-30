@@ -1007,13 +1007,17 @@ describe('Coinbase settle: tiered funders', () => {
     expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
   })
 
-  it('losing the final write after a retry preserves paying and blocks another send', async () => {
+  it.each([
+    [200, CAPTURED, 'paid'],
+    [503, { error: 'outcome unknown' }, 'pay_invoice_unknown'],
+    [409, { code: 'ORDER_UNDERPAID', signed: false }, 'failed_pay_invoice'],
+  ] as const)('losing the final %i write preserves paying and blocks another send', async (status, body, finalStatus) => {
     const st = raceStub(LEGACY, '105.00')
-    st.payAnswers.push({ status: 409, body: NOT_PAID_OUT })
+    st.payAnswers.push({ status: 409, body: NOT_PAID_OUT }, { status, body })
     const { env, kv } = makeEnv()
     const put = kv.put.bind(kv)
     vi.spyOn(kv, 'put').mockImplementation(async (key, value) => {
-      if (key === KEY && JSON.parse(value).status === 'paid') throw new Error('interrupted before final save')
+      if (key === KEY && JSON.parse(value).status === finalStatus) throw new Error('interrupted before final save')
       return put(key, value)
     })
     await handleFast(await signed(ev('105.00')), env).catch(() => undefined)
@@ -1021,5 +1025,21 @@ describe('Coinbase settle: tiered funders', () => {
     await handleFast(await signed(ev('105.00')), env)
     expect(st.payBodies).toHaveLength(2)
     expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
+    if (finalStatus === 'failed_pay_invoice') {
+      expect(st.dingtalk.filter(text => text.includes('FAILED'))).toHaveLength(1)
+    }
+  })
+
+  it('does not start a signer call if paying could not be persisted', async () => {
+    const st = raceStub(LEGACY, '105.00')
+    const { env, kv } = makeEnv()
+    const put = kv.put.bind(kv)
+    vi.spyOn(kv, 'put').mockImplementation(async (key, value) => {
+      if (key === KEY && JSON.parse(value).status === 'paying') throw new Error('interrupted before send')
+      return put(key, value)
+    })
+    await handleFast(await signed(ev('105.00')), env).catch(() => undefined)
+    expect(st.payBodies).toHaveLength(0)
+    expect(await readCoinbaseExecGate(env, PL)).toBeNull()
   })
 })
