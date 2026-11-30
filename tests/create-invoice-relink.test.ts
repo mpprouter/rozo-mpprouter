@@ -19,8 +19,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { baseLinkIdOf, retryOrderIds } from '../src/mpp/contract-variant'
 import { rowFundingEvidence } from '../src/routes/relink-guard'
+import { SOLANA_PUBLIC_RPC } from '../src/routes/relink-solana'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
+import { cleanChain, OWNER, solanaRpcAnswer, solTransferTx, usdcTransferTx, USDC_ATA, type ChainState } from './helpers/solana-rpc-mock'
 
 const LINK = 'paymentSession_11111111-2222-3333-4444-555555555555'
 const PAST = '2020-01-01T00:00:00.000Z'
@@ -61,7 +63,13 @@ function scanBody(id: string, verdict: string, status = 'payment_expired') {
   })
 }
 
+/** Solana chain state the public RPC fake answers from (relink-solana.ts). */
+let solana: ChainState
+let solanaCalls: string[]
+
 function installFetchMock() {
+  solana = cleanChain()
+  solanaCalls = []
   orders = new Map()
   createCalls = []
   scanCalls = []
@@ -73,6 +81,11 @@ function installFetchMock() {
     Response.json({ invoice: { amount: '10.5' }, merchant: 'OpenRouter, Inc', linkId: LINK })
   vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
     const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (u === SOLANA_PUBLIC_RPC) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      solanaCalls.push(body.method)
+      return solanaRpcAnswer(solana, body)
+    }
     if (u.includes('/quote-invoice')) return quoteAnswer()
     if (u.includes('/tx-match')) {
       const q = new URL(u).searchParams.get('q') ?? ''
@@ -113,6 +126,9 @@ function installFetchMock() {
   }) as typeof fetch)
 }
 
+// The default earlier order is an EVM (Base) order: tx-match reads its
+// forwarder, so `nothing_found` is a complete answer for it. Solana orders
+// (which tx-match cannot read) are seeded explicitly with seedSolanaOrder.
 function seedOrder(orderId: string, overrides: Record<string, unknown> = {}) {
   const row = {
     id: `old-${orderId.slice(-8)}`,
@@ -122,7 +138,7 @@ function seedOrder(orderId: string, overrides: Record<string, unknown> = {}) {
     refundStatus: 'none',
     paymentLink: 'https://pay.rozo.ai/old',
     source: {
-      chainId: '900',
+      chainId: '8453',
       tokenSymbol: 'USDC',
       amount: '10.5',
       txHash: null,
@@ -217,7 +233,7 @@ describe('Coinbase link whose earlier order expired', () => {
     expect(scanCalls).toEqual([])
   })
 
-  it.each(['funds_on_other_chain', 'funds_on_expected_chain', 'swept_unattributed', 'funds_in_other_token'])(
+  it.each(['funds_on_other_chain', 'funds_on_expected_chain', 'swept_unattributed', 'funds_in_other_token', 'funds_in_substitute_token'])(
     'expired, row clean, but the on-chain scan (rotated legs) finds %s -> 409 ORDER_ALREADY_ACTIVE',
     async (verdict) => {
       seedOrder(LINK)
@@ -276,7 +292,7 @@ describe('Coinbase link whose earlier order expired', () => {
     expect(json.code).toBe('PAYMENT_EXPIRED')
     expect(json.confirmed).toBe(false)
     expect(json.reason).toBe('previous_order_not_closed')
-    expect(json.continuation).toEqual({ state: 'checking_previous_payment', retryAfterSeconds: 30, sourcePaymentId: orders.get(LINK).id, source: { chainId: '900', tokenSymbol: 'USDC' } })
+    expect(json.continuation).toEqual({ state: 'checking_previous_payment', retryAfterSeconds: 30, sourcePaymentId: orders.get(LINK).id, source: { chainId: '8453', tokenSymbol: 'USDC' } })
     expect(json.message).not.toMatch(/few minutes|link has expired/)
     expect(scanCalls).toEqual([])
     expect(createCalls).toEqual([])
@@ -493,6 +509,168 @@ describe('Coinbase link whose earlier order expired', () => {
     expect(createCalls).toEqual([LINK])
     expect(scanCalls).toEqual([])
     expect(json.replacesExpiredPaymentIds).toBeUndefined()
+  })
+})
+
+/** An expired Solana order on its own pool deposit address (cd59bbf7 shape). */
+function seedSolanaOrder(orderId: string, source: Record<string, unknown> = {}) {
+  return seedOrder(orderId, {
+    source: {
+      chainId: '900',
+      tokenSymbol: 'USDC',
+      amount: '10.61',
+      receiverAddress: OWNER,
+      receiverMemo: null,
+      txHash: null,
+      amountReceived: null,
+      senderAddress: null,
+      confirmedAt: null,
+      ...source,
+    },
+  })
+}
+
+describe('earlier order whose pay-in leg tx-match cannot read', () => {
+  it('Solana order, scan unsupported_chain, address untouched -> a fresh order on any chain', async () => {
+    const old = seedSolanaOrder(LINK)
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain')
+    const { status, json } = await create()
+    expect(status).toBe(200)
+    expect(createCalls).toEqual([`${LINK}__retry2`])
+    expect(json.replacesExpiredPaymentIds).toEqual([old.id])
+    expect(solanaCalls).toContain('getTransaction')
+  })
+
+  it('Solana order, scan nothing_found (only rotated-away EVM legs read) -> the Solana leg is checked too', async () => {
+    seedSolanaOrder(LINK)
+    const ok = await create()
+    expect(ok.status).toBe(200)
+    expect(solanaCalls.length).toBeGreaterThan(0)
+  })
+
+  it.each([
+    ['a USDC credit into its ATA (swept since)', (s: ChainState) => {
+      s.sigs[USDC_ATA] = ['pay', ...s.sigs[USDC_ATA]]
+      s.txs.pay = usdcTransferTx('10610000')
+    }],
+    ['native SOL sent to it', (s: ChainState) => {
+      s.sigs[OWNER] = ['sol', ...s.sigs[OWNER]]
+      s.txs.sol = solTransferTx(1_000_000)
+    }],
+    ['a non-zero token balance', (s: ChainState) => { s.tokenAccounts[0].amount = '1' }],
+  ])('Solana order, %s -> 409 ORDER_ALREADY_ACTIVE funds_found', async (_k, mutate) => {
+    for (const verdict of ['unsupported_chain', 'nothing_found']) {
+      installFetchMock()
+      seedSolanaOrder(LINK)
+      mutate(solana)
+      scanAnswer = (id) => scanBody(id, verdict)
+      const { status, json } = await create()
+      expect(status).toBe(409)
+      expect(json.code).toBe('ORDER_ALREADY_ACTIVE')
+      expect(json.reason).toBe('previous_order_funds_found')
+      expect(json.rozoPaymentId).toBe(orders.get(LINK).id)
+      expect(createCalls).toEqual([])
+    }
+  })
+
+  it.each([
+    ['RPC rate limit', () => new Response('Too many requests', { status: 429 })],
+    ['RPC network error', () => 'throw' as const],
+    ['RPC bad shape', () => Response.json({ jsonrpc: '2.0', id: 1, result: { nope: true } })],
+  ])('Solana order, %s -> 409 PAYMENT_EXPIRED unverifiable, never funds_found', async (_k, answer) => {
+    const old = seedSolanaOrder(LINK)
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain')
+    solana.fail = () => answer()
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.code).toBe('PAYMENT_EXPIRED')
+    expect(json.confirmed).toBe(false)
+    expect(json.reason).toBe('previous_order_unverifiable')
+    expect(json.rozoPaymentId).toBe(old.id)
+    expect(json.status).toBe('payment_expired')
+    expect(json.expiresAt).toBe(PAST)
+    expect(createCalls).toEqual([])
+  })
+
+  it('Solana order, owner lamports with no crediting tx read -> unverifiable, not "received a payment"', async () => {
+    seedSolanaOrder(LINK)
+    solana.lamports = 5000
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain')
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.code).toBe('PAYMENT_EXPIRED')
+    expect(json.reason).toBe('previous_order_unverifiable')
+    expect(createCalls).toEqual([])
+  })
+
+  it('Solana hub + memo order (shared address) -> unverifiable, no Solana read', async () => {
+    seedSolanaOrder(LINK, { receiverMemo: '8812345' })
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain')
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.reason).toBe('previous_order_unverifiable')
+    expect(solanaCalls).toEqual([])
+    expect(createCalls).toEqual([])
+  })
+
+  it('Solana order without a readable address -> unverifiable', async () => {
+    seedSolanaOrder(LINK, { receiverAddress: '' })
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain')
+    const { json } = await create()
+    expect(json.reason).toBe('previous_order_unverifiable')
+    expect(solanaCalls).toEqual([])
+  })
+
+  it.each([
+    ['Stellar', { chainId: '1500', tokenSymbol: 'USDC', receiverAddress: 'GB4CLV', receiverMemo: '123' }],
+    ['EVM shared-hub stub', { chainId: '8453', tokenSymbol: 'USDC' }],
+    ['Lightning', { chainId: 'lightning', tokenSymbol: 'BTC' }],
+  ])('%s order, scan unsupported_chain -> unverifiable (not funds_found)', async (_k, source) => {
+    seedOrder(LINK, { source })
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain')
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.code).toBe('PAYMENT_EXPIRED')
+    expect(json.reason).toBe('previous_order_unverifiable')
+    expect(json.message).not.toMatch(/received a payment/)
+    expect(solanaCalls).toEqual([])
+    expect(createCalls).toEqual([])
+  })
+
+  it.each(['lookup_failed', 'some_future_verdict', ''])('scan verdict %j -> unverifiable (not funds_found)', async (verdict) => {
+    seedOrder(LINK)
+    scanAnswer = (id) => scanBody(id, verdict)
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.code).toBe('PAYMENT_EXPIRED')
+    expect(json.reason).toBe('previous_order_unverifiable')
+    expect(createCalls).toEqual([])
+  })
+
+  it('previous_order_unverifiable response contract (additive fields for the checkout)', async () => {
+    const old = seedOrder(LINK, { source: { chainId: '1500', tokenSymbol: 'USDC' } })
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain')
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json).toEqual({
+      ok: false,
+      code: 'PAYMENT_EXPIRED',
+      message: expect.stringMatching(/checking the previous payment/),
+      error: { code: 'PAYMENT_EXPIRED', message: json.message },
+      confirmed: false,
+      reason: 'previous_order_unverifiable',
+      retryable: true,
+      continuation: {
+        state: 'checking_previous_payment',
+        retryAfterSeconds: 30,
+        sourcePaymentId: old.id,
+        source: { chainId: '1500', tokenSymbol: 'USDC' },
+      },
+      linkId: LINK,
+      rozoPaymentId: old.id,
+      status: 'payment_expired',
+      expiresAt: PAST,
+    })
   })
 })
 
