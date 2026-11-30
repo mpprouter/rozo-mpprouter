@@ -781,6 +781,7 @@ describe('Coinbase settle: tiered funders', () => {
   function raceStub(receiver: string, invoiceAmount: string) {
     const state = {
       orderStatus: 'payment_payin_completed',
+      settledAtPayCount: Infinity,
       payAnswers: [] as Array<{ status: number; body: unknown }>,
       payBodies: [] as any[],
       dingtalk: [] as string[],
@@ -798,7 +799,11 @@ describe('Coinbase settle: tiered funders', () => {
           const a = state.payAnswers.shift() ?? { status: 200, body: CAPTURED }
           return new Response(JSON.stringify(a.body), { status: a.status })
         }
-        if (url.includes('payments.coinbase.com/next-api/')) return Response.json(boundCoinbaseLink(PL, invoiceAmount))
+        if (url.includes('payments.coinbase.com/next-api/')) {
+          return Response.json(boundCoinbaseLink(PL, invoiceAmount, {
+            usageCount: Number(state.payBodies.length >= state.settledAtPayCount),
+          }))
+        }
         if (url.includes('intentapiv4.rozo.ai') && url.endsWith('/delivered')) return new Response('{}', { status: 200 })
         if (url.includes('intentapiv4.rozo.ai')) {
           return Response.json(
@@ -953,12 +958,88 @@ describe('Coinbase settle: tiered funders', () => {
     }
   })
 
-  it('flag off: a 409 ORDER_NOT_PAID_OUT body is a terminal refusal as before', async () => {
+  it.each(['ORDER_NOT_PAID_OUT', 'ALPHA_ORDER_NOT_PAID_OUT'])('recovers unsigned %s under the original gate', async code => {
     const st = raceStub(LEGACY, '105.00')
     st.orderStatus = 'payment_payout_completed'
-    st.payAnswers.push({ status: 409, body: NOT_PAID_OUT })
+    st.payAnswers.push({ status: 409, body: { code, signed: false } })
     const { env, kv } = makeEnv()
-    await handleRozoWebhook(await signed(ev('105.00')), env)
+    const evt = ev('105.00')
+    await handleFast(await signed(evt), env)
+    expect(st.payBodies).toEqual([{ payment_id: PL }, { payment_id: PL }])
+    expect(rec(kv).status).toBe('paid')
+    expect((await readCoinbaseExecGate(env, PL))?.holder).toBe(evt.event_id)
+    expect(st.dingtalk).toHaveLength(0)
+  })
+
+  it('exhausts two retries with one FAILED alert, including after webhook replay', async () => {
+    const st = raceStub(LEGACY, '105.00')
+    st.payAnswers.push(...Array(3).fill({ status: 409, body: NOT_PAID_OUT }))
+    const { env, kv } = makeEnv()
+    const evt = await signed(ev('105.00'))
+    await handleFast(evt.clone(), env)
+    await handleFast(evt, env)
     expect(rec(kv).status).toBe('failed_pay_invoice')
+    expect(st.payBodies).toHaveLength(3)
+    expect(st.dingtalk.filter(text => text.includes('FAILED'))).toHaveLength(1)
+  })
+
+  it.each([0, 1])('stops when Coinbase settles after %i calls', async settledAt => {
+    const st = raceStub(LEGACY, '105.00')
+    st.settledAtPayCount = settledAt
+    st.payAnswers.push({ status: 409, body: NOT_PAID_OUT })
+    const { env } = makeEnv()
+    await handleFast(await signed(ev('105.00')), env)
+    expect(st.payBodies).toHaveLength(settledAt)
+    expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
+  })
+
+  it.each([
+    [503, 'ORDER_NOT_PAID_OUT', 'pay_invoice_unknown'],
+    [408, 'ORDER_NOT_PAID_OUT', 'pay_invoice_unknown'],
+    [409, 'ORDER_UNDERPAID', 'failed_pay_invoice'],
+  ] as const)('preserves a %i %s reply on retry', async (status, code, expected) => {
+    const st = raceStub(LEGACY, '105.00')
+    st.payAnswers.push({ status: 409, body: NOT_PAID_OUT }, { status, body: { code, signed: false } })
+    const { env, kv } = makeEnv()
+    await handleFast(await signed(ev('105.00')), env)
+    expect(st.payBodies).toHaveLength(2)
+    expect(rec(kv).status).toBe(expected)
+    expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
+  })
+
+  it.each([
+    [200, CAPTURED, 'paid'],
+    [503, { error: 'outcome unknown' }, 'pay_invoice_unknown'],
+    [409, { code: 'ORDER_UNDERPAID', signed: false }, 'failed_pay_invoice'],
+  ] as const)('losing the final %i write preserves paying and blocks another send', async (status, body, finalStatus) => {
+    const st = raceStub(LEGACY, '105.00')
+    st.payAnswers.push({ status: 409, body: NOT_PAID_OUT }, { status, body })
+    const { env, kv } = makeEnv()
+    const put = kv.put.bind(kv)
+    vi.spyOn(kv, 'put').mockImplementation(async (key, value) => {
+      if (key === KEY && JSON.parse(value).status === finalStatus) throw new Error('interrupted before final save')
+      return put(key, value)
+    })
+    await handleFast(await signed(ev('105.00')), env).catch(() => undefined)
+    expect(rec(kv).status).toBe('paying')
+    await handleFast(await signed(ev('105.00')), env)
+    expect(st.payBodies).toHaveLength(2)
+    expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
+    if (finalStatus === 'failed_pay_invoice') {
+      expect(st.dingtalk.filter(text => text.includes('FAILED'))).toHaveLength(1)
+    }
+  })
+
+  it('does not start a signer call if paying could not be persisted', async () => {
+    const st = raceStub(LEGACY, '105.00')
+    const { env, kv } = makeEnv()
+    const put = kv.put.bind(kv)
+    vi.spyOn(kv, 'put').mockImplementation(async (key, value) => {
+      if (key === KEY && JSON.parse(value).status === 'paying') throw new Error('interrupted before send')
+      return put(key, value)
+    })
+    await handleFast(await signed(ev('105.00')), env).catch(() => undefined)
+    expect(st.payBodies).toHaveLength(0)
+    expect(await readCoinbaseExecGate(env, PL)).toBeNull()
   })
 })
