@@ -1,24 +1,26 @@
 """Scan JS/TS at remote branch tips using trusted rules; never check out a target."""
 
-import html
+from collections import Counter
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import sys
 
 EXTENSIONS = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"}
 # Exceeding a bound fails coverage instead of silently skipping files.
 MAX_SOURCE = 4 * 1024 * 1024
 MAX_CORPUS = 512 * 1024 * 1024
+ERROR_TYPES = {"PartialParsing", "ParseError", "Timeout", "MatchingError", "OutOfMemory"}
 OBJECT_ID = re.compile(r"[a-f0-9]{40}")
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
        "-c", "protocol.allow=never", "--no-replace-objects"]
 
 
 def git(*arguments):
-    return subprocess.check_output([*GIT, *arguments])
+    return subprocess.check_output([*GIT, *arguments], stderr=subprocess.DEVNULL)
 
 
 def scan():
@@ -76,17 +78,17 @@ def scan():
                 target = corpus / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as output:
-                    subprocess.run([*GIT, "cat-file", "blob", oid], stdout=output, check=True)
-                targets[relative.as_posix()] = f"{commit}/{name}"
+                    subprocess.run([*GIT, "cat-file", "blob", oid], stdout=output, stderr=subprocess.DEVNULL, check=True)
+                targets[relative.as_posix()] = f"commit {commit}, blob {oid}"
 
         if not targets:
             raise RuntimeError("no JavaScript or TypeScript sources inventoried")
         report = work / "scan.json"
-        subprocess.run([
+        process = subprocess.run([
             "semgrep", "scan", "--config", "p/typescript", "--config", "p/nodejs",
             "--disable-nosem", "--no-git-ignore", "--metrics=off", "--max-target-bytes=0",
             "--quiet", "--json", "--output", str(report), ".",
-        ], cwd=corpus, check=True)
+        ], cwd=corpus, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         data = json.loads(report.read_text())
         scanned = {Path(path).as_posix() for path in data["paths"]["scanned"]}
         missing = set(targets) - scanned
@@ -95,14 +97,14 @@ def scan():
         if not isinstance(errors, list) or not isinstance(findings, list):
             raise ValueError("invalid scan report")
         incomplete = set(missing)
-        unattributed = False
+        unattributed = bool(process.returncode)
         details = []
         for error in errors:
             name = Path(error.get("path") or "").as_posix()
             kind = error.get("type")
             if isinstance(kind, list):
                 kind = kind[0] if kind else None
-            if not isinstance(kind, str) or not re.fullmatch(r"[A-Za-z0-9_ -]+", kind):
+            if not isinstance(kind, str) or kind not in ERROR_TYPES:
                 kind = "scanner error"
             if name in targets:
                 incomplete.add(name)
@@ -117,26 +119,25 @@ def scan():
             print(f"{len(heads)} branches, {len(set(heads.values()))} distinct tips, "
                   f"{len(targets)} unique path/blob pairs, {len(findings)} advisory findings, "
                   f"{len(errors)} scanner errors, {len(missing)} missing files.", file=summary)
-            print("<details><summary>Branch inventory</summary><pre>", file=summary)
-            for ref, sha in sorted(heads.items()):
+            coverage = Counter()
+            for sha in heads.values():
                 sources = tip_sources[sha]
-                label = "scanned" if sources else "no JS/TS sources"
+                label = "complete" if sources else "no JS/TS sources"
                 if unattributed or sources.intersection(incomplete):
                     label = "incomplete"
-                print(f"{sha} {html.escape(ref)} {label}", file=summary)
-            print("</pre></details>", file=summary)
-            for detail in details:
-                print(f"<pre>{html.escape(detail)}</pre>", file=summary)
-            for result in findings[:50]:
-                # Avoid source lines, matched values and arbitrary rule messages.
-                name = Path(result["path"]).as_posix()
-                if name not in targets:
-                    raise ValueError("finding outside inventoried source")
-                location = f"{targets[name]}:{int(result['start']['line'])} ({result['check_id']})"
-                print(f"<pre>{html.escape(location)}</pre>", file=summary)
-        if errors or missing:
-            raise RuntimeError(f"Incomplete scan: {len(errors)} scanner errors; {len(missing)} missing files")
+                coverage[label] += 1
+            for label, count in sorted(coverage.items()):
+                print(f"{label}: {count} branches.", file=summary)
+            for detail in sorted(set(details)):
+                print(detail, file=summary)
+            if process.returncode:
+                print("Scanner process failed.", file=summary)
+        if process.returncode or errors or missing:
+            raise RuntimeError("Incomplete branch coverage")
 
 
 if __name__ == "__main__":
-    scan()
+    try:
+        scan()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Branch coverage incomplete ({type(exc).__name__}).")

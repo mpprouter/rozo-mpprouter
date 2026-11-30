@@ -61,6 +61,7 @@ class BranchSources(unittest.TestCase):
                 report = {"paths": {"scanned": included if outcome != "missing file" else []},
                           "results": [], "errors": [{"type": "Timeout", "path": included[0]}] if outcome == "timeout" else []}
                 Path(cmd[cmd.index("--output") + 1]).write_text(json.dumps(report))
+            return subprocess.CompletedProcess(cmd, 0)
 
         with patch.object(subprocess, "run", side_effect=run_or_scan):
             yield
@@ -70,8 +71,9 @@ class BranchSources(unittest.TestCase):
             scanner()
         summary = Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text()
         self.assertIn("3 branches, 2 distinct tips, 2 unique path/blob pairs", summary)
-        self.assertIn("refs/remotes/origin/old scanned", summary)
-        self.assertIn("refs/remotes/origin/alias scanned", summary)
+        self.assertIn("complete: 3 branches", summary)
+        self.assertNotIn("refs/remotes/origin/", summary)
+        self.assertNotIn("module.ts", summary)
 
     def test_failure_and_incomplete_coverage_raise(self):
         for outcome in ("process error", "no report", "missing file", "timeout"):

@@ -27,40 +27,85 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          fetch-depth: ${{ (github.event.schedule == '17 13 * * 2' || github.event_name == 'pull_request') && '0' || '1' }}
+          fetch-depth: 1
           persist-credentials: false
+      - name: Fetch scan history without printing branch inventory
+        if: github.event.schedule == '17 13 * * 2' || github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          CURRENT: ${{ github.sha }}
+        run: |
+          set -eu
+          if [ -n "$PR_BASE" ]; then
+            set -- "$PR_BASE" "$CURRENT"
+          else
+            set -- '+refs/heads/*:refs/remotes/origin/*'
+          fi
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch --quiet \
+            --unshallow --no-tags --no-recurse-submodules origin "$@" >/dev/null 2>&1 || {
+            echo "::error::Scan history fetch failed."
+            exit 1
+          }
       - name: Scan current JS/TS sources across remote branch tips (trusted weekly workflow)
         if: github.event.schedule == '17 13 * * 2'
         run: |
           python3 -I tests/ci/test_scan_branch_sources.py
           python3 -I scripts/ci/scan-branch-sources.py
       - name: Scan TypeScript, Node.js, and secrets (advisory findings)
+        if: ${{ !cancelled() }}
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -eu
+          umask 077
           report="$RUNNER_TEMP/semgrep.json"
+          trap 'rm -f "$report"' EXIT
           set --
           if [ -n "$PR_BASE" ]; then
             git cat-file -e "${PR_BASE}^{commit}"
             set -- --baseline-commit "$PR_BASE"
           fi
-          semgrep scan "$@" --config p/typescript --config p/nodejs --config p/secrets \
-            --metrics=off --quiet --json --output "$report"
+          if ! semgrep scan "$@" --config p/typescript --config p/nodejs --config p/secrets \
+            --disable-nosem --no-git-ignore --metrics=off --quiet --json --output "$report" >/dev/null 2>&1; then
+            echo "::error::Semgrep process failed."
+            exit 1
+          fi
           python3 -I - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PYTHON'
-          import html, json, os, sys
+          from collections import Counter
+          import json, os, subprocess, sys
           from pathlib import Path
-          data = json.loads(Path(sys.argv[1]).read_text())
-          if not isinstance(data["errors"], list) or not isinstance(data["results"], list):
-              sys.exit("Semgrep did not complete a valid scan")
-          for error in data["errors"]:
-              kind = error.get("type", "scanner error")
-              kind = kind[0] if isinstance(kind, list) and kind else kind
-              print(f"<pre>Incomplete: {html.escape(str(kind)[:80])} {html.escape(str(error.get('path', '')))}</pre>")
-          if data["errors"] or (not data["paths"]["scanned"] and not os.environ.get("PR_BASE")):
-              sys.exit("Semgrep reported incomplete coverage")
-          if not data["paths"]["scanned"]:
-              print("No eligible changed files in the PR differential scan.")
-          print(f"Semgrep scanned {len(data['paths']['scanned'])} files. "
-                f"Advisory findings: {len(data['results'])}.")
+          try:
+              data = json.loads(Path(sys.argv[1]).read_text())
+              errors, findings, scanned = data["errors"], data["results"], data["paths"]["scanned"]
+              if not all(isinstance(value, list) for value in (errors, findings, scanned)):
+                  raise ValueError
+              if not all(isinstance(path, str) for path in scanned):
+                  raise ValueError
+              categories = Counter()
+              for item in errors:
+                  kind = item["type"]
+                  kind = kind[0] if isinstance(kind, list) and kind else kind
+                  known = {"PartialParsing", "Timeout", "MatchingError", "ParseError", "OutOfMemory"}
+                  categories[kind if isinstance(kind, str) and kind in known else "ScannerError"] += 1
+              missing = set()
+              base = os.environ.get("PR_BASE")
+              if base:
+                  git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+                  diff = subprocess.check_output([*git, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                                 "--name-only", "--diff-filter=ACM", "-z", base, "HEAD"],
+                                                stderr=subprocess.DEVNULL)
+                  extensions = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
+                  for raw in filter(None, diff.split(b"\0")):
+                      path = Path(os.fsdecode(raw))
+                      if path.suffix.lower() in extensions and not path.is_symlink() and path.is_file():
+                          missing.add(path.as_posix())
+                  missing.difference_update(scanned)
+          except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+              sys.exit("Invalid report or changed-source inventory.")
+          print(f"Files scanned: {len(scanned)}. Advisory findings: {len(findings)}. "
+                f"Scanner errors: {len(errors)}. Missing changed sources: {len(missing)}.")
+          for category, count in sorted(categories.items()):
+              print(f"{category}: {count}.")
+          if errors or missing or (not scanned and not base):
+              sys.exit("Semgrep reported incomplete coverage.")
           PYTHON

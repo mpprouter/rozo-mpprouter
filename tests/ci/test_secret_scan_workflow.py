@@ -17,6 +17,9 @@ class SecretScan(unittest.TestCase):
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
+            git = work / "git"
+            git.write_text('#!/bin/sh\nexit 0\n')
+            git.chmod(0o700)
             fake = work / "gitleaks"
             fake.write_text(
                 '#!/bin/sh\n'
@@ -34,10 +37,14 @@ class SecretScan(unittest.TestCase):
                 with self.subTest(case=case):
                     (work / "gitleaks.json").unlink(missing_ok=True)
                     env = {**os.environ, "RUNNER_TEMP": tmp, "GITHUB_STEP_SUMMARY": str(work / "summary"),
+                           "PATH": tmp + os.pathsep + os.environ["PATH"],
                            "CASE": case, "EVENT": "push", "PUSH_BEFORE": "", "PUSH_AFTER": "a" * 40,
                            "GITLEAKS_VERSION": "fixture"}
                     result = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True)
                     self.assertEqual(result.returncode == 0, case in ("finding", "completed"))
+                    if case == "finding":
+                        self.assertNotIn("a.js", (work / "summary").read_text())
+                        self.assertFalse((work / "gitleaks.json").exists())
 
 
 if __name__ == "__main__":
