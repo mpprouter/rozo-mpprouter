@@ -176,4 +176,17 @@ than the backend takes):
 
 ## Secret scanning
 
-Enable the local gitleaks pre-commit hook once per clone: `brew install gitleaks pre-commit && pre-commit install` (config in `.pre-commit-config.yaml`). CI scans PR and main changes. Secret findings remain advisory; scanner failures fail the job. The weekly default-branch workflows scan Git history reachable from all remote branch heads with Gitleaks and all regular JS/TS source blobs at those tips with Semgrep CE. Each workflow run downloads the official Semgrep rule packs once, records their SHA-256 digests, and uses the same files for both scans. Identical path/blob pairs share a result. Incomplete source coverage fails the job. Public summaries contain counts, error categories and immutable coverage identifiers. The source scan is per-file and never builds, checks out or runs the target branches.
+Enable the local gitleaks pre-commit hook once per clone: `brew install gitleaks pre-commit && pre-commit install` (config in `.pre-commit-config.yaml`). CI scans PR and main changes. Secret findings remain advisory; scanner failures fail the job. The weekly default-branch workflows scan Git history reachable from all remote branch heads with Gitleaks and all regular JS/TS source blobs at those tips with Semgrep CE. Each workflow run downloads the official Semgrep rule packs once, records their SHA-256 digests, and reuses the same TypeScript and Node.js files for both scans. The regular scan also loads Semgrep secrets rules. Identical path/blob pairs share a result. Incomplete source coverage fails the job. Public summaries contain counts, error categories and immutable coverage identifiers. The source scan is per-file and never builds, checks out or runs the target branches.
+
+
+For a private findings review, use the fixed commit range or source commits in the secret scan summary. In a trusted directory with restricted access, run Gitleaks 8.30.1 against a read-only Git object store containing the listed commits. Verify the configuration against the SHA-256 in the job summary. Set `TRUSTED_IGNORE` to the trusted checkout directory (or its ignore file, when present). Set the report directory to mode 0700 and use a private report to inspect redacted rule, file, and line locations:
+
+```sh
+umask 077
+gitleaks git "$OBJECT_STORE" --config "$TRUSTED_CONFIG" --gitleaks-ignore-path "$TRUSTED_IGNORE" \
+  --ignore-gitleaks-allow --redact=100 --no-banner --log-level error \
+  --log-opts="--no-ext-diff --no-textconv --no-renames $FIXED_RANGE" \
+  --report-format json --report-path "$PRIVATE_REPORT"
+```
+
+For an all-branch scan, set `FIXED_RANGE` to `-m` followed by the listed commit IDs. Findings and scanner diagnostics stay in the private review environment.

@@ -20,6 +20,8 @@ class SecretScan(unittest.TestCase):
             git = work / "git"
             git.write_text('#!/bin/sh\nexit 0\n')
             git.chmod(0o700)
+            (work / ".github").mkdir()
+            (work / ".github/gitleaks.toml").write_text("# fixture\n")
             fake = work / "gitleaks"
             fake.write_text(
                 '#!/bin/sh\n'
@@ -39,7 +41,7 @@ class SecretScan(unittest.TestCase):
                     env = {**os.environ, "RUNNER_TEMP": tmp, "GITHUB_STEP_SUMMARY": str(work / "summary"),
                            "PATH": tmp + os.pathsep + os.environ["PATH"],
                            "CASE": case, "EVENT": "push", "PUSH_BEFORE": "", "PUSH_AFTER": "a" * 40,
-                           "GITLEAKS_VERSION": "fixture"}
+                           "GITLEAKS_VERSION": "fixture", "GITLEAKS_SHA256": "f" * 64}
                     result = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True)
                     self.assertEqual(result.returncode == 0, case in ("finding", "completed"))
                     if case == "finding":
