@@ -67,6 +67,8 @@ import { handleCoinbaseExecGateClear } from './routes/coinbase-exec-gate-admin'
 import { handleCheckoutControl } from './routes/checkout-control-admin'
 import { handleCreateInvoice } from './routes/create-invoice'
 import { scheduleCreateFailureAlert, type CreateFailureNote } from './routes/create-failure-alert'
+import { managedRoute, MANAGED_PREFIX } from './managed-bitrefill/routes'
+export { ManagedBitrefillLedger } from './managed-bitrefill/ledger'
 import { AC_PREFIX, handleAgentCheckout } from './agent-checkout/routes'
 import { withAgentCheckoutLink } from './agent-checkout/link-order'
 import { CLIENT_REPORT_PATH, handleClientReport } from './routes/client-report'
@@ -149,6 +151,19 @@ import { handleMeLedger, handleMeSessions, handleMeUsage } from './routes/me'
 import { handleUsageDashboard } from './routes/usage-dashboard-ui'
 
 export interface Env {
+  MANAGED_BITREFILL?: DurableObjectNamespace
+  BITREFILL_PROCUREMENT_ENABLED?: string
+  BITREFILL_DELIVERY_PAUSED?: string
+  BITREFILL_MANAGED_OWNERS?: string
+  BITREFILL_MANAGED_PRODUCTS?: string
+  BITREFILL_MANAGED_MAX_USD?: string
+  BITREFILL_MANAGED_DAILY_USD?: string
+  BITREFILL_MANAGED_DAILY_COUNT?: string
+  BITREFILL_MANAGED_FEE_BPS?: string
+  BITREFILL_MAILBOX_SESSION?: string
+  BITREFILL_MANAGED_RETENTION_DAYS?: string
+  BITREFILL_MANAGED_DELIVERY_KEY?: string
+  BITREFILL_API_KEY?: string
   MPP_STORE: KVNamespace
   // P1-3: Durable Object namespace for the linearizable CAS store.
   // Replaces the non-atomic KV-based update() in the mppx Store adapter.
@@ -1150,6 +1165,10 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
       // AC_REQUESTS_ENABLED=true. No route here moves money.
       if (url.pathname === CLIENT_REPORT_PATH) {
         return handleClientReport(request, env, ctx)
+      }
+
+      if (url.pathname.startsWith(MANAGED_PREFIX + '/')) {
+        return managedRoute(request, env)
       }
 
       if (url.pathname.startsWith(AC_PREFIX)) {

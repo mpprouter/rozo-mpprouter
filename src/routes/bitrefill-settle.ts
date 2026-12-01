@@ -22,6 +22,7 @@
  *     admin call to pay-invoice, private ops runbook) can never execute twice.
  */
 import type { Env } from '../index'
+import { hasManagedClaim, managedFundingGate, type ManagedFundingReceipt } from '../managed-bitrefill/funding-guard'
 import { alertSinkConfigured, sendAlert } from '../utils/alert'
 import { redactForAlert } from '../utils/alert-redaction'
 import { FALLBACK_BASE_RPCS, getBaseUsdcBalance, redactRpcUrl } from '../utils/base-usdc-balance'
@@ -138,6 +139,8 @@ function fmt(atomic: bigint | string | null | undefined): string {
 export type BitrefillOrderCheck =
   | {
       ok: true
+      managed?: boolean
+      managedFunding?: ManagedFundingReceipt
       facts: BitrefillFrozenFacts
       order?: any
       // Wallet that pays (legacy funder while FUNDER_TIERS_ENABLED is off).
@@ -159,9 +162,10 @@ export async function verifyBitrefillOrder(
   env: Env,
   plId: string,
   rozoPaymentId: string | null,
+  purpose: 'send' | 'reconcile' = 'send',
 ): Promise<BitrefillOrderCheck> {
   if (!rozoPaymentId) return { ok: false, terminal: true, reason: 'webhook carries no Rozo payment id' }
-  const order = await fetchRozoPaymentById(env, rozoPaymentId)
+  const order = await fetchRozoPaymentById(env, rozoPaymentId, true)
   if (!order || typeof order !== 'object') return { ok: false, terminal: false, reason: 'Rozo order unreadable' }
   if (order.appId !== OPENROUTER_APP_ID) return { ok: false, terminal: true, reason: `order appId ${order.appId ?? 'missing'} is not ${OPENROUTER_APP_ID}` }
   if (order.orderId !== plId) return { ok: false, terminal: true, reason: 'order belongs to a different invoice' }
@@ -215,8 +219,11 @@ export async function verifyBitrefillOrder(
   if (delivered < facts.callerPaysAtomic) {
     return { ok: false, terminal: true, reason: `payout ${delivered} below invoice + fee ${facts.callerPaysAtomic}` }
   }
+  const managed = await managedFundingGate(env, facts, order, purpose)
+  if (!managed.ok) return managed
   return {
     ok: true,
+    ...(managed.managed ? { managed: true, managedFunding: managed.receipt } : {}),
     facts,
     order,
     funderAddress: funder.address,
@@ -392,7 +399,7 @@ export async function settleBitrefillFunderEvent(
   // the switch-off case (no reservation, no gate, no pay-invoice call). Adding
   // it to the list (or "*") later lets the sweep re-drive this payout while it
   // is younger than 2 hours.
-  if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId))) {
+  if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId)) && !await hasManagedClaim(env, invoiceIdOf(plId))) {
     const alert = !rec.alertedStuck
     rec.alertedStuck = true
     rec.events.push({ kind: 'bitrefill_invoice_not_allowlisted', at: nowIso(), event_id: eventId })
@@ -449,6 +456,7 @@ export async function settleBitrefillFunderEvent(
   const facts = check.facts
   const funderAddress = check.funderAddress ?? FUNDER_WALLET
   rec.invoiceAmountAtomic = facts.amountAtomic.toString()
+  if (check.managedFunding) rec.managedFunding = check.managedFunding
   rec.bitrefill = {
     invoiceId: facts.invoiceId,
     nonce: bitrefillNonce(facts.invoiceId),
@@ -652,13 +660,18 @@ export async function settleBitrefillFunderEvent(
     // FUNDER_TIERS_ENABLED only (absent otherwise: legacy body).
     ...(check.expectedFunder ? { expected_funder: check.expectedFunder } : {}),
   }
+  if (check.managed && env.BITREFILL_PROCUREMENT_ENABLED !== 'true') {
+    return { ok: true, deferred: 'managed_procurement_paused', plId }
+  }
   let result = await callBitrefillPayInvoice(env, payload)
   let verdict = classifyBitrefillPayResult(result)
   if (verdict === 'presign_transient') {
     // Nothing was signed: one retry under the same gate is safe (and the
     // nonce is fixed per invoice regardless).
     await sleepMs(BITREFILL_PRESIGN_RETRY_DELAY_MS)
-    result = await callBitrefillPayInvoice(env, payload)
+    if (!check.managed || env.BITREFILL_PROCUREMENT_ENABLED === 'true') {
+      result = await callBitrefillPayInvoice(env, payload)
+    }
     verdict = classifyBitrefillPayResult(result)
   }
   const vb = Number(result.body?.validBefore)
@@ -1111,7 +1124,7 @@ function redriveExhausted(rec: FulfillmentRecord, seenMs: number, now: number): 
   return (rec.bitrefillRedrives ?? 0) >= BITREFILL_MAX_REDRIVES || now - seenMs > REDRIVE_WINDOW_MS
 }
 
-function classify(env: Env, plId: string, rec: FulfillmentRecord, now: number): SweepAction | null {
+async function classify(env: Env, plId: string, rec: FulfillmentRecord, now: number): Promise<SweepAction | null> {
   if (rec.status === 'pay_invoice_unknown') return 'resolve'
   // The payout webhook came in, nothing was sent, and the pre-send check was
   // only deferred (order unreadable, payout tx not visible yet, ledger down).
@@ -1122,7 +1135,7 @@ function classify(env: Env, plId: string, rec: FulfillmentRecord, now: number): 
     if (String(env.BITREFILL_FUNDER_SEND_ENABLED ?? '').toLowerCase() !== 'true') return null
     // Not on the invoice allowlist: not re-driven (same as switch off). Adding
     // the invoice (or "*") later re-drives payouts younger than 2 hours.
-    if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId))) return null
+    if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId)) && !await hasManagedClaim(env, invoiceIdOf(plId))) return null
     const seen = payoutSeenAtMs(rec)
     if (seen === null) return null
     // Window over or attempts used up: stop, but alert once.
@@ -1352,7 +1365,7 @@ export async function sweepBitrefillFulfillments(
         scanned++
         const rec = await loadRecord(env, plId)
         if (!rec) continue
-        const action = classify(env, plId, rec, now)
+        const action = await classify(env, plId, rec, now)
         if (action) candidates.push({ plId, rec, action })
       }
       if (res.list_complete) break

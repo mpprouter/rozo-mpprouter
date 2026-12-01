@@ -106,6 +106,15 @@ class_name = "PlaygroundLedger"
 tag = "v2"
 new_classes = ["PlaygroundLedger"]
 
+# Allowlisted gift-card orders. Procurement requires explicit limits and credentials.
+[[durable_objects.bindings]]
+name = "MANAGED_BITREFILL"
+class_name = "ManagedBitrefillLedger"
+
+[[migrations]]
+tag = "v3-managed-bitrefill"
+new_sqlite_classes = ["ManagedBitrefillLedger"]
+
 # MPPRouter-specific D1 for the coupon security audit log (design 20260722).
 # Historical, redacted (keyed-HMAC only) record of every /coupon/redeem outcome.
 # This is NOT the Rozo Intents Supabase. Provision before deploy:

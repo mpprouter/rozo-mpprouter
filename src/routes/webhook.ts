@@ -150,6 +150,7 @@ export type FulfillmentStatus =
   | 'order_binding_failed'
 
 export interface FulfillmentRecord {
+  managedFunding?: import('../managed-bitrefill/funding-guard').ManagedFundingReceipt
   status: FulfillmentStatus
   pl_id: string | null
   rozoPaymentId: string | null
@@ -1995,7 +1996,9 @@ function withTimeout<T>(p: Promise<T | null>, ms: number): Promise<T | null> {
   })
 }
 
-export async function fetchRozoPaymentById(env: Env, rozoId: string): Promise<any | null> {
+const EXACT_AMOUNT_FIELDS = new Set(['amount', 'amountReceived', 'actualAmount', 'expectedAmount', 'receivedAmount', 'remainingAmount', 'excessAmount'])
+
+export async function fetchRozoPaymentById(env: Env, rozoId: string, preserveAmountPrecision = false): Promise<any | null> {
   if (!env.ROZO_INTENTS_API_KEY) return null
   try {
     const r = await fetch(
@@ -2003,7 +2006,13 @@ export async function fetchRozoPaymentById(env: Env, rozoId: string): Promise<an
       { headers: { 'X-API-Key': env.ROZO_INTENTS_API_KEY } },
     )
     if (!r.ok) return null
-    return await r.json()
+    if (!preserveAmountPrecision) return await r.json()
+    // PostgREST numeric fields can be JSON numbers. The reviver's source is
+    // the exact wire token, even when V8's parsed value rounded a shortfall up.
+    return JSON.parse(await r.text(), (key: string, value: unknown, context?: { source?: string }) => {
+      if (typeof value !== 'number' || !EXACT_AMOUNT_FIELDS.has(key)) return value
+      return context?.source ?? 'unavailable'
+    })
   } catch {
     return null
   }
