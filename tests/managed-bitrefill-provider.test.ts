@@ -65,3 +65,24 @@ describe('Bitrefill managed procurement provider contract', () => {
     await expect(readBitrefillDelivery('test', invoiceId, orderId, selection)).rejects.toThrow('inconsistent order data')
   })
 })
+
+it('uses the supplier country, stock, currency and face value for managed catalog results', async () => {
+  const { findRegionalProduct } = await import('../src/managed-bitrefill/procure')
+  const product = {
+    id: 'netflix-example', country_code: 'US', currency: 'USD', in_stock: true,
+    recipient_type: 'none', packages: [{ id: 1, value: 20, in_stock: true }],
+  }
+  const read = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_u, init) => {
+    expect(init?.method).toBe('GET')
+    return Response.json({ data: product })
+  })
+  const search = (country: string, value: string) => findRegionalProduct('fixture', product.id, country, value)
+  expect(await search('US', '20')).toEqual({ productId: product.id, country: 'US', currency: 'USD', valueUsd: '20' })
+  expect(await search('SG', '20')).toBeNull()
+  expect(await search('US', '25')).toBeNull()
+  product.currency = 'SGD'
+  expect(await search('US', '20')).toBeNull()
+  product.currency = 'USD'; product.in_stock = false
+  expect(await search('US', '20')).toBeNull()
+  expect(read).toHaveBeenCalledTimes(5)
+})

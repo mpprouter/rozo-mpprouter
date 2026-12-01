@@ -57,14 +57,9 @@ async function readData(apiKey: string, path: string): Promise<Fields> {
   return fields(fields(json).data)
 }
 
-/** Caller restricts productId to the server's approved gift-card catalog. */
-export async function lookupBitrefillProduct(apiKey: string, productId: string, valueUsd: string): Promise<BitrefillProductSelection> {
-  check(SKU.test(productId))
-  const value = atomic(valueUsd)
-  check(value !== null && value > 0n)
-  const product = await readData(apiKey, 'products/' + productId)
-  check(product.id === productId && product.currency === 'USD' && product.in_stock === true)
-  check(product.recipient_type === 'none' && (product.type === undefined || product.type === 'gift_card'))
+function denomination(product: Fields, productId: string, value: bigint): BitrefillProductSelection | null {
+  if (product.id !== productId || product.currency !== 'USD' || product.in_stock !== true ||
+      product.recipient_type !== 'none' || (product.type !== undefined && product.type !== 'gift_card')) return null
   const selection = { productId, valueUsd: formatUsdcAtomic(value) }
   for (const entry of Array.isArray(product.packages) ? product.packages : []) {
     const pkg = fields(entry)
@@ -73,11 +68,31 @@ export async function lookupBitrefillProduct(apiKey: string, productId: string, 
     check(typeof id === 'string' || typeof id === 'number')
     return { ...selection, packageId: id }
   }
+  if (!product.range) return null
   const range = fields(product.range)
   const min = atomic(range.min), max = atomic(range.max), step = atomic(range.step)
-  check(min !== null && max !== null && step !== null && step > 0n)
-  check(value >= min && value <= max && (value - min) % step === 0n)
+  return min !== null && max !== null && step !== null && step > 0n &&
+    value >= min && value <= max && (value - min) % step === 0n ? selection : null
+}
+
+/** Both callers restrict productId to the configured gift-card catalog. */
+export async function lookupBitrefillProduct(apiKey: string, productId: string, valueUsd: string): Promise<BitrefillProductSelection> {
+  check(SKU.test(productId))
+  const value = atomic(valueUsd)
+  check(value !== null && value > 0n)
+  const selection = denomination(await readData(apiKey, 'products/' + productId), productId, value)
+  check(selection)
   return selection
+}
+
+export async function findRegionalProduct(apiKey: string, productId: string, country: string, valueUsd: string) {
+  check(SKU.test(productId))
+  const value = atomic(valueUsd)
+  check(value !== null && value > 0n)
+  const product = await readData(apiKey, 'products/' + productId)
+  check(product.id === productId)
+  if (product.country_code !== country || !denomination(product, productId, value)) return null
+  return { productId, country, currency: 'USD', valueUsd }
 }
 
 function verifyProduct(raw: unknown, selection: BitrefillProductSelection): void {

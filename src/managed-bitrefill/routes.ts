@@ -1,4 +1,5 @@
 import type { Env } from '../index'
+import { findRegionalProduct } from './procure'
 import { requirePartnerSession } from '../routes/partner-auth'
 
 export const MANAGED_PREFIX = '/v1/bitrefill/managed'
@@ -64,11 +65,27 @@ export async function managedRoute(req: Request, env: Env): Promise<Response> {
     if (!split(env.BITREFILL_MANAGED_OWNERS).includes(owner)) return reply({ error: 'NOT_FOUND' }, 404)
     if (route === '/products' && req.method === 'GET') {
       const query = (url.searchParams.get('q') ?? '').toLowerCase()
-      return reply({
-        products: split(env.BITREFILL_MANAGED_PRODUCTS)
-          .filter((id) => id.includes(query))
-          .map((productId) => ({ productId, currency: 'USD' })),
-      })
+      const catalog = split(env.BITREFILL_MANAGED_PRODUCTS)
+      if (!url.searchParams.has('country') && !url.searchParams.has('valueUsd'))
+        return reply({ products: catalog.filter((id) => id.includes(query)).map((productId) => ({ productId, currency: 'USD' })) })
+      const country = url.searchParams.get('country') ?? ''
+      const valueUsd = url.searchParams.get('valueUsd') ?? ''
+      if (!/^[A-Z]{2}$/.test(country) || !/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/.test(valueUsd) ||
+          Number(valueUsd) <= 0 || !query.trim()) return reply({ error: 'INVALID_PRODUCT_FILTER' }, 400)
+      const compact = (label: string) => label.replace(/[\s_-]+/g, '').toLowerCase()
+      const term = compact(query)
+      if (!term) return reply({ error: 'INVALID_PRODUCT_FILTER' }, 400)
+      const ids = catalog.filter((id) => compact(id).includes(term))
+      if (!ids.length) return reply({ products: [] })
+      if (!env.BITREFILL_API_KEY) return reply({ error: 'CATALOG_UNAVAILABLE' }, 503)
+      // Keep each interactive search within the provider and Worker request budget.
+      if (ids.length > 8) return reply({ error: 'NARROW_PRODUCT_SEARCH' }, 422)
+      try {
+        const matches = await Promise.all(ids.map((id) => findRegionalProduct(env.BITREFILL_API_KEY!, id, country, valueUsd)))
+        return reply({ products: matches.filter((row) => row !== null) })
+      } catch {
+        return reply({ error: 'CATALOG_UNAVAILABLE' }, 503)
+      }
     }
   }
   const headers = new Headers({
