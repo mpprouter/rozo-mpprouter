@@ -171,7 +171,7 @@ FUNDER_T2_ADDRESS = "0x963bd9c6F6d18c816f6DDBB75456E499c0CF7Fc3"   # Coinbase in
 # fixed $200 boundary. Orders already created are always paid by their
 # recorded destination. Lowering: set the signer project's FUNDER_T2_MAX_USD
 # first, then deploy this. Rollback: set back to "200" and deploy.
-FUNDER_T2_MAX_USD = "100"  # 2026-12-01 (founder): order-backed OpenRouter / TRON / TON alpha orders of $100 and above go to the KMS wallet T3A after its first full test payment (order 5d538eef, 2026-11-30) captured. Rollback: "3500.000001" with FUNDER_T3_BACKEND "legacy".
+FUNDER_T2_MAX_USD = "20"  # 2026-12-01 13:33 UTC (founder): order-backed OpenRouter / TRON / TON alpha orders of $20 and above go to the KMS wallet T3A, to get real traffic through it (boundary 100 since 11:32 UTC saw no order above $100). Rollback: "100"; full rollback "3500.000001" with FUNDER_T3_BACKEND "legacy".
 # Phase 2b (infra/tier-signer CUTOVER-2B.md in shawn-local-skills): T3A / T3B
 # are the AWS KMS wallets signed by the rozo-tier-signer Lambda. Deploy this
 # ONLY after the signer project runs FUNDER_T3_BACKEND=isolated (signer first:
