@@ -887,3 +887,6 @@ export async function resolveCoinbaseInvoice(url: string): Promise<NormalizedInv
   }
   return normalizeCoinbasePayment(await fetchCoinbasePayment(id))
 }
+
+// Hosted gateways expose bill details only and never enter payment-provider dispatch.
+export { hostedInvoice, readHostedInvoice } from './hosted-invoice'
