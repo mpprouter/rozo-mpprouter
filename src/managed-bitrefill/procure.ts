@@ -85,14 +85,18 @@ export async function lookupBitrefillProduct(apiKey: string, productId: string, 
   return selection
 }
 
-export async function findRegionalProduct(apiKey: string, productId: string, country: string, valueUsd: string) {
+export async function findRegionalProduct(apiKey: string, productId: string, country: string, faceValue: string, faceCurrency = 'USD') {
   check(SKU.test(productId))
-  const value = atomic(valueUsd)
+  const value = atomic(faceValue)
   check(value !== null && value > 0n)
   const product = await readData(apiKey, 'products/' + productId)
   check(product.id === productId)
-  if (product.country_code !== country || !denomination(product, productId, value)) return null
-  return { productId, country, currency: 'USD', valueUsd }
+  if (product.country_code !== country || product.in_stock !== true || product.recipient_type !== 'none' ||
+      (product.type !== undefined && product.type !== 'gift_card')) return null
+  check(typeof product.currency === 'string' && /^[A-Z]{3}$/.test(product.currency))
+  if (product.currency !== 'USD') return { productId, country, unsupportedFaceCurrency: product.currency }
+  if (faceCurrency !== 'USD' || !denomination(product, productId, value)) return null
+  return { productId, country, currency: 'USD', valueUsd: faceValue }
 }
 
 function verifyProduct(raw: unknown, selection: BitrefillProductSelection): void {

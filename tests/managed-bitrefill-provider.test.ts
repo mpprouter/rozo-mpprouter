@@ -81,7 +81,7 @@ it('uses the supplier country, stock, currency and face value for managed catalo
   expect(await search('SG', '20')).toBeNull()
   expect(await search('US', '25')).toBeNull()
   product.currency = 'SGD'
-  expect(await search('US', '20')).toBeNull()
+  expect(await search('US', '20')).toMatchObject({ unsupportedFaceCurrency: 'SGD' })
   product.currency = 'USD'; product.in_stock = false
   expect(await search('US', '20')).toBeNull()
   expect(read).toHaveBeenCalledTimes(5)
