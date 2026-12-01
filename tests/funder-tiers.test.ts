@@ -456,6 +456,22 @@ describe('paying from the receiving wallet', () => {
     expect(resolvePayingFunder(ALL_T2, 'coinbase', USD(265.13), T3A)).toMatchObject({ ok: true, tier: 'T3A' })
   })
 
+  it('T2 boundary "105.000001" (founder 2026-12-01: <= 105 on T2, above on T3A): exactly 105.000000 stays on T2, 105.000001 goes to T3A', () => {
+    const B105 = { ...TIER_ENV, FUNDER_T3_BACKEND: 'isolated', FUNDER_T2_MAX_USD: '105.000001' }
+    expect(funderT2MaxAtomic(B105)).toBe(105_000_001n)
+    for (const kind of ['coinbase', 'tron_ton_alpha']) {
+      expect(resolveFunder(B105, kind, 105_000_000n), kind).toMatchObject({ ok: true, tier: 'T2', address: T2 })
+      expect(resolveFunder(B105, kind, 105_000_001n), kind).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
+      expect(resolveFunder(B105, kind, USD(110.25)), kind).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
+    }
+    // Orders created on T3A while the boundary was 20 are still paid by T3A (warning only).
+    const old = resolvePayingFunder(B105, 'coinbase', USD(53.03), T3A)
+    expect(old).toMatchObject({ ok: true, tier: 'T3A', address: T3A, nominal: 'T2' })
+    expect(old.ok && old.warning).toMatch(/amount_outside_nominal_range/)
+    // No-order payments keep the fixed $200 boundary.
+    expect(resolveNoOrderFunder(B105, 'coinbase', USD(150))).toMatchObject({ ok: true, tier: 'T2', address: T2 })
+  })
+
   it('router back on legacy with T3 addresses still configured: orders already on T3A / T3B are still paid by them; new orders route to legacy', () => {
     const FALLBACK = { ...TIER_ENV, FUNDER_T3_BACKEND: 'legacy' }
     const a = resolvePayingFunder(FALLBACK, 'coinbase', USD(265), T3A)
