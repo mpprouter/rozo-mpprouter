@@ -21,6 +21,15 @@ function fixture() {
     BITREFILL_ENABLED: 'true',
     BITREFILL_FUNDER_SEND_ENABLED: 'true',
     BITREFILL_PROCUREMENT_ENABLED: 'true',
+    BITREFILL_API_KEY: 'test',
+    BITREFILL_MANAGED_MAX_USD: '30',
+    BITREFILL_MANAGED_DAILY_USD: '60',
+    BITREFILL_MANAGED_DAILY_COUNT: '2',
+    BITREFILL_MANAGED_RETENTION_DAYS: '1',
+    BITREFILL_MANAGED_FEE_BPS: '100',
+    BITREFILL_MANAGED_PRODUCTS: 'steam-usa',
+    BITREFILL_MANAGED_OWNERS: 'test',
+    BITREFILL_MANAGED_DELIVERY_KEY: btoa('x'.repeat(32)),
     ATOMIC_STORE: makeAtomicStoreMock(),
     MPP_STORE: { get: async (k: string) => records.get(k) ?? null },
   } as unknown as Env
@@ -217,6 +226,15 @@ describe('managed order funding', () => {
     expect(await readBoundInvoiceSettlement(f.env, f.invoice, f.paymentId, crypto.randomUUID())).toBe(
       'manual',
     )
+    for (const field of ['BITREFILL_API_KEY', 'BITREFILL_MANAGED_MAX_USD', 'BITREFILL_MANAGED_DAILY_USD',
+      'BITREFILL_MANAGED_DAILY_COUNT', 'BITREFILL_MANAGED_FEE_BPS', 'BITREFILL_MANAGED_OWNERS',
+      'BITREFILL_MANAGED_PRODUCTS', 'BITREFILL_MANAGED_RETENTION_DAYS', 'BITREFILL_MANAGED_DELIVERY_KEY'] as const) {
+      const original = f.env[field]
+      delete f.env[field]
+      expect((await verifyBitrefillOrder(f.env, f.merchantRef, f.paymentId)).ok, field).toBe(false)
+      expect(await readBoundInvoiceSettlement(f.env, f.invoice, f.paymentId, f.localId)).toBe('paid')
+      f.env[field] = original
+    }
     f.env.BITREFILL_PROCUREMENT_ENABLED = 'false'
     expect((await verifyBitrefillOrder(f.env, f.merchantRef, f.paymentId)).ok).toBe(false)
   })

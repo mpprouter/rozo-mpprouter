@@ -1,3 +1,4 @@
+import { deliveryKey, procurementConfigured } from './config'
 import type { Env } from '../index'
 import { casRead } from '../routes/stripe-atomic'
 import { BITREFILL_FEE_BPS, type BitrefillFrozenFacts } from '../routes/bitrefill-binding'
@@ -105,8 +106,13 @@ export async function managedFundingGate(
         ? { ok: false, terminal: true, reason: 'managed order missing its original account claim' }
         : { ok: true, managed: false }
     }
-    if (purpose === 'send' && env.BITREFILL_PROCUREMENT_ENABLED !== 'true') {
-      return { ok: false, terminal: false, reason: 'managed procurement paused' }
+    if (purpose === 'send') {
+      if (!procurementConfigured(env)) return { ok: false, terminal: false, reason: 'managed procurement paused' }
+      try {
+        await deliveryKey(env)
+      } catch {
+        return { ok: false, terminal: false, reason: 'managed delivery not configured' }
+      }
     }
     const claim = JSON.parse(value.slice(MANAGED_ACCOUNT_PREFIX.length))
     const raw = (await casRead(env, depositKey(facts.invoiceId))).value

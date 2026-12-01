@@ -1,3 +1,4 @@
+import { decimal, deliveryKey, procurementConfigured } from './config'
 import { alertSinkConfigured, sendAlert } from '../utils/alert'
 import { redactForAlert } from '../utils/alert-redaction'
 import { readMailboxReceipt } from './mailbox'
@@ -61,8 +62,6 @@ const reconciliationWindow = 15 * 60_000
 const error = (code: string, status: number) => reply({ error: code }, status)
 const missing = () => error('NOT_FOUND', 404)
 const key = (id: string) => 'order:' + id
-const decimal = (s: unknown): s is string =>
-  typeof s === 'string' && /^\d{1,9}(\.\d{1,6})?$/.test(s) && parseUsdcAtomic(s) > 0n
 const escape = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
 const page = (html: string) =>
@@ -73,12 +72,6 @@ const page = (html: string) =>
     true,
   )
 
-async function deliveryKey(env: Env) {
-  const raw = Uint8Array.from(atob(env.BITREFILL_MANAGED_DELIVERY_KEY ?? ''), (c) => c.charCodeAt(0))
-  if (raw.length !== 32) throw new Error('Invalid delivery key')
-  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt'])
-}
-
 export class ManagedBitrefillLedger {
   private store: DurableObjectStorage
   constructor(
@@ -86,22 +79,6 @@ export class ManagedBitrefillLedger {
     private env: Env,
   ) {
     this.store = ctx.storage
-  }
-
-  private enabled() {
-    const e = this.env
-    return (
-      e.BITREFILL_PROCUREMENT_ENABLED === 'true' &&
-      e.BITREFILL_ENABLED === 'true' &&
-      e.BITREFILL_FUNDER_SEND_ENABLED === 'true' &&
-      Boolean(e.BITREFILL_API_KEY) &&
-      decimal(e.BITREFILL_MANAGED_MAX_USD) &&
-      decimal(e.BITREFILL_MANAGED_DAILY_USD) &&
-      /^\d{1,6}$/.test(e.BITREFILL_MANAGED_DAILY_COUNT ?? '') &&
-      Number(e.BITREFILL_MANAGED_DAILY_COUNT) > 0 &&
-      e.BITREFILL_MANAGED_FEE_BPS === String(BITREFILL_FEE_BPS) &&
-      /^[1-9]\d{0,2}$/.test(e.BITREFILL_MANAGED_RETENTION_DAYS ?? '')
-    )
   }
 
   // Every transition checks the predecessor in the same transaction as its write.
@@ -180,7 +157,7 @@ export class ManagedBitrefillLedger {
     }
     try {
       const selection = await lookupBitrefillProduct(this.env.BITREFILL_API_KEY!, productId, valueUsd)
-      if (!this.enabled()) throw new Error('Paused')
+      if (!procurementConfigured(this.env)) throw new Error('Paused')
       const invoice = await createUnpaidBitrefillInvoice(this.env.BITREFILL_API_KEY!, selection)
       o.providerRef = invoice.invoiceId
       await reserveManagedInvoice(this.env, invoice, o.id)
@@ -395,7 +372,7 @@ export class ManagedBitrefillLedger {
       const o = id && (await this.store.get<Order>(key(id)))
       if (!o || !o.deposit || o.state !== 'awaiting_payment' || Date.parse(o.deposit.expiresAt) <= Date.now())
         return error('LINK_INACTIVE', 410)
-      if (!o.invoice || !this.enabled() || !split(this.env.BITREFILL_MANAGED_OWNERS).includes(o.owner))
+      if (!o.invoice || !procurementConfigured(this.env) || !split(this.env.BITREFILL_MANAGED_OWNERS).includes(o.owner))
         return page(
           '<title>Payment paused</title><h1>Payment paused</h1><p>Check your order status before sending funds.</p>',
         )
@@ -435,7 +412,7 @@ export class ManagedBitrefillLedger {
     }
     if (!owner || !split(this.env.BITREFILL_MANAGED_OWNERS).includes(owner)) return missing()
     if (method === 'POST' && path.length === 1 && (path[0] === 'quotes' || path[0] === 'orders')) {
-      if (!this.enabled()) return error('PROCUREMENT_DISABLED', 503)
+      if (!procurementConfigured(this.env)) return error('PROCUREMENT_DISABLED', 503)
       try {
         await deliveryKey(this.env)
       } catch {
