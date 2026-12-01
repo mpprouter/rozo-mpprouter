@@ -1,3 +1,4 @@
+import type * as alertModule from '../src/utils/alert'
 import { rpc } from '@stellar/stellar-sdk'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Env } from '../src/index'
@@ -16,7 +17,7 @@ import { sendAlert } from '../src/utils/alert'
 
 vi.mock('../src/mpp/rate-limit-do', () => ({ checkAndBumpWindowLimit: vi.fn() }))
 vi.mock('../src/utils/alert', async (original) => ({
-  ...(await original<typeof import('../src/utils/alert')>()),
+  ...(await original<typeof alertModule>()),
   alertSinkConfigured: () => true,
   sendAlert: vi.fn(async () => true),
 }))

@@ -222,7 +222,7 @@ describe('identifiers stay actionable', () => {
     // The hash-preservation pass uses NUL-delimited sentinels. Input NULs are
     // stripped before that pass, so content cannot smuggle text past redaction.
     const secret = fabricate('S', 'CDGKQWTYQFNQNQMOQGX7PVFWQGGZ7VZ6NHGWFBBOAZLKFVJLNZJIYTM')
-    const forged = ` H0  ${secret}`
+    const forged = `\u0000H0\u0000 ${secret}`
     expectFullyRedacted(redactForAlert(forged), secret)
   })
 

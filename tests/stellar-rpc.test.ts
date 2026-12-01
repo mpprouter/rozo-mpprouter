@@ -1,3 +1,4 @@
+import type * as alertModule from '../src/utils/alert'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { rpc } from '@stellar/stellar-sdk'
@@ -13,7 +14,7 @@ import { forgetStellarRpcSecret, safeLogArg, scrubErrorResponse, scrubRpcSecret,
 
 vi.mock('../src/mpp/rate-limit-do', () => ({ checkAndBumpWindowLimit: vi.fn() }))
 vi.mock('../src/utils/alert', async (original) => ({
-  ...(await original<typeof import('../src/utils/alert')>()),
+  ...(await original<typeof alertModule>()),
   alertSinkConfigured: () => true,
   sendAlert: vi.fn(async () => true),
 }))
