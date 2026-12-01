@@ -17,7 +17,7 @@ for (const [url, provider] of [[cg,'coingate'],[nc,'btcpay']]) {
       it(raw, async () => {
         const data = provider === 'btcpay'
           ? { status: raw, invoiceCurrency:'USD', orderAmountFiat:'$1.00', due:'0.00001234', paymentMethodId:'BTC-CHAIN', networkFee:'0.00000010', expirationSeconds:90 }
-          : { status: raw, price_currency:'EUR', price_amount:'12.35', expire_at:'2026-12-01T10:00:00Z' }
+          : { status: raw, price:{currency:{symbol:'EUR'},amount:'12.35'}, expire_at:'2026-12-01T10:00:00Z' }
         vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json(data)))
         const {invoice} = await (await endpoint()(url)).json()
         expect(invoice).toMatchObject({provider, payable:false,state, ...(provider === 'btcpay'
@@ -28,14 +28,14 @@ for (const [url, provider] of [[cg,'coingate'],[nc,'btcpay']]) {
     it('keeps USD face value separate from an explicitly reported fee', async () => {
       const data = provider === 'btcpay'
         ? {status:'new',invoiceCurrency:'USD',orderAmountFiat:'$1.00',paymentMethodId:'BTC-CHAIN',networkFee:1e-7}
-        : {status:'new',price_currency:'USD',price_amount:'1.00',fees:[{type:'processing_fee',amount:'0.02',currency:{symbol:'EUR'}}]}
+        : {status:'new',price:{currency:{symbol:'USD'},amount:'1.00'},fees:[{type:'processing_fee',amount:'0.02',currency:{symbol:'EUR'}}]}
       vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json(data)))
       const invoice = (await (await endpoint()(url)).json()).invoice
       expect(invoice.fiatAmount).toBe('1.00')
       expect(provider === 'btcpay' ? invoice.fee : invoice.processingFee).toBe(provider === 'btcpay' ? '0.0000001 BTC' : '0.02 EUR')
     })
     it('preserves HUF and missing payment selection', async () => {
-      vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({ status:'new',invoiceCurrency:'HUF',orderAmountFiat:'501 HUF',price_amount:'501',price_currency:'HUF' })))
+      vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({ status:'new',invoiceCurrency:'HUF',orderAmountFiat:'501 HUF',price:{amount:'501',currency:{symbol:'HUF'}} })))
       expect((await (await endpoint()(url)).json()).invoice).toMatchObject({fiatAmount:'501',fiatCurrency:'HUF',network:null,asset:null})
     })
     for (const [status, body, expected] of [[200,'<input type="password">','access_required'],[429,'','rate_limited'],[302,'','unreadable'],[200,'x'.repeat(65537),'unreadable']] as const) {
@@ -66,3 +66,35 @@ for (const [url, provider] of [[cg,'coingate'],[nc,'btcpay']]) {
     })
   })
 }
+
+it('reads the anonymous checkout resource and returns only inspection fields', async () => {
+  const read = vi.fn().mockResolvedValue(Response.json({
+    status: 'expired', price: { amount: '12.25', currency: { symbol: 'USD' } },
+    pay: { amount: '0.00022872', currency: { symbol: 'BTC', platform: { title: 'Bitcoin' } } },
+    expire_at: '2026-11-27T07:23:49+00:00',
+    payment_address: 'private-field', merchant_order_id: 'private-field',
+  }))
+  vi.stubGlobal('fetch', read)
+  const body = await (await endpoint()(cg)).json()
+  expect(read).toHaveBeenCalledWith('https://api.coingate.com/api/v2/invoice/' + cg.split('/').pop(),
+    expect.objectContaining({ headers: { Accept: 'application/json' }, redirect: 'manual' }))
+  expect(body).toMatchObject({ kind: 'hosted_invoice', invoice: { state: 'expired', payable: false,
+    fiatAmount: '12.25', fiatCurrency: 'USD', amountDue: '0.00022872', asset: 'BTC', network: 'Bitcoin',
+    processingFee: null, fee: null, validBefore: '2026-11-27T07:23:49.000Z' } })
+  expect(JSON.stringify(body)).not.toContain('private-field')
+})
+
+it('reads the Namecheap embedded checkout model and checks its invoice identity', async () => {
+  const model = { invoiceId: 'FakeInvoice123', status: 'Expired', invoiceCurrency: 'USD',
+    orderAmountFiat: '$1.00', due: '0.00001764', networkFee: 0.000001,
+    paymentMethodId: 'BTC-CHAIN', expirationSeconds: 0 }
+  for (const correct of [true, false]) {
+    const html = '<script>\n const initialSrvModel = ' +
+      JSON.stringify({ ...model, invoiceId: correct ? model.invoiceId : 'DifferentInvoice' }) + ';\n</script>'
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(html, {headers:{'content-type':'text/html'}})))
+    const body = await (await endpoint()(nc)).json()
+    if (correct) expect(body.invoice).toMatchObject({ state:'expired', fiatAmount:'1.00', amountDue:'0.00001764',
+      fee:'0.000001 BTC', validBefore:null, payable:false })
+    else expect(body).toMatchObject({ok:false,reason:'unreadable'})
+  }
+})

@@ -214,6 +214,9 @@ export async function handleInvoiceDetails(request: Request, env: Env): Promise<
       ok: false,
       error: 'Body must contain { "url": "<invoice url>" }',
       supported_url_families: [
+        'https://pay.coingate.com/invoice/<uuid>',
+        'https://btcpay.namecheap.com/i/<id>',
+        'https://btcpay.namecheap.com/invoice?id=<id>',
         'https://crypto.stripe.com/pay/<blob>',
         'https://payments.coinbase.com/payment-links/pl_<id>',
         'https://payments.coinbase.com/payment-sessions/paymentSession_<id>',
@@ -228,6 +231,9 @@ export async function handleInvoiceDetails(request: Request, env: Env): Promise<
       ok: false,
       error: 'Unsupported or malformed invoice URL',
       supported_url_families: [
+        'https://pay.coingate.com/invoice/<uuid>',
+        'https://btcpay.namecheap.com/i/<id>',
+        'https://btcpay.namecheap.com/invoice?id=<id>',
         'https://crypto.stripe.com/pay/<blob>',
         'https://payments.coinbase.com/payment-links/pl_<id>',
         'https://payments.coinbase.com/payment-sessions/paymentSession_<id>',
