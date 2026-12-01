@@ -52,9 +52,9 @@
  *   node scripts/e2e/monitor-verified.mjs exa groq   # subset
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { Transport } from 'mppx/client'
 import { sanitize402Response } from '../../src/mpp/tempo-client.ts'
 
@@ -62,36 +62,37 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const SNAPSHOT = join(__dirname, '../../src/services/mpp-catalog-snapshot.json')
 
 /**
- * The routes we currently advertise as verified (OPERATOR_OVERLAY
- * chargeVerified/sessionVerified === true). Keep in sync with merchants.ts.
- * Each entry: serviceId + the specific endpoint path we verified, plus the
- * minimal body that triggers the merchant's 402 (no secrets, no real values).
- */
-/**
- * The routes we currently advertise as verified (OPERATOR_OVERLAY
- * chargeVerified/sessionVerified === true). We only hand-maintain the service
- * id + minimal body here; the upstream URL and endpoint path are read FROM THE
- * SNAPSHOT so a path/URL change is picked up automatically (and we can't
- * hand-fat-finger a wrong path). `body` has no secrets/real values.
+ * The routes we monitor (OPERATOR_OVERLAY routes; alchemy and openrouter are
+ * currently verifiedMode:false but still probed). Each entry names the service id,
+ * the exact endpoint path of the verified route (the path half of its
+ * OPERATOR_OVERLAY key, in snapshot `:var` syntax) and a minimal body that
+ * triggers the merchant's 402. The upstream base URL is read FROM THE SNAPSHOT,
+ * so a domain move is picked up automatically. `body` has no secrets/real values.
  *
- * Keep this id list in sync with the verified flags in src/services/merchants.ts.
+ * Why `path` is pinned (2026-12-01): the monitor used to probe the snapshot's
+ * first paid POST endpoint. For openai that is /v1/responses, a route the
+ * Router does not verify; on 2026-11-28 the merchant started rejecting
+ * /v1/responses bodies without `max_output_tokens` (400 before the 402), and
+ * the monitor paged "openai FAILING" while the verified /v1/chat/completions
+ * route was healthy. tests/monitor-verified.test.ts checks every entry here
+ * against OPERATOR_OVERLAY and the snapshot, so the two cannot drift apart.
  */
-const VERIFIED = [
-  { id: 'exa', body: { query: 'ping' } },
-  { id: 'firecrawl', body: { url: 'https://example.com' } },
-  { id: 'parallel', body: { objective: 'ping' } },
+export const VERIFIED = [
+  { id: 'exa', path: '/search', body: { query: 'ping' } },
+  { id: 'firecrawl', path: '/v2/scrape', body: { url: 'https://example.com' } },
+  { id: 'parallel', path: '/api/search', body: { objective: 'ping' } },
   // alchemy path has a `:network` placeholder — substitute a real chain so the
   // upstream returns its 402 instead of a routing 400/404.
-  { id: 'alchemy', pathVars: { network: 'base-mainnet' }, body: { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] } },
-  { id: 'coingecko', body: { ids: 'bitcoin', vs_currencies: 'usd' } },
-  { id: 'deepseek', body: { model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 } },
-  { id: 'groq', body: { model: 'openai/gpt-oss-20b', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 } },
+  { id: 'alchemy', path: '/:network/v2', pathVars: { network: 'base-mainnet' }, body: { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] } },
+  { id: 'coingecko', path: '/coingecko/simple-price', body: { ids: 'bitcoin', vs_currencies: 'usd' } },
+  { id: 'deepseek', path: '/deepseek/chat', body: { model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 } },
+  { id: 'groq', path: '/groq/chat', body: { model: 'openai/gpt-oss-20b', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 } },
   // session-mode merchants (still zero-cost to probe — we only read the 402):
-  { id: 'openai', body: { model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 } },
-  { id: 'openrouter', body: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 } },
+  { id: 'openai', path: '/v1/chat/completions', body: { model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 } },
+  { id: 'openrouter', path: '/v1/chat/completions', body: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 } },
 ]
 
-function loadServices() {
+export function loadServices() {
   const snap = JSON.parse(readFileSync(SNAPSHOT, 'utf8'))
   return Array.isArray(snap) ? snap : snap.services || snap.catalog || []
 }
@@ -100,20 +101,21 @@ function loadServices() {
  * Resolve the upstream MERCHANT 402 URL for a verified route, from the snapshot.
  * The real upstream the Router pays is `serviceUrl` (the mpp proxy domain, e.g.
  * https://deepseek.mpp.paywithlocus.com), NOT `url` (the merchant's marketing
- * homepage). Path is the first paid POST endpoint in the snapshot.
+ * homepage). Path is the route's pinned verified path; if the snapshot no
+ * longer lists a paid endpoint at that path, this returns null (a FAIL), never
+ * a different endpoint.
  * Returns { url, path, intent } or null.
  */
-function upstreamFor(services, id, pathVars) {
-  const svc = services.find((s) => s.id === id)
+export function upstreamFor(services, route) {
+  const svc = services.find((s) => s.id === route.id)
   if (!svc) return null
   const base = (svc.serviceUrl || svc.url || '').replace(/\/$/, '')
   if (!base) return null
-  const eps = svc.endpoints || []
-  const ep = eps.find((e) => e.payment && e.method === 'POST') || eps.find((e) => e.payment) || eps[0]
-  if (!ep || !ep.path) return null
+  const ep = (svc.endpoints || []).find((e) => e.payment && e.path === route.path)
+  if (!ep) return null
   // Substitute `:var` placeholders in the path (e.g. alchemy's :network).
   let path = ep.path
-  for (const [k, v] of Object.entries(pathVars || {})) {
+  for (const [k, v] of Object.entries(route.pathVars || {})) {
     path = path.replace(`:${k}`, v)
   }
   return { url: base + path, path, intent: ep.payment?.intent }
@@ -166,8 +168,8 @@ async function probe(url, body, attempts = 3) {
 }
 
 async function checkOne(services, route) {
-  const up = upstreamFor(services, route.id, route.pathVars)
-  if (!up) return { id: route.id, status: 'FAIL', reason: 'no upstream URL/path in snapshot' }
+  const up = upstreamFor(services, route)
+  if (!up) return { id: route.id, status: 'FAIL', reason: `no upstream URL or paid endpoint ${route.path} in snapshot` }
   const url = up.url
 
   let res
@@ -246,7 +248,12 @@ async function main() {
   process.exit(fails.length ? 1 : 0)
 }
 
-main().catch((e) => {
-  console.error(e)
-  process.exit(2)
-})
+// Run only when executed directly, so tests can import VERIFIED/upstreamFor
+// without issuing network probes.
+// realpath on both sides: the runner may reach the worktree through a symlink.
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]))) {
+  main().catch((e) => {
+    console.error(e)
+    process.exit(2)
+  })
+}
