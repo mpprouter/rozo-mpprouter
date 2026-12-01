@@ -14,6 +14,7 @@
  * when the operator has deliberately flipped the var for their own test.
  */
 
+import type * as merchantsModule from '../src/services/merchants'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { PublicServiceRoute } from '../src/services/merchants-types'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
@@ -42,7 +43,7 @@ const GATED_ROUTE: PublicServiceRoute = {
 }
 
 vi.mock('../src/services/merchants', async () => {
-  const actual = await vi.importActual<typeof import('../src/services/merchants')>(
+  const actual = await vi.importActual<typeof merchantsModule>(
     '../src/services/merchants',
   )
   return {

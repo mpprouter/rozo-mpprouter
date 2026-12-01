@@ -20,6 +20,7 @@
  * step, so the existing HMAC-bound credential setup is reused.
  */
 
+import type * as merchantsModule from '../src/services/merchants'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -133,7 +134,7 @@ vi.mock('../src/mpp/channel-store', () => ({
  * `scripts/open-channel.ts` and rebuilds.
  */
 vi.mock('../src/services/merchants', async () => {
-  const actual = await vi.importActual<typeof import('../src/services/merchants')>(
+  const actual = await vi.importActual<typeof merchantsModule>(
     '../src/services/merchants',
   )
   return {

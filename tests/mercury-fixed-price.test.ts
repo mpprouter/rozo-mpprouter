@@ -22,6 +22,7 @@
  * always 403 before reaching this code path).
  */
 
+import type * as merchantsModule from '../src/services/merchants'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -87,7 +88,7 @@ const FIXED_ROUTE: PublicServiceRoute = {
 }
 
 vi.mock('../src/services/merchants', async () => {
-  const actual = await vi.importActual<typeof import('../src/services/merchants')>(
+  const actual = await vi.importActual<typeof merchantsModule>(
     '../src/services/merchants',
   )
   return {

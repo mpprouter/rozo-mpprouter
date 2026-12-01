@@ -14,6 +14,7 @@
  * mainnet payment happened.
  */
 
+import type * as providerVerificationModule from '../src/services/provider-verification'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Keypair } from '@stellar/stellar-sdk'
 
@@ -24,7 +25,7 @@ const horizon = vi.hoisted(() => ({ ops: [] as any[], status: 200, byHash: {} as
 // else — parsing, gates, claim store, handlers, catalog, relay, selection —
 // runs for real against in-memory KV and DO stand-ins.
 vi.mock('../src/services/provider-verification', async importOriginal => {
-  const actual = await importOriginal<typeof import('../src/services/provider-verification')>()
+  const actual = await importOriginal<typeof providerVerificationModule>()
   const horizonFetch: typeof fetch = async (input: any) => {
     if (/\/accounts\/G[A-Z0-9]+\/operations/.test(String(input))) {
       return new Response(JSON.stringify({ _embedded: { records: horizon.accountOps } }), { status: 200 })
