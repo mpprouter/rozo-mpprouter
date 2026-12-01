@@ -98,3 +98,40 @@ it('reads the Namecheap embedded checkout model and checks its invoice identity'
     else expect(body).toMatchObject({ok:false,reason:'unreadable'})
   }
 })
+
+describe('customer Bitrefill invoices', () => {
+  const invoice = 'https://www.bitrefill.com/checkout/00000000-0000-4000-8000-000000000003'
+
+  it('recognizes checkout and stops without a provider request, quote or fragment disclosure', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    for (const suffix of ['', '/', '#test-only-private-fragment']) {
+      expect(hostedInvoice(invoice + suffix)).toEqual({ provider: 'bitrefill', url: invoice })
+      const result = await endpoint()(invoice + suffix)
+      expect(result.status).toBe(422)
+      expect(result.headers.get('Cache-Control')).toBe('no-store')
+      const body = await result.json()
+      expect(body).toMatchObject({ ok: false, provider: 'bitrefill', payable: false, code: 'BITREFILL_UNVERIFIED' })
+      expect(body).not.toHaveProperty('invoice')
+      expect(JSON.stringify(body)).not.toContain('test-only-private-fragment')
+    }
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('rejects lookalikes, delivery URLs, unobserved queries and malformed invoice IDs', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    for (const url of [
+      invoice.replace('www.bitrefill.com', 'www.bitrefill.com.example'),
+      invoice.replace('checkout/', 'order/'),
+      invoice.replace('checkout/', 'redeem/'),
+      invoice.replace('https://', 'http://'),
+      invoice.replace('00000000-', 'invalid-'),
+      invoice + '?redirect=elsewhere',
+    ]) {
+      expect(hostedInvoice(url)).toBeNull()
+      expect((await endpoint()(url)).status).toBe(400)
+    }
+    expect(fetch).not.toHaveBeenCalled()
+  })
+})

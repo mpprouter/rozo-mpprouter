@@ -3,11 +3,17 @@ import { readBoundedText } from '../services/provider-check'
 const coinGate = /^https:\/\/pay\.coingate\.com\/invoice\/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i
 const namecheap = /^https:\/\/btcpay\.namecheap\.com\/(?:i\/|invoice\?id=)([A-Za-z0-9]{8,64})$/i
 
+// Bitrefill checkout fragments can grant access to a purchased gift. Keep
+// only the public invoice identifier, including for the rate-limit bucket.
+const bitrefillCheckout = /^https:\/\/www\.bitrefill\.com\/checkout\/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})\/?$/i
+
 export function hostedInvoice(raw: string) {
   const cg = coinGate.exec(raw)
   if (cg) return { provider: 'coingate' as const, url: 'https://api.coingate.com/api/v2/invoice/' + cg[1] }
   const nc = namecheap.exec(raw)
   if (nc) return { provider: 'btcpay' as const, url: 'https://btcpay.namecheap.com/invoice?id=' + nc[1] }
+  const bf = bitrefillCheckout.exec(raw.split('#', 1)[0])
+  if (bf) return { provider: 'bitrefill' as const, url: 'https://www.bitrefill.com/checkout/' + bf[1].toLowerCase() }
   return null
 }
 
@@ -46,6 +52,15 @@ function expiry(value: unknown) {
 }
 
 export async function readHostedInvoice(target: NonNullable<ReturnType<typeof hostedInvoice>>) {
+  if (target.provider === 'bitrefill') {
+    // The merchant API can only read its own invoices. The guest MCP token
+    // can expose gift codes and does not establish the payment deadline.
+    return Response.json({
+      ok: false, provider: 'bitrefill', payable: false,
+      code: 'BITREFILL_UNVERIFIED', reason: 'unverified_invoice',
+      error: 'The Bitrefill amount and payment deadline could not be verified. No payment quote is available.',
+    }, { status: 422, headers: { 'Cache-Control': 'no-store' } })
+  }
   const fail = (status: number, reason: string) => Response.json({ ok: false, provider: target.provider, reason }, { status })
   try {
     const btc = target.provider === 'btcpay'
