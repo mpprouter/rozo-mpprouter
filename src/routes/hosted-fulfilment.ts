@@ -10,18 +10,20 @@
 // one inside a single storage transaction.
 //
 // Rules:
-// - A pay-in counts only once the order is fully funded, in integer atomic
-//   units. Duplicate events are ignored by event id. Excess is recorded
-//   separately and never paid out.
+// - A pay-in counts only once the order is fully funded before the quote
+//   expires, in integer atomic units. Duplicate events are ignored by event id.
+//   Excess and late funds are recorded separately and never paid out.
 // - After full pay-in the original invoice is re-read. It must still be
 //   unpaid, name the same destination and amount, and leave the payout window
 //   before its deadline. Otherwise no payout is made.
-// - The payout claim is written before the adapter is called. The adapter is
-//   called at most once per order. An unknown outcome goes to manual review
-//   and is never retried automatically.
+// - One merchant invoice can be paid by at most one order: the payout claim
+//   takes a lock keyed by a hash of the invoice identity, in the same
+//   transaction that writes the claim, before the adapter is called. The lock
+//   is never released. The adapter is called at most once per order. An
+//   unknown outcome goes to manual review and is never retried automatically.
 // - Fulfilment is only reported after the merchant invoice itself shows paid.
 
-import { maskPayee, PAYOUT_WINDOW_MS, toAtomic, type HostedQuote, type PayoutAdapter, type VerifiedHostedInvoice } from './hosted-quote'
+import { buildHostedQuote, PAYOUT_WINDOW_MS, toAtomic, type HostedQuote, type Money, type PayoutAdapter, type VerifiedHostedInvoice } from './hosted-quote'
 
 export type FulfilmentState =
   | 'quoted'
@@ -35,16 +37,24 @@ export type FulfilmentState =
   | 'merchant_confirmed'
   | 'fulfilled'
   | 'expired_unpaid'
+  | 'late_payment_held'
   | 'invoice_already_paid'
   | 'refund_locked'
   | 'manual_review'
   | 'payout_unknown'
 
+/** Registered invoice the order pays. Kept server-side for the recheck. */
+export interface FulfilmentTarget {
+  provider: string
+  invoiceId: string
+  url: string
+}
+
 export interface FulfilmentOrder {
   id: string
   state: FulfilmentState
-  /** Registered invoice target, kept server-side for the recheck. */
-  target: unknown
+  target: FulfilmentTarget
+  invoiceLock: string
   payee: string
   asset: string
   network: string
@@ -52,6 +62,7 @@ export interface FulfilmentOrder {
   collectCurrency: string
   collectAtomic: string
   receivedAtomic: string
+  /** Funds held for return: overpayment, late or unexpected pay-ins. */
   excessAtomic: string
   payinEvents: string[]
   quoteValidUntil: string
@@ -75,19 +86,35 @@ export interface FulfilmentDeps {
   enabled: boolean
   store: FulfilmentStore
   payout: PayoutAdapter | null
-  readInvoice(target: unknown): Promise<VerifiedHostedInvoice | null>
+  /** Founder-approved fee. Null until approved. */
+  serviceFee: Money | null
+  readInvoice(target: FulfilmentTarget): Promise<VerifiedHostedInvoice | null>
   now(): number
   payoutTimeoutMs?: number
 }
 
-// Agent-chosen draft value: a sent payout the merchant has not confirmed
-// within this time goes to operations. It is never marked fulfilled.
+// Agent-chosen draft values, not founder decisions.
+// A sent payout the merchant has not confirmed within this time goes to
+// operations. It is never marked fulfilled.
 export const MERCHANT_CONFIRM_GRACE_MS = 2 * 60 * 60_000
+const PAYOUT_TIMEOUT_MS = 30_000
+// An order left in a transient state for this long was interrupted. It must
+// exceed the adapter timeout so a running payout is never swept.
+export const STALE_STEP_MS = 10 * 60_000
 
-type Result = { ok: true; order: FulfilmentOrder } | { ok: false; code: string; order?: FulfilmentOrder }
+export type Result =
+  | { ok: true; order: FulfilmentOrder; quote?: HostedQuote }
+  | { ok: false; code: string; order?: FulfilmentOrder; quote?: HostedQuote; payoutSent?: true; payoutReference?: string }
 
 const key = (id: string) => 'hosted-order:' + id
+const lockKey = (hash: string) => 'hosted-invoice-lock:' + hash
 const disabled: Result = { ok: false, code: 'FULFILMENT_DISABLED' }
+
+/** Hash of the canonical merchant invoice identity. The raw id is never a key. */
+export async function invoiceLockHash(target: FulfilmentTarget) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(target.provider + ':' + target.invoiceId))
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+}
 
 async function load(deps: FulfilmentDeps, id: string) {
   return deps.store.transaction(tx => tx.get<FulfilmentOrder>(key(id)))
@@ -103,28 +130,39 @@ async function move(deps: FulfilmentDeps, id: string, from: FulfilmentState[], t
   })
 }
 
-/** Open an order from a collectable quote. */
-export async function openOrder(deps: FulfilmentDeps, id: string, target: unknown, facts: VerifiedHostedInvoice, quote: HostedQuote): Promise<Result> {
+/** A transition that lost a race reports the order as it now stands. */
+async function moved(deps: FulfilmentDeps, id: string, code: string, attempt: Promise<FulfilmentOrder | null>): Promise<Result> {
+  const order = (await attempt) ?? (await load(deps, id))
+  return order ? { ok: false, code, order } : { ok: false, code: 'NOT_FOUND' }
+}
+
+/**
+ * Open an order from freshly verified invoice facts. The quote is rebuilt
+ * here from the full facts, never taken from a caller.
+ */
+export async function openOrder(deps: FulfilmentDeps, id: string, target: FulfilmentTarget, facts: VerifiedHostedInvoice): Promise<Result> {
   if (!deps.enabled || !deps.payout) return disabled
-  if (!quote.collectable || !quote.buyerTotal || !quote.amountDue || !facts.payee || maskPayee(facts.payee) !== quote.payeeMasked) {
-    return { ok: false, code: 'NOT_COLLECTABLE' }
-  }
+  const quote = buildHostedQuote(facts, { fulfilmentEnabled: deps.enabled, serviceFee: deps.serviceFee, payout: deps.payout }, deps.now())
+  if (!quote.collectable || !quote.buyerTotal || !quote.amountDue || !facts.payee) return { ok: false, code: 'NOT_COLLECTABLE', quote }
   const payoutAtomic = toAtomic(quote.amountDue.amount, quote.amountDue.asset)
   const collectAtomic = toAtomic(quote.buyerTotal.amount, quote.buyerTotal.currency)
-  if (payoutAtomic === null || collectAtomic === null) return { ok: false, code: 'NOT_COLLECTABLE' }
+  if (payoutAtomic === null || collectAtomic === null) return { ok: false, code: 'NOT_COLLECTABLE', quote }
+  const invoiceLock = await invoiceLockHash(target)
   const order: FulfilmentOrder = {
-    id, state: 'quoted', target, payee: facts.payee,
+    id, state: 'quoted', target, invoiceLock, payee: facts.payee,
     asset: quote.amountDue.asset, network: quote.amountDue.network, payoutAtomic: payoutAtomic.toString(),
     collectCurrency: quote.buyerTotal.currency, collectAtomic: collectAtomic.toString(),
     receivedAtomic: '0', excessAtomic: '0', payinEvents: [],
     quoteValidUntil: quote.quoteValidUntil!, merchantDeadline: quote.merchantDeadline!, changedAt: deps.now(),
   }
-  const created = await deps.store.transaction(async tx => {
-    if (await tx.get(key(id))) return false
+  const code = await deps.store.transaction(async tx => {
+    if (await tx.get(key(id))) return 'DUPLICATE_ORDER'
+    // A merchant invoice another order already claimed is never quoted again.
+    if (await tx.get(lockKey(invoiceLock))) return 'INVOICE_ALREADY_CLAIMED'
     await tx.put(key(id), order)
-    return true
+    return null
   })
-  return created ? { ok: true, order } : { ok: false, code: 'DUPLICATE_ORDER' }
+  return code ? { ok: false, code, quote } : { ok: true, order, quote }
 }
 
 /** The buyer accepted the quote. A collection link could be issued from here. */
@@ -133,36 +171,50 @@ export async function beginCollection(deps: FulfilmentDeps, id: string): Promise
   const o = await load(deps, id)
   if (!o) return { ok: false, code: 'NOT_FOUND' }
   if (deps.now() >= Date.parse(o.quoteValidUntil)) {
-    const expired = await move(deps, id, ['quoted'], 'expired_unpaid', { reason: 'QUOTE_EXPIRED' })
-    return { ok: false, code: 'QUOTE_EXPIRED', order: expired ?? o }
+    return moved(deps, id, 'QUOTE_EXPIRED', move(deps, id, ['quoted'], 'expired_unpaid', { reason: 'QUOTE_EXPIRED' }))
   }
   const next = await move(deps, id, ['quoted'], 'awaiting_payment')
-  return next ? { ok: true, order: next } : { ok: false, code: 'INVALID_STATE', order: o }
+  return next ? { ok: true, order: next } : moved(deps, id, 'INVALID_STATE', Promise.resolve(null))
 }
 
 /** Record one pay-in event. Idempotent by event id. */
 export async function recordPayin(deps: FulfilmentDeps, id: string, event: { eventId: string; currency: string; amountAtomic: bigint }): Promise<Result> {
   if (!deps.enabled) return disabled
   if (event.amountAtomic <= 0n) return { ok: false, code: 'INVALID_PAYIN' }
-  return deps.store.transaction(async tx => {
+  return deps.store.transaction(async (tx): Promise<Result> => {
     const o = await tx.get<FulfilmentOrder>(key(id))
-    if (!o) return { ok: false, code: 'NOT_FOUND' } as Result
-    if (o.payinEvents.includes(event.eventId)) return { ok: true, order: o } as Result
-    const base = { ...o, payinEvents: [...o.payinEvents, event.eventId], changedAt: deps.now() }
+    if (!o) return { ok: false, code: 'NOT_FOUND' }
+    if (o.payinEvents.includes(event.eventId)) return { ok: true, order: o }
+    const collecting = o.state === 'awaiting_payment' || o.state === 'underpaid'
+    const late = deps.now() >= Date.parse(o.quoteValidUntil)
+    const hold = (state: FulfilmentState, reason?: string): FulfilmentOrder => ({
+      ...o, state, payinEvents: [...o.payinEvents, event.eventId], changedAt: deps.now(),
+      excessAtomic: (BigInt(o.excessAtomic) + event.amountAtomic).toString(), ...(reason ? { reason } : {}),
+    })
     let next: FulfilmentOrder
     if (event.currency !== o.collectCurrency) {
-      next = { ...base, state: o.state === 'awaiting_payment' || o.state === 'underpaid' ? 'manual_review' : o.state, reason: 'PAYIN_CURRENCY_MISMATCH', excessAtomic: (BigInt(o.excessAtomic) + event.amountAtomic).toString() }
-    } else if (o.state === 'awaiting_payment' || o.state === 'underpaid') {
+      next = hold(collecting ? 'manual_review' : o.state, collecting ? 'PAYIN_CURRENCY_MISMATCH' : o.reason)
+    } else if (o.state === 'quoted') {
+      // No collection was opened for this order yet.
+      next = hold('manual_review', 'UNEXPECTED_PAYIN')
+    } else if ((collecting && late) || o.state === 'expired_unpaid' || o.state === 'late_payment_held') {
+      // Funds after the quote expired never advance toward payout.
+      next = hold('late_payment_held', 'PAID_AFTER_QUOTE_EXPIRY')
+    } else if (collecting) {
       const received = BigInt(o.receivedAtomic) + event.amountAtomic
       const required = BigInt(o.collectAtomic)
-      const state: FulfilmentState = received < required ? 'underpaid' : received === required ? 'paid_in' : 'overpaid_excess_recorded'
-      next = { ...base, state, receivedAtomic: (received > required ? required : received).toString(), excessAtomic: (BigInt(o.excessAtomic) + (received > required ? received - required : 0n)).toString() }
+      const over = received > required ? received - required : 0n
+      next = {
+        ...o, payinEvents: [...o.payinEvents, event.eventId], changedAt: deps.now(),
+        state: received < required ? 'underpaid' : over === 0n ? 'paid_in' : 'overpaid_excess_recorded',
+        receivedAtomic: (received - over).toString(), excessAtomic: (BigInt(o.excessAtomic) + over).toString(),
+      }
     } else {
-      // A late or extra pay-in never changes the payout. Keep it for refund.
-      next = { ...base, excessAtomic: (BigInt(o.excessAtomic) + event.amountAtomic).toString() }
+      // A late or extra pay-in never changes the payout. Keep it for return.
+      next = hold(o.state)
     }
     await tx.put(key(id), next)
-    return { ok: true, order: next } as Result
+    return { ok: true, order: next }
   })
 }
 
@@ -174,7 +226,7 @@ export async function expireUnfunded(deps: FulfilmentDeps, id: string): Promise<
   if (deps.now() < Date.parse(o.quoteValidUntil)) return { ok: false, code: 'NOT_EXPIRED', order: o }
   const next = await move(deps, id, ['quoted', 'awaiting_payment'], 'expired_unpaid', { reason: 'QUOTE_EXPIRED' })
     ?? await move(deps, id, ['underpaid'], 'refund_locked', { reason: 'UNDERPAID_AT_EXPIRY' })
-  return next ? { ok: true, order: next } : { ok: false, code: 'INVALID_STATE', order: o }
+  return next ? { ok: true, order: next } : moved(deps, id, 'INVALID_STATE', Promise.resolve(null))
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | 'timeout'> {
@@ -187,12 +239,8 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | 'timeout'>
 export async function payMerchant(deps: FulfilmentDeps, id: string): Promise<Result> {
   if (!deps.enabled || !deps.payout) return disabled
   const checking = await move(deps, id, ['paid_in', 'overpaid_excess_recorded'], 'rechecking_invoice')
-  if (!checking) {
-    const o = await load(deps, id)
-    return { ok: false, code: o ? 'INVALID_STATE' : 'NOT_FOUND', order: o }
-  }
-  const stop = async (to: FulfilmentState, reason: string): Promise<Result> =>
-    ({ ok: false, code: reason, order: (await move(deps, id, ['rechecking_invoice'], to, { reason }))! })
+  if (!checking) return moved(deps, id, 'INVALID_STATE', Promise.resolve(null))
+  const stop = (to: FulfilmentState, reason: string) => moved(deps, id, reason, move(deps, id, ['rechecking_invoice'], to, { reason }))
 
   const deadline = Date.parse(checking.merchantDeadline)
   if (deps.now() > deadline - PAYOUT_WINDOW_MS) return stop('refund_locked', 'DEADLINE_TOO_CLOSE')
@@ -210,23 +258,61 @@ export async function payMerchant(deps: FulfilmentDeps, id: string): Promise<Res
     return stop('refund_locked', 'DEADLINE_TOO_CLOSE')
   }
 
-  // Single claim, written before the adapter is called.
-  const claimed = await move(deps, id, ['rechecking_invoice'], 'payout_claimed', { payoutClaimedAt: deps.now() })
-  if (!claimed) return { ok: false, code: 'INVALID_STATE', order: await load(deps, id) }
+  // Single claim and invoice lock, written together before the adapter is called.
+  const claim = await deps.store.transaction(async (tx): Promise<FulfilmentOrder | string> => {
+    const o = await tx.get<FulfilmentOrder>(key(id))
+    if (!o || o.state !== 'rechecking_invoice') return 'INVALID_STATE'
+    const holder = await tx.get<string>(lockKey(o.invoiceLock))
+    if (holder && holder !== id) {
+      await tx.put(key(id), { ...o, state: 'refund_locked', reason: 'INVOICE_CLAIMED_BY_OTHER_ORDER', changedAt: deps.now() })
+      return 'INVOICE_CLAIMED_BY_OTHER_ORDER'
+    }
+    const next: FulfilmentOrder = { ...o, state: 'payout_claimed', payoutClaimedAt: deps.now(), changedAt: deps.now() }
+    await tx.put(lockKey(o.invoiceLock), id)
+    await tx.put(key(id), next)
+    return next
+  })
+  if (typeof claim === 'string') return moved(deps, id, claim, Promise.resolve(null))
+
   let outcome: Awaited<ReturnType<PayoutAdapter['send']>> | 'timeout'
   try {
     outcome = await withTimeout(deps.payout.send({
-      orderId: id, payee: claimed.payee, asset: claimed.asset, network: claimed.network, amountAtomic: BigInt(claimed.payoutAtomic),
-    }), deps.payoutTimeoutMs ?? 30_000)
+      orderId: id, payee: claim.payee, asset: claim.asset, network: claim.network, amountAtomic: BigInt(claim.payoutAtomic),
+    }), deps.payoutTimeoutMs ?? PAYOUT_TIMEOUT_MS)
   } catch {
     outcome = { outcome: 'unknown' }
   }
   if (outcome !== 'timeout' && outcome.outcome === 'sent' && typeof outcome.reference === 'string') {
-    const sent = await move(deps, id, ['payout_claimed'], 'payout_sent', { payoutReference: outcome.reference, payoutSentAt: deps.now() })
-    return { ok: true, order: sent! }
+    const reference = outcome.reference
+    const sent = await move(deps, id, ['payout_claimed'], 'payout_sent', { payoutReference: reference, payoutSentAt: deps.now() })
+    if (sent) return { ok: true, order: sent }
+    // The order moved on meanwhile (for example a stale sweep). The payout was
+    // still sent: record the reference without reopening the order.
+    const order = await deps.store.transaction(async tx => {
+      const o = await tx.get<FulfilmentOrder>(key(id))
+      if (!o) return undefined
+      const next = { ...o, payoutReference: reference, payoutSentAt: deps.now(), changedAt: deps.now() }
+      await tx.put(key(id), next)
+      return next
+    })
+    return { ok: false, code: 'PAYOUT_SENT_STATE_UNRECORDED', payoutSent: true, payoutReference: reference, ...(order ? { order } : {}) }
   }
-  const unknown = await move(deps, id, ['payout_claimed'], 'payout_unknown', { reason: outcome === 'timeout' ? 'PAYOUT_TIMEOUT' : 'PAYOUT_UNKNOWN' })
-  return { ok: false, code: 'PAYOUT_UNKNOWN', order: unknown! }
+  return moved(deps, id, 'PAYOUT_UNKNOWN',
+    move(deps, id, ['payout_claimed'], 'payout_unknown', { reason: outcome === 'timeout' ? 'PAYOUT_TIMEOUT' : 'PAYOUT_UNKNOWN' }))
+}
+
+/**
+ * Recover an order interrupted between steps. A stale recheck made no adapter
+ * call, so it stops without payout. A stale claim may have reached the
+ * adapter, so its outcome is unknown and it is never sent again.
+ */
+export async function sweepStale(deps: FulfilmentDeps, id: string): Promise<Result> {
+  const o = await load(deps, id)
+  if (!o) return { ok: false, code: 'NOT_FOUND' }
+  if (deps.now() - o.changedAt < STALE_STEP_MS) return { ok: false, code: 'NOT_STALE', order: o }
+  if (o.state === 'rechecking_invoice') return moved(deps, id, 'RECHECK_INTERRUPTED', move(deps, id, ['rechecking_invoice'], 'manual_review', { reason: 'RECHECK_INTERRUPTED' }))
+  if (o.state === 'payout_claimed') return moved(deps, id, 'PAYOUT_INTERRUPTED', move(deps, id, ['payout_claimed'], 'payout_unknown', { reason: 'PAYOUT_INTERRUPTED' }))
+  return { ok: false, code: 'NOT_STALE', order: o }
 }
 
 /** Mark fulfilment only when the merchant invoice itself shows paid. */
@@ -237,20 +323,28 @@ export async function confirmMerchant(deps: FulfilmentDeps, id: string): Promise
   if (o.state !== 'payout_sent') return { ok: false, code: 'INVALID_STATE', order: o }
   let facts: VerifiedHostedInvoice | null = null
   try { facts = await deps.readInvoice(o.target) } catch { facts = null }
-  if (facts?.trusted && facts.state === 'paid' && facts.payee === o.payee) {
-    await move(deps, id, ['payout_sent'], 'merchant_confirmed')
+  const paid = toAtomic(facts?.paidAmount, facts?.asset)
+  if (facts?.trusted && facts.state === 'paid' && facts.payee === o.payee && facts.asset === o.asset
+    && facts.network === o.network && paid !== null && paid >= BigInt(o.payoutAtomic)) {
+    const confirmed = await move(deps, id, ['payout_sent'], 'merchant_confirmed')
+    if (!confirmed) return moved(deps, id, 'INVALID_STATE', Promise.resolve(null))
     const done = await move(deps, id, ['merchant_confirmed'], 'fulfilled')
-    return done ? { ok: true, order: done } : { ok: false, code: 'INVALID_STATE', order: await load(deps, id) }
+    return done ? { ok: true, order: done } : moved(deps, id, 'INVALID_STATE', Promise.resolve(null))
   }
   if (deps.now() - (o.payoutSentAt ?? o.changedAt) > MERCHANT_CONFIRM_GRACE_MS) {
-    const manual = await move(deps, id, ['payout_sent'], 'manual_review', { reason: 'MERCHANT_NOT_CONFIRMED' })
-    return { ok: false, code: 'MERCHANT_NOT_CONFIRMED', order: manual ?? o }
+    return moved(deps, id, 'MERCHANT_NOT_CONFIRMED', move(deps, id, ['payout_sent'], 'manual_review', { reason: 'MERCHANT_NOT_CONFIRMED' }))
   }
   return { ok: false, code: 'AWAITING_MERCHANT', order: o }
 }
 
 /** Buyer-facing status for a stored order. */
-export function buyerStatus(state: FulfilmentState): { en: string; zh: string } {
+export function buyerStatus(order: Pick<FulfilmentOrder, 'state' | 'reason'>): { en: string; zh: string } {
+  if (order.state === 'manual_review' && order.reason === 'MERCHANT_NOT_CONFIRMED') {
+    return { en: 'We paid the merchant, but the merchant has not confirmed it yet. A person will review this order.', zh: '我们已向商户付款，但商户尚未确认，将由人工核查此订单。' }
+  }
+  if (order.state === 'refund_locked' && order.reason === 'INVOICE_CLAIMED_BY_OTHER_ORDER') {
+    return { en: 'This merchant bill is being paid through another order. We did not pay it again. Your payment is held for return.', zh: '这张商户账单已由另一笔订单付款，我们没有重复付款。你的付款已冻结待退回。' }
+  }
   const text: Record<FulfilmentState, [string, string]> = {
     quoted: ['Quote ready.', '报价已生成。'],
     awaiting_payment: ['Waiting for your payment.', '等待你付款。'],
@@ -263,11 +357,12 @@ export function buyerStatus(state: FulfilmentState): { en: string; zh: string } 
     merchant_confirmed: ['The merchant confirmed the payment.', '商户已确认收款。'],
     fulfilled: ['Done. The merchant shows the bill as paid.', '已完成，商户账单显示已付。'],
     expired_unpaid: ['The quote expired before payment. Nothing was charged.', '报价在付款前已过期，未扣款。'],
+    late_payment_held: ['Your payment arrived after the quote expired. The merchant was not paid. Your payment is held for return.', '你的付款在报价过期后才到账，我们没有向商户付款。你的付款已冻结待退回。'],
     invoice_already_paid: ['The merchant bill was already paid elsewhere. We did not pay it again. Your payment is held for return.', '商户账单已在别处付清，我们没有重复付款。你的付款已冻结待退回。'],
     refund_locked: ['We could not pay the merchant in time. We did not pay it. Your payment is held for return.', '无法在截止前向商户付款，我们没有付款。你的付款已冻结待退回。'],
     manual_review: ['We stopped before paying the merchant. A person will review this order.', '我们在向商户付款前停下，将由人工核查此订单。'],
     payout_unknown: ['The merchant payment result is unknown. We will not retry automatically. A person will review this order.', '向商户付款的结果未知，系统不会自动重试，将由人工核查。'],
   }
-  const [en, zh] = text[state]
+  const [en, zh] = text[order.state]
   return { en, zh }
 }

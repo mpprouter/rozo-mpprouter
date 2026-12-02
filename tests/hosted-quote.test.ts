@@ -92,6 +92,11 @@ describe('Namecheap BTCPay verified quote', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(page({ ...unpaidModel, paid: '0.00000500' })))
     const target = hostedInvoice(NC)!
     expect(await verifyHostedInvoice(target)).toMatchObject({ trusted: true, payee: PAYEE, state: 'partially_paid', amountDue: '0.00001767' })
+    // A complete invoice with a paid amount stays paid and reports what was paid.
+    for (const status of ['Complete', 'Confirmed']) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(page({ ...unpaidModel, status, due: '0', paid: '0.00001767' })))
+      expect(await verifyHostedInvoice(target)).toMatchObject({ trusted: true, state: 'paid', paidAmount: '0.00001767' })
+    }
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ...unpaidModel, invoiceId: 'Other' })))
     expect(await verifyHostedInvoice(target)).toMatchObject({ trusted: false })
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('no', { status: 503 })))
@@ -143,7 +148,9 @@ describe('regression and boundaries', () => {
 
   it('keeps the CoinGate response free of a quote', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ status: 'new', price: { amount: '12.35', currency: { symbol: 'EUR' } } })))
-    const body = await (await endpoint()('https://pay.coingate.com/invoice/00000000-0000-4000-8000-000000000001')).json()
+    const res = await endpoint()('https://pay.coingate.com/invoice/00000000-0000-4000-8000-000000000001')
+    expect(res.headers.get('Cache-Control')).toBe('no-store')
+    const body = await res.json()
     expect(body).toMatchObject({ ok: true, invoice: { provider: 'coingate', state: 'unpaid', payable: false } })
     expect(body).not.toHaveProperty('quote')
   })

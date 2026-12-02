@@ -152,11 +152,13 @@ function btcpayFacts(target: Extract<FetchedTarget, { provider: 'btcpay' }>, dat
   const view = invoiceView(target, data, now)
   const payee = typeof data.address === 'string' && data.address.length <= 90 ? data.address : null
   // BTCPay keeps status "new" while a partial payment sits on the invoice.
+  // Only that unpaid status is overridden; a complete invoice stays paid.
   const paid = decimal(data.paid)
   return {
     provider: 'btcpay',
     trusted: identity,
-    state: paid !== null && /[1-9]/.test(paid) ? 'partially_paid' : view.state,
+    state: view.state === 'unpaid' && paid !== null && /[1-9]/.test(paid) ? 'partially_paid' : view.state,
+    paidAmount: view.asset ? paid : null,
     payee,
     asset: view.asset,
     network: view.network,
@@ -195,7 +197,7 @@ export async function readHostedInvoice(target: HostedTarget) {
   if (!read.ok) return Response.json({ ok: false, provider: target.provider, reason: read.reason }, { status: read.status })
   const now = Date.now()
   const invoice = invoiceView(target, read.data, now)
-  if (target.provider !== 'btcpay') return Response.json({ ok: true, kind: 'hosted_invoice', invoice })
+  if (target.provider !== 'btcpay') return Response.json({ ok: true, kind: 'hosted_invoice', invoice }, { headers: { 'Cache-Control': 'no-store' } })
   const quote = buildHostedQuote(btcpayFacts(target, read.data, read.identity, now), HOSTED_QUOTE_CONFIG, now)
   return Response.json({ ok: true, kind: 'hosted_invoice', invoice, quote }, { headers: { 'Cache-Control': 'no-store' } })
 }

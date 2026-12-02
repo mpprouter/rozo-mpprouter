@@ -26,6 +26,8 @@ export interface VerifiedHostedInvoice {
   merchantAmount: Money | null
   gatewayFeeIncluded: Money | null
   deadline: string | null
+  /** Amount the gateway shows as already paid, in `asset`. */
+  paidAmount?: string | null
 }
 
 /** Payout channel used to pay the merchant invoice. */
