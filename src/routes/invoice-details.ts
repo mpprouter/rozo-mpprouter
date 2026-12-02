@@ -259,7 +259,9 @@ export async function handleInvoiceDetails(request: Request, env: Env): Promise<
   }
   // Per-invoice limit applies to BOTH providers: each request touches a live
   // upstream (a Stripe session, or the Coinbase checkout API).
-  const sessBucket = await sessionBucketId(rawUrl, hosted?.url)
+  // A private Bitrefill link has no stored identifier, so it has no per-invoice bucket.
+  const sessBucket = hosted?.provider === 'bitrefill' && hosted.linkKind === 'private_claim'
+    ? null : await sessionBucketId(rawUrl, hosted && 'url' in hosted ? hosted.url : undefined)
   if (sessBucket) {
     const sessLimit = await rateLimitOk(
       env,

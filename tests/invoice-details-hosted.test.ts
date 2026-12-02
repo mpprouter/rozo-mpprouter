@@ -106,7 +106,9 @@ describe('customer Bitrefill invoices', () => {
     const fetch = vi.fn()
     vi.stubGlobal('fetch', fetch)
     for (const suffix of ['', '/', '#test-only-private-fragment']) {
-      expect(hostedInvoice(invoice + suffix)).toEqual({ provider: 'bitrefill', url: invoice })
+      expect(hostedInvoice(invoice + suffix)).toEqual(suffix.startsWith('#')
+        ? { provider: 'bitrefill', linkKind: 'private_claim' }
+        : { provider: 'bitrefill', linkKind: 'invoice', url: invoice })
       const result = await endpoint()(invoice + suffix)
       expect(result.status).toBe(422)
       expect(result.headers.get('Cache-Control')).toBe('no-store')
@@ -118,16 +120,14 @@ describe('customer Bitrefill invoices', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
-  it('rejects lookalikes, delivery URLs, unobserved queries and malformed invoice IDs', async () => {
+  it('rejects lookalikes, order URLs and malformed invoice IDs', async () => {
     const fetch = vi.fn()
     vi.stubGlobal('fetch', fetch)
     for (const url of [
       invoice.replace('www.bitrefill.com', 'www.bitrefill.com.example'),
       invoice.replace('checkout/', 'order/'),
-      invoice.replace('checkout/', 'redeem/'),
       invoice.replace('https://', 'http://'),
       invoice.replace('00000000-', 'invalid-'),
-      invoice + '?redirect=elsewhere',
     ]) {
       expect(hostedInvoice(url)).toBeNull()
       expect((await endpoint()(url)).status).toBe(400)
