@@ -539,6 +539,8 @@ function stub(cfg: Partial<Up> = {}) {
       if (url.includes('intentapiv4.rozo.ai')) {
         calls.orderGet++
         calls.log.push('order')
+        // A string is the exact wire body (lets a test send JSON numbers).
+        if (typeof up.order === 'string') return new Response(up.order, { headers: { 'content-type': 'application/json' } })
         return up.order ? Response.json(up.order) : new Response('nf', { status: 404 })
       }
       const rpc = JSON.parse(String(init?.body ?? '{}'))
@@ -560,14 +562,24 @@ function stub(cfg: Partial<Up> = {}) {
   return { up, calls }
 }
 
+// Captured before any test fakes timers: a real wall-clock yield.
+const realSetTimeout = globalThis.setTimeout
+
 async function run(req: Request, env: Env): Promise<any> {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     const p = handleRozoWebhook(req, env)
     let done = false
     p.then(() => (done = true), () => (done = true))
-    for (let i = 0; i < 200 && !done; i++) {
-      await new Promise((r) => setImmediate(r))
+    // WebCrypto (HMAC binding, webhook signature) completes on the libuv
+    // threadpool, i.e. in real time. The old bound (200 setImmediate turns)
+    // could end before a loaded CI runner finished that work; a fake timer
+    // created afterwards (the 2 s presign retry sleep) then never fired and
+    // the test hung until the 5 s timeout. Yield real time each step and
+    // stop on a real deadline instead of an iteration count.
+    const deadline = Date.now() + 4_000
+    while (!done && Date.now() < deadline) {
+      await new Promise((r) => realSetTimeout(r, 1))
       await vi.advanceTimersByTimeAsync(1_000)
     }
     return (await p).json()
@@ -2079,5 +2091,161 @@ describe('capacity reserved at creation (design 20261129 §5.1)', () => {
     for (const p of unpaid.slice(25)) expect(await readBitrefillDailyHold(env, new Date(), p)).toBeNull()
     for (const p of unpaid.slice(0, 25)) expect(await readBitrefillDailyHold(env, new Date(), p)).toBe(1_000_000n)
     for (const p of fulfilled) expect(await readBitrefillDailyHold(env, new Date(), p)).toBe(1_000_000n)
+  })
+})
+
+// Review 382 P1-1: the exact-amount reader added for managed gift-card orders
+// must not change how a legacy (non-managed) Bitrefill payout is verified.
+// The legacy checks read the plain JSON.parse of the order, as on base.
+describe('Bitrefill payout amounts: legacy parity and managed exact funding', () => {
+  /** Wire body with the given amount fields as bare JSON number tokens. */
+  function numericWire(order: any, tokens: { dest?: string; actual?: string; source?: string }): string {
+    const o = structuredClone(order)
+    if (tokens.dest) o.destination.amount = '@@dest@@'
+    if (tokens.source) o.source.amount = '@@source@@'
+    if (tokens.actual) o.payout = { actualAmount: '@@actual@@' }
+    let text = JSON.stringify(o)
+    if (tokens.dest) text = text.replace('"@@dest@@"', tokens.dest)
+    if (tokens.source) text = text.replace('"@@source@@"', tokens.source)
+    if (tokens.actual) text = text.replace('"@@actual@@"', tokens.actual)
+    return text
+  }
+
+  /** A runtime whose JSON.parse reviver gets no source-text context. */
+  function withoutSourceText() {
+    const original = JSON.parse
+    return vi.spyOn(JSON, 'parse').mockImplementation(function (text: string, reviver?: any) {
+      if (!reviver) return original(text)
+      return original(text, function (this: unknown, key: string, value: unknown) {
+        return reviver.call(this, key, value)
+      })
+    } as typeof JSON.parse)
+  }
+
+  it('JSON-number amounts with 18 fractional digits still pay exactly once', async () => {
+    const { env, kv } = makeEnv()
+    const wire = numericWire(await frozenOrder(), {
+      dest: '206.040000000000000000',
+      source: '206.040000000000000000',
+      actual: '206.04',
+    })
+    const { calls } = stub({ order: wire })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(1)
+    expect(calls.payBodies[0].expected).toEqual({ address: RECEIVER, amount_atomic: '204000000' })
+    expect(rec(kv).status).toBe('paid')
+  })
+
+  it('a float-rounded token keeps the base verdict; a true 1-atomic shortfall never pays', async () => {
+    // 206.03999999999999 parses to the same double as 206.04: base paid it,
+    // and so does this branch (no exact-token reread on the legacy path).
+    let { env, kv } = makeEnv()
+    let s = stub({ order: numericWire(await frozenOrder(), { dest: '206.03999999999999' }) })
+    await run(await signedEvent(), env)
+    expect(s.calls.pay).toBe(1)
+    expect(rec(kv).status).toBe('paid')
+    // 206.039999 is one atomic unit below invoice + fee: refused, nothing sent.
+    ;({ env, kv } = makeEnv())
+    s = stub({ order: numericWire(await frozenOrder(), { dest: '206.039999' }) })
+    await run(await signedEvent(), env)
+    expect(s.calls.pay).toBe(0)
+    // 0.1 + 0.2 style: a 6-decimal amount whose double is not exact still pays.
+    ;({ env, kv } = makeEnv())
+    s = stub({ order: numericWire(await frozenOrder(), { dest: '206.3', actual: '206.30' }) })
+    await run(await signedEvent(), env)
+    expect(s.calls.pay).toBe(1)
+  })
+
+  it('a managed order: 1-atomic underpay never pays, overpay is recorded apart, a duplicate callback pays once', async () => {
+    const { reserveManagedInvoice } = await import('../src/managed-bitrefill/payin')
+    const { casUpdate } = await import('../src/routes/stripe-atomic')
+    const { accountMarker, depositKey, BASE_USDC_CONTRACT } = await import('../src/managed-bitrefill/funding-guard')
+    const expiresAt = inMinutes(40)
+    const managedEnv = () =>
+      makeEnv({
+        // The managed exception, not the public allowlist, opens this invoice.
+        BITREFILL_FUNDER_ALLOWED_INVOICES: '',
+        BITREFILL_PROCUREMENT_ENABLED: 'true',
+        BITREFILL_API_KEY: 'mock-supplier',
+        BITREFILL_MANAGED_OWNERS: 'alice',
+        BITREFILL_MANAGED_PRODUCTS: 'grabfood-singapore',
+        BITREFILL_MANAGED_MAX_USD: '500',
+        BITREFILL_MANAGED_DAILY_USD: '1000',
+        BITREFILL_MANAGED_DAILY_COUNT: '5',
+        BITREFILL_MANAGED_FEE_BPS: '100',
+        BITREFILL_MANAGED_RETENTION_DAYS: '1',
+        BITREFILL_MANAGED_DELIVERY_KEY: btoa('x'.repeat(32)),
+      })
+    const managedId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const invoice = { invoiceId: INVOICE, address: RECEIVER, amount: '204', expiresAt }
+    const depositAddress = '0x' + '33'.repeat(20)
+    async function bind(env: Env) {
+      await reserveManagedInvoice(env, invoice, managedId)
+      const ownerClaim = accountMarker(managedId, invoice)
+      const source = { chainId: '8453', tokenSymbol: 'USDC', amount: '206.04', receiverAddress: depositAddress }
+      const bound = JSON.stringify({ ownerClaim, paymentId: ROZO_ID, chainId: '8453', tokenSymbol: 'USDC', amount: '206.04', source, expiresAt })
+      await casUpdate(env, depositKey(INVOICE), () => ({ op: 'set', value: bound, result: true }))
+    }
+    async function managedOrder(amountReceived: string) {
+      const o: any = await frozenOrder({}, { expiresAt })
+      o.metadata.managedBitrefill = true
+      o.source = { chainId: '8453', tokenSymbol: 'USDC', amount: '206.04', amountReceived, receiverAddress: depositAddress }
+      o.destination.tokenAddress = BASE_USDC_CONTRACT
+      return o
+    }
+
+    // One atomic unit short (both as a string and as an 18-decimal JSON number).
+    for (const short of ['206.039999', '206.039999999999999999']) {
+      const { env, kv } = managedEnv()
+      await bind(env)
+      const order = await managedOrder('206.04')
+      const wire = JSON.stringify(order).replace('"amountReceived":"206.04"', `"amountReceived":${short}`)
+      const s = stub({ order: wire })
+      await run(await signedEvent(), env)
+      expect(s.calls.pay, short).toBe(0)
+      expect(rec(kv).status).not.toBe('paid')
+    }
+
+    // Overpaid by 1 USDC: pays the supplier invoice exactly, records the excess apart.
+    const { env, kv } = managedEnv()
+    await bind(env)
+    const s = stub({ order: await managedOrder('207.04') })
+    const first = await signedEvent()
+    const replay = first.clone()
+    await run(first, env)
+    expect(s.calls.pay).toBe(1)
+    expect(s.calls.payBodies[0].expected).toEqual({ address: RECEIVER, amount_atomic: '204000000' })
+    expect(rec(kv).status).toBe('paid')
+    expect(rec(kv).managedFunding).toEqual({
+      chainId: '8453', tokenSymbol: 'USDC', amountUnit: 'USDC', due: '206.04', received: '207.04', excess: '1',
+    })
+    // The same callback again, and a second paid-in event for the same order.
+    await run(replay, env)
+    await run(await signedEvent(), env)
+    expect(s.calls.pay).toBe(1)
+    // Procurement switched off: a fresh managed order is deferred, never paid.
+    const off = managedEnv()
+    await bind(off.env)
+    ;(off.env as any).BITREFILL_PROCUREMENT_ENABLED = 'false'
+    const s2 = stub({ order: await managedOrder('206.04') })
+    await run(await signedEvent(), off.env)
+    expect(s2.calls.pay).toBe(0)
+  })
+
+  it('a runtime without JSON.parse source text still pays a legacy order', async () => {
+    const spy = withoutSourceText()
+    try {
+      // Sanity: this runtime now drops the exact token.
+      expect(JSON.parse('{"amount":1.10}', (_k, v, c?: any) => c?.source ?? v)).toEqual({ amount: 1.1 })
+      const { env, kv } = makeEnv()
+      const { calls } = stub({
+        order: numericWire(await frozenOrder(), { dest: '206.040000000000000000', source: '206.04', actual: '206.04' }),
+      })
+      await run(await signedEvent(), env)
+      expect(calls.pay).toBe(1)
+      expect(rec(kv).status).toBe('paid')
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

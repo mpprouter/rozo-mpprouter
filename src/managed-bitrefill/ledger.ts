@@ -4,7 +4,6 @@ import { redactForAlert } from '../utils/alert-redaction'
 import { readMailboxReceipt } from './mailbox'
 import { BITREFILL_MIN_REMAINING_MS, BITREFILL_MAX_REMAINING_MS } from '../routes/bitrefill-invoice'
 import type { Env } from '../index'
-import { BITREFILL_FEE_BPS } from '../routes/bitrefill-binding'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import {
   BitrefillInvoiceDataError,
@@ -20,6 +19,7 @@ import {
   readBoundInvoiceSettlement,
 } from './payin'
 import { MANAGED_PREFIX, reply, split, uuid } from './routes'
+import { FACE_CURRENCY, FACE_VALUE } from './procure'
 
 type Invoice = Awaited<ReturnType<typeof createUnpaidBitrefillInvoice>>
 type Selection = Awaited<ReturnType<typeof lookupBitrefillProduct>>
@@ -34,11 +34,17 @@ type State =
   | 'delivered'
   | 'manual_review'
   | 'expired'
+// Three amounts are kept apart and never derived from each other:
+//   faceValue + faceCurrency  the card as sold, in its own currency (50 SGD)
+//   invoice.amount            the supplier-locked payable amount, USDC
+//   fee / total               our service fee and the buyer total, USDC
+// USD risk limits apply to invoice.amount + fee only, never to faceValue.
 interface Order {
   id: string
   owner: string
   productId: string
-  valueUsd: string
+  faceValue: string
+  faceCurrency: string
   state: State
   selection?: Selection
   invoice?: Invoice
@@ -106,10 +112,13 @@ export class ManagedBitrefillLedger {
     return reply({
       quoteId: o.id,
       productId: o.productId,
-      valueUsd: o.valueUsd,
+      faceValue: o.faceValue,
+      faceCurrency: o.faceCurrency,
       invoiceAmount: o.invoice!.amount,
+      invoiceCurrency: 'USDC',
       fee: o.fee,
       total: o.total,
+      totalCurrency: 'USDC',
       expiresAt: o.invoice!.expiresAt,
     })
   }
@@ -119,18 +128,23 @@ export class ManagedBitrefillLedger {
       !uuid.test(idempotency) ||
       typeof body.productId !== 'string' ||
       !split(this.env.BITREFILL_MANAGED_PRODUCTS).includes(body.productId) ||
-      !decimal(body.valueUsd)
+      typeof body.faceValue !== 'string' ||
+      !FACE_VALUE.test(body.faceValue) ||
+      !decimal(body.faceValue)
     )
       return error('INVALID_QUOTE', 400)
+    // "50" alone is ambiguous: the buyer must name the card's currency.
+    if (typeof body.faceCurrency !== 'string' || !FACE_CURRENCY.test(body.faceCurrency))
+      return error('FACE_CURRENCY_REQUIRED', 400)
     const productId = body.productId,
-      valueUsd = formatUsdcAtomic(parseUsdcAtomic(body.valueUsd))
-    if (parseUsdcAtomic(valueUsd) > parseUsdcAtomic(this.env.BITREFILL_MANAGED_MAX_USD!))
-      return error('ORDER_LIMIT', 403)
+      faceValue = formatUsdcAtomic(parseUsdcAtomic(body.faceValue)),
+      faceCurrency = body.faceCurrency
     const o: Order = {
       id: crypto.randomUUID(),
       owner,
       productId,
-      valueUsd,
+      faceValue,
+      faceCurrency,
       changedAt: Date.now(),
       retentionDays: Number(this.env.BITREFILL_MANAGED_RETENTION_DAYS),
       state: 'reserving',
@@ -149,14 +163,19 @@ export class ManagedBitrefillLedger {
     if (!result) return error('DAILY_LIMIT', 429)
     if (result !== o.id) {
       const prior = await this.store.get<Order>(key(result))
-      if (!prior || prior.productId !== productId || prior.valueUsd !== valueUsd)
+      if (
+        !prior ||
+        prior.productId !== productId ||
+        prior.faceValue !== faceValue ||
+        prior.faceCurrency !== faceCurrency
+      )
         return error('IDEMPOTENCY_CONFLICT', 409)
       return prior.invoice && prior.total
         ? this.quoteView(prior)
         : error('QUOTE_' + prior.state.toUpperCase(), 409)
     }
     try {
-      const selection = await lookupBitrefillProduct(this.env.BITREFILL_API_KEY!, productId, valueUsd)
+      const selection = await lookupBitrefillProduct(this.env.BITREFILL_API_KEY!, productId, faceValue, faceCurrency)
       if (!procurementConfigured(this.env)) throw new Error('Paused')
       const invoice = await createUnpaidBitrefillInvoice(this.env.BITREFILL_API_KEY!, selection)
       o.providerRef = invoice.invoiceId
@@ -166,7 +185,13 @@ export class ManagedBitrefillLedger {
         throw new BitrefillInvoiceDataError(invoice.invoiceId)
       if (!decimal(invoice.amount)) throw new Error('Invalid invoice')
       const amount = parseUsdcAtomic(invoice.amount)
-      const fee = computeServiceFeeAtomic(amount, BITREFILL_FEE_BPS)
+      // The fee rate is configuration only. procurementConfigured() refuses
+      // unless it is set and equal to the rate the payout binding verifies
+      // (bitrefill-settle "invoice + fee"), so no other rate can be quoted.
+      const fee = computeServiceFeeAtomic(amount, Number(this.env.BITREFILL_MANAGED_FEE_BPS))
+      // USD limits: the supplier-locked USDC amount plus our fee. The face
+      // value (any currency) is never compared with a USD cap.
+      const usdcCost = amount + fee
       const quoted: Order = {
         ...o,
         state: 'quoted',
@@ -179,13 +204,13 @@ export class ManagedBitrefillLedger {
         if ((await tx.get<Order>(key(o.id)))?.state !== 'reserving') return 'conflict'
         const used = BigInt((await tx.get<string>('amount:' + day)) ?? '0')
         if (
-          used + amount > parseUsdcAtomic(this.env.BITREFILL_MANAGED_DAILY_USD!) ||
-          amount > parseUsdcAtomic(this.env.BITREFILL_MANAGED_MAX_USD!)
+          used + usdcCost > parseUsdcAtomic(this.env.BITREFILL_MANAGED_DAILY_USD!) ||
+          usdcCost > parseUsdcAtomic(this.env.BITREFILL_MANAGED_MAX_USD!)
         )
           return 'limit'
         if (await tx.get('invoice:' + invoice.invoiceId)) return 'conflict'
         await tx.put({
-          ['amount:' + day]: String(used + amount),
+          ['amount:' + day]: String(used + usdcCost),
           ['invoice:' + invoice.invoiceId]: o.id,
           [key(o.id)]: quoted,
         })
@@ -269,9 +294,15 @@ export class ManagedBitrefillLedger {
       !withSource && o.invoice && o.deposit
         ? await getManagedFundingProgress(this.env, o.invoice, o.deposit.paymentId, o.id)
         : null
+    const claimable = o.state === 'ready' && !this.paused() && Boolean(o.viewToken)
     return reply({
       orderId: o.id,
       status: o.state,
+      faceValue: o.faceValue,
+      faceCurrency: o.faceCurrency,
+      // Non-secret flag. viewUrl (below) carries the one-time view token and
+      // is returned only to the authenticated owner; clients must not echo it.
+      claimable,
       ...(funding ? { funding } : {}),
       ...(withSource && o.deposit
         ? {
@@ -280,9 +311,7 @@ export class ManagedBitrefillLedger {
             paymentUrl: prefix + '/pay/' + o.payToken,
           }
         : {}),
-      ...(o.state === 'ready' && !this.paused()
-        ? { viewUrl: prefix + '/orders/' + o.id + '/view/' + o.viewToken }
-        : {}),
+      ...(claimable ? { viewUrl: prefix + '/orders/' + o.id + '/view/' + o.viewToken } : {}),
     })
   }
   private paused() {
@@ -393,7 +422,7 @@ export class ManagedBitrefillLedger {
       const source = o.deposit.source
       const fields: Record<string, string> = {
         Product: o.productId,
-        'Face value': o.valueUsd + ' USD',
+        'Face value': o.faceValue + ' ' + o.faceCurrency,
         'Network ID': source.chainId,
         [received === '0' ? 'Amount to send' : 'Remaining amount']:
           remaining + ' ' + (source.amountUnit ?? source.tokenSymbol),

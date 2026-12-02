@@ -61,6 +61,7 @@ import {
   emptyRecord,
   forgetWebhookEvent,
   fetchRozoPaymentById,
+  fetchRozoPaymentReads,
   isFunderTierMismatch,
   loadRecord,
   maskAddresses,
@@ -165,7 +166,11 @@ export async function verifyBitrefillOrder(
   purpose: 'send' | 'reconcile' = 'send',
 ): Promise<BitrefillOrderCheck> {
   if (!rozoPaymentId) return { ok: false, terminal: true, reason: 'webhook carries no Rozo payment id' }
-  const order = await fetchRozoPaymentById(env, rozoPaymentId, true)
+  // Every check below reads the plain parse, exactly as before managed orders
+  // existed; only the managed funding gate reads the exact-amount view of the
+  // same response (a non-managed order's payout never depends on it).
+  const reads = await fetchRozoPaymentReads(env, rozoPaymentId)
+  const order = reads?.order
   if (!order || typeof order !== 'object') return { ok: false, terminal: false, reason: 'Rozo order unreadable' }
   if (order.appId !== OPENROUTER_APP_ID) return { ok: false, terminal: true, reason: `order appId ${order.appId ?? 'missing'} is not ${OPENROUTER_APP_ID}` }
   if (order.orderId !== plId) return { ok: false, terminal: true, reason: 'order belongs to a different invoice' }
@@ -219,7 +224,7 @@ export async function verifyBitrefillOrder(
   if (delivered < facts.callerPaysAtomic) {
     return { ok: false, terminal: true, reason: `payout ${delivered} below invoice + fee ${facts.callerPaysAtomic}` }
   }
-  const managed = await managedFundingGate(env, facts, order, purpose)
+  const managed = await managedFundingGate(env, facts, order, purpose, reads)
   if (!managed.ok) return managed
   return {
     ok: true,

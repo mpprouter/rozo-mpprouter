@@ -96,16 +96,25 @@ type Gate =
 export async function managedFundingGate(
   env: Env,
   facts: BitrefillFrozenFacts,
-  order: any,
+  plainOrder: any,
   purpose: 'send' | 'reconcile',
+  // Exact-amount view of the same response (fetchRozoPaymentReads). Required
+  // for a managed order; never consulted for a non-managed one.
+  reads?: { exact: any; exactUnavailable: boolean } | null,
 ): Promise<Gate> {
   try {
     const { value } = await casRead(env, accountKey(facts.invoiceId))
     if (!value?.startsWith(MANAGED_ACCOUNT_PREFIX)) {
-      return order?.metadata?.managedBitrefill === true
+      return plainOrder?.metadata?.managedBitrefill === true
         ? { ok: false, terminal: true, reason: 'managed order missing its original account claim' }
         : { ok: true, managed: false }
     }
+    // A runtime that cannot read the exact wire token must not compare a
+    // rounded number against the quote: wait (not terminal) instead.
+    if (!reads || reads.exactUnavailable || !reads.exact || typeof reads.exact !== 'object') {
+      return { ok: false, terminal: false, reason: 'managed exact amounts unavailable' }
+    }
+    const order = reads.exact
     if (purpose === 'send') {
       if (!procurementConfigured(env)) return { ok: false, terminal: false, reason: 'managed procurement paused' }
       try {

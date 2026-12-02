@@ -43,6 +43,7 @@ function fixture() {
   const localId = crypto.randomUUID()
   const paymentId = crypto.randomUUID()
   let order: any
+  let wire: ((o: any) => string) | null = null
   let posts = 0
   const post = async (managedId = localId) => {
     await reserveManagedInvoice(env, invoice, managedId)
@@ -55,7 +56,11 @@ function fixture() {
       if (order && url.pathname.endsWith('/merchant_openrouter/' + merchantRef)) return Response.json(order)
       return Response.json({ error: { code: 'paymentNotFound' } }, { status: 404 })
     }
-    if (url.pathname.endsWith('/payments/' + paymentId)) return Response.json(order)
+    if (url.pathname.endsWith('/payments/' + paymentId)) {
+      // A test may serve exact wire bytes (JSON number tokens).
+      if (wire) return new Response(wire(order), { headers: { 'content-type': 'application/json' } })
+      return Response.json(order)
+    }
     if (url.pathname.endsWith('/payment-api/') && init?.method === 'POST') {
       posts++
       const body = JSON.parse(String(init.body))
@@ -97,6 +102,9 @@ function fixture() {
     merchantPaid,
     get order() {
       return order
+    },
+    setWire(fn: ((o: any) => string) | null) {
+      wire = fn
     },
     get posts() {
       return posts
@@ -237,5 +245,42 @@ describe('managed order funding', () => {
     }
     f.env.BITREFILL_PROCUREMENT_ENABLED = 'false'
     expect((await verifyBitrefillOrder(f.env, f.merchantRef, f.paymentId)).ok).toBe(false)
+  })
+
+  it('reads a JSON-number shortfall by its wire token, and waits when the runtime cannot', async () => {
+    const f = fixture()
+    await f.post()
+    f.upstreamCompleted('20.4')
+    // 20.399999999999999999 is one 1e-18 unit short; as a JS number it is 20.4.
+    f.setWire((o) =>
+      JSON.stringify(o).replace('"amountReceived":"20.4"', '"amountReceived":20.399999999999999999'),
+    )
+    expect(await verifyBitrefillOrder(f.env, f.merchantRef, f.paymentId)).toEqual({
+      ok: false,
+      terminal: false,
+      reason: 'full managed source amount not confirmed',
+    })
+    f.setWire((o) => JSON.stringify(o).replace('"amountReceived":"20.4"', '"amountReceived":20.4'))
+    expect(await verifyBitrefillOrder(f.env, f.merchantRef, f.paymentId)).toMatchObject({ ok: true, managed: true })
+    // Without JSON.parse source text a number token cannot be trusted: the
+    // managed gate waits (not terminal, never manual) instead of comparing a
+    // rounded value.
+    const original = JSON.parse
+    const spy = vi.spyOn(JSON, 'parse').mockImplementation(function (text: string, reviver?: any) {
+      if (!reviver) return original(text)
+      return original(text, function (this: unknown, k: string, v: unknown) {
+        return reviver.call(this, k, v)
+      })
+    } as typeof JSON.parse)
+    try {
+      expect(await verifyBitrefillOrder(f.env, f.merchantRef, f.paymentId)).toEqual({
+        ok: false,
+        terminal: false,
+        reason: 'managed exact amounts unavailable',
+      })
+      expect(await readBoundInvoiceSettlement(f.env, f.invoice, f.paymentId, f.localId)).toBe('pending')
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

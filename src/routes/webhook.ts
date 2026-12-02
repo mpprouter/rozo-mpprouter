@@ -1998,21 +1998,67 @@ function withTimeout<T>(p: Promise<T | null>, ms: number): Promise<T | null> {
 
 const EXACT_AMOUNT_FIELDS = new Set(['amount', 'amountReceived', 'actualAmount', 'expectedAmount', 'receivedAmount', 'remainingAmount', 'excessAmount'])
 
-export async function fetchRozoPaymentById(env: Env, rozoId: string, preserveAmountPrecision = false): Promise<any | null> {
+/** Marker left in an amount field when the runtime cannot expose the exact wire token. */
+export const EXACT_AMOUNT_UNAVAILABLE = 'unavailable'
+
+/**
+ * Parse an order body keeping amount fields that arrive as JSON numbers as
+ * their exact wire token (a string). PostgREST numeric fields can be JSON
+ * numbers; the reviver's source is the exact token, even when V8's parsed
+ * value rounded a shortfall up. Without source text support (older runtimes)
+ * such a field becomes EXACT_AMOUNT_UNAVAILABLE and `unavailable` is true.
+ * Amounts that already arrive as strings are untouched.
+ */
+export function parseExactAmounts(text: string): { value: any; unavailable: boolean } {
+  let unavailable = false
+  const value = JSON.parse(text, (key: string, v: unknown, context?: { source?: string }) => {
+    if (typeof v !== 'number' || !EXACT_AMOUNT_FIELDS.has(key)) return v
+    if (typeof context?.source === 'string') return context.source
+    unavailable = true
+    return EXACT_AMOUNT_UNAVAILABLE
+  })
+  return { value, unavailable }
+}
+
+/**
+ * One read of the order, two views of the same bytes: `order` is the plain
+ * JSON.parse every existing (legacy) check was written against, `exact` keeps
+ * amount tokens exact for the managed gift-card funding gate only. Both come
+ * from a single response, so they can never describe different order states.
+ */
+export interface RozoPaymentReads {
+  order: any
+  exact: any
+  exactUnavailable: boolean
+}
+
+async function fetchRozoPaymentText(env: Env, rozoId: string): Promise<string | null> {
   if (!env.ROZO_INTENTS_API_KEY) return null
+  const r = await fetch(
+    `${intentsReadBase(env)}/payments/${encodeURIComponent(rozoId)}`,
+    { headers: { 'X-API-Key': env.ROZO_INTENTS_API_KEY } },
+  )
+  if (!r.ok) return null
+  return await r.text()
+}
+
+export async function fetchRozoPaymentReads(env: Env, rozoId: string): Promise<RozoPaymentReads | null> {
   try {
-    const r = await fetch(
-      `${intentsReadBase(env)}/payments/${encodeURIComponent(rozoId)}`,
-      { headers: { 'X-API-Key': env.ROZO_INTENTS_API_KEY } },
-    )
-    if (!r.ok) return null
-    if (!preserveAmountPrecision) return await r.json()
-    // PostgREST numeric fields can be JSON numbers. The reviver's source is
-    // the exact wire token, even when V8's parsed value rounded a shortfall up.
-    return JSON.parse(await r.text(), (key: string, value: unknown, context?: { source?: string }) => {
-      if (typeof value !== 'number' || !EXACT_AMOUNT_FIELDS.has(key)) return value
-      return context?.source ?? 'unavailable'
-    })
+    const text = await fetchRozoPaymentText(env, rozoId)
+    if (text === null) return null
+    const order = JSON.parse(text)
+    const exact = parseExactAmounts(text)
+    return { order, exact: exact.value, exactUnavailable: exact.unavailable }
+  } catch {
+    return null
+  }
+}
+
+export async function fetchRozoPaymentById(env: Env, rozoId: string, preserveAmountPrecision = false): Promise<any | null> {
+  try {
+    const text = await fetchRozoPaymentText(env, rozoId)
+    if (text === null) return null
+    return preserveAmountPrecision ? parseExactAmounts(text).value : JSON.parse(text)
   } catch {
     return null
   }

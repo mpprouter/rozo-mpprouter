@@ -9,11 +9,21 @@ const ORDER_ID = /^[a-zA-Z0-9_-]{1,128}$/
 const SKU = /^[a-z0-9][a-z0-9_-]{0,127}$/
 type Fields = Record<string, unknown>
 
+/**
+ * The card as the supplier sells it: face value in the card's own currency
+ * (e.g. 50 SGD). This is never a USD or USDC amount; the payable USDC amount
+ * comes only from the supplier's unpaid invoice.
+ */
 export interface BitrefillProductSelection {
   productId: string
-  valueUsd: string
+  faceValue: string
+  faceCurrency: string
   packageId?: string | number
 }
+
+export const FACE_CURRENCY = /^[A-Z]{3}$/
+/** Face value as typed by a buyer: up to 2 decimals, positive, canonical form. */
+export const FACE_VALUE = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/
 
 export interface BitrefillDelivery {
   link: string
@@ -57,10 +67,13 @@ async function readData(apiKey: string, path: string): Promise<Fields> {
   return fields(fields(json).data)
 }
 
-function denomination(product: Fields, productId: string, value: bigint): BitrefillProductSelection | null {
-  if (product.id !== productId || product.currency !== 'USD' || product.in_stock !== true ||
-      product.recipient_type !== 'none' || (product.type !== undefined && product.type !== 'gift_card')) return null
-  const selection = { productId, valueUsd: formatUsdcAtomic(value) }
+// `atomic` here is a 6-decimal fixed-point reading of a face value in the
+// product's own currency (the supplier's `currency` field), not USDC.
+function denomination(product: Fields, productId: string, value: bigint, faceCurrency: string): BitrefillProductSelection | null {
+  if (product.id !== productId || !FACE_CURRENCY.test(faceCurrency) || product.currency !== faceCurrency ||
+      product.in_stock !== true || product.recipient_type !== 'none' ||
+      (product.type !== undefined && product.type !== 'gift_card')) return null
+  const selection = { productId, faceValue: formatUsdcAtomic(value), faceCurrency }
   for (const entry of Array.isArray(product.packages) ? product.packages : []) {
     const pkg = fields(entry)
     if (atomic(pkg.value) !== value || pkg.in_stock === false) continue
@@ -76,33 +89,61 @@ function denomination(product: Fields, productId: string, value: bigint): Bitref
 }
 
 /** Both callers restrict productId to the configured gift-card catalog. */
-export async function lookupBitrefillProduct(apiKey: string, productId: string, valueUsd: string): Promise<BitrefillProductSelection> {
-  check(SKU.test(productId))
-  const value = atomic(valueUsd)
+export async function lookupBitrefillProduct(
+  apiKey: string,
+  productId: string,
+  faceValue: string,
+  faceCurrency: string,
+): Promise<BitrefillProductSelection> {
+  check(SKU.test(productId) && FACE_CURRENCY.test(faceCurrency))
+  const value = atomic(faceValue)
   check(value !== null && value > 0n)
-  const selection = denomination(await readData(apiKey, 'products/' + productId), productId, value)
+  const selection = denomination(await readData(apiKey, 'products/' + productId), productId, value, faceCurrency)
   check(selection)
   return selection
 }
 
-export async function findRegionalProduct(apiKey: string, productId: string, country: string, faceValue: string, faceCurrency = 'USD') {
-  check(SKU.test(productId))
+/**
+ * A product the buyer can be offered: same country, in stock, sold in the
+ * requested face currency at the requested denomination. A product in a
+ * different face currency is reported separately so the agent asks the buyer
+ * which currency they mean; it is never converted.
+ */
+export type RegionalMatch =
+  | { productId: string; country: string; faceValue: string; faceCurrency: string }
+  | { productId: string; country: string; otherFaceCurrency: string }
+
+export async function findRegionalProduct(
+  apiKey: string,
+  productId: string,
+  country: string,
+  faceValue: string,
+  faceCurrency: string,
+): Promise<RegionalMatch | null> {
+  check(SKU.test(productId) && FACE_CURRENCY.test(faceCurrency))
   const value = atomic(faceValue)
   check(value !== null && value > 0n)
   const product = await readData(apiKey, 'products/' + productId)
   check(product.id === productId)
   if (product.country_code !== country || product.in_stock !== true || product.recipient_type !== 'none' ||
       (product.type !== undefined && product.type !== 'gift_card')) return null
-  check(typeof product.currency === 'string' && /^[A-Z]{3}$/.test(product.currency))
-  if (product.currency !== 'USD') return { productId, country, unsupportedFaceCurrency: product.currency }
-  if (faceCurrency !== 'USD' || !denomination(product, productId, value)) return null
-  return { productId, country, currency: 'USD', valueUsd: faceValue }
+  check(typeof product.currency === 'string' && FACE_CURRENCY.test(product.currency))
+  if (product.currency !== faceCurrency) return { productId, country, otherFaceCurrency: product.currency }
+  if (!denomination(product, productId, value, faceCurrency)) return null
+  return { productId, country, faceValue, faceCurrency }
 }
 
+/** The supplier's product on an invoice or order: id, face value and face currency all match. */
 function verifyProduct(raw: unknown, selection: BitrefillProductSelection): void {
   const product = fields(raw)
   const value = atomic(product.value)
-  check(product.id === selection.productId && product.currency === 'USD' && value !== null && value === atomic(selection.valueUsd))
+  check(
+    product.id === selection.productId &&
+      FACE_CURRENCY.test(selection.faceCurrency) &&
+      product.currency === selection.faceCurrency &&
+      value !== null &&
+      value === atomic(selection.faceValue),
+  )
 }
 
 function soleOrder(invoice: Fields, selection: BitrefillProductSelection): Fields {
@@ -118,7 +159,7 @@ export async function createUnpaidBitrefillInvoice(apiKey: string, selection: Bi
   const result = await request(apiKey, '/v2/invoices', {
     products: [{
       product_id: selection.productId, quantity: 1,
-      ...(selection.packageId !== undefined ? { package_id: selection.packageId } : { value: Number(selection.valueUsd) }),
+      ...(selection.packageId !== undefined ? { package_id: selection.packageId } : { value: Number(selection.faceValue) }),
       gift: { recipient_email: BITREFILL_GIFT_MAILBOX, recipient_name: 'Rozo', sender_name: 'Rozo' },
     }],
     email: BITREFILL_GIFT_MAILBOX, send_email: true, payment_method: 'usdc_base',

@@ -1,5 +1,5 @@
 import type { Env } from '../index'
-import { findRegionalProduct } from './procure'
+import { FACE_CURRENCY, FACE_VALUE, findRegionalProduct } from './procure'
 import { requirePartnerSession } from '../routes/partner-auth'
 
 export const MANAGED_PREFIX = '/v1/bitrefill/managed'
@@ -66,16 +66,17 @@ export async function managedRoute(req: Request, env: Env): Promise<Response> {
     if (route === '/products' && req.method === 'GET') {
       const query = (url.searchParams.get('q') ?? '').toLowerCase()
       const catalog = split(env.BITREFILL_MANAGED_PRODUCTS)
-      if (!['country', 'valueUsd', 'faceValue', 'faceCurrency'].some((key) => url.searchParams.has(key)))
-        return reply({ products: catalog.filter((id) => id.includes(query)).map((productId) => ({ productId, currency: 'USD' })) })
+      // Without a region and face value this is a name lookup only: no face
+      // currency is claimed (the supplier's product decides it at intent time).
+      if (!['country', 'faceValue', 'faceCurrency'].some((key) => url.searchParams.has(key)))
+        return reply({ products: catalog.filter((id) => id.includes(query)).map((productId) => ({ productId })) })
       const country = url.searchParams.get('country') ?? ''
-      const legacyUsd = url.searchParams.has('valueUsd')
-      if (legacyUsd && (url.searchParams.has('faceValue') || url.searchParams.has('faceCurrency')))
-        return reply({ error: 'INVALID_PRODUCT_FILTER' }, 400)
-      const faceValue = url.searchParams.get(legacyUsd ? 'valueUsd' : 'faceValue') ?? ''
-      const faceCurrency = legacyUsd ? 'USD' : url.searchParams.get('faceCurrency') ?? ''
-      if (!/^[A-Z]{2}$/.test(country) || !/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/.test(faceValue) ||
-          !/^[A-Z]{3}$/.test(faceCurrency) || Number(faceValue) <= 0 || !query.trim()) return reply({ error: 'INVALID_PRODUCT_FILTER' }, 400)
+      // A face value without its currency is ambiguous ("50" could be SGD or
+      // USD): there is no USD default.
+      const faceValue = url.searchParams.get('faceValue') ?? ''
+      const faceCurrency = url.searchParams.get('faceCurrency') ?? ''
+      if (!/^[A-Z]{2}$/.test(country) || !FACE_VALUE.test(faceValue) ||
+          !FACE_CURRENCY.test(faceCurrency) || Number(faceValue) <= 0 || !query.trim()) return reply({ error: 'INVALID_PRODUCT_FILTER' }, 400)
       const compact = (label: string) => label.replace(/[\s_-]+/g, '').toLowerCase()
       const term = compact(query)
       if (!term) return reply({ error: 'INVALID_PRODUCT_FILTER' }, 400)
@@ -88,8 +89,8 @@ export async function managedRoute(req: Request, env: Env): Promise<Response> {
       try {
         const matches = await Promise.all(ids.map((id) => findRegionalProduct(env.BITREFILL_API_KEY!, id, country, faceValue, faceCurrency)))
         return reply({
-          products: matches.filter((row) => row?.currency === 'USD'),
-          unsupportedProducts: matches.filter((row) => row?.unsupportedFaceCurrency),
+          products: matches.filter((row) => row && 'faceValue' in row),
+          otherCurrencyProducts: matches.filter((row) => row && 'otherFaceCurrency' in row),
         })
       } catch {
         return reply({ error: 'CATALOG_UNAVAILABLE' }, 503)
