@@ -14,6 +14,7 @@
  * only ever be created once upstream).
  */
 import type { Env } from '../index'
+import { accountKey, hasManagedClaim, MANAGED_ACCOUNT_PREFIX } from '../managed-bitrefill/funding-guard'
 import { forwardedClientHintHeader, withForwardedClientHint } from './client-hint-forward'
 import { relayUpstreamRateLimit } from './upstream-rate-limit'
 import { intentsReadBase, isIntentsPaymentNotFound } from './intents-base'
@@ -272,6 +273,7 @@ export async function handleBitrefillCreateInvoice(
   if (claim === 'error') {
     return fail(503, 'RETRY_LATER', 'Could not reserve this Bitrefill invoice. Retry shortly; do not pay yet.')
   }
+  if (claim.startsWith(MANAGED_ACCOUNT_PREFIX)) return fail(409, 'INVOICE_CLAIMED', 'This invoice belongs to a managed order.')
   const crossEntry = await claimBitrefillCrossEntry(env, invoiceId)
   if (crossEntry) return crossEntry
   const existing = await lookupAnyAccount(env, invoiceId)
@@ -477,7 +479,7 @@ export async function lookupOrder(env: Env, appId: string, apiKey: string | unde
  */
 export async function claimInvoiceAccount(env: Env, invoiceId: string, appId: string): Promise<string | 'error'> {
   try {
-    return await casUpdate<string>(env, `bitrefill-invoice-account:v1:${invoiceId.trim().toLowerCase()}`, (raw) => {
+    return await casUpdate<string>(env, accountKey(invoiceId), (raw) => {
       if (raw) return { op: 'noop', result: raw }
       return { op: 'set', value: appId, result: appId }
     })
@@ -552,6 +554,7 @@ export async function handleBitrefillFunderCreate(
   resolveSource: ResolveSource,
   contactEmail: string | null = null,
   deviceId: string | null = null,
+  managedAccount?: string,
 ): Promise<Response> {
   const apiKey = env.ROZO_INTENTS_API_KEY
   if (!apiKey || !env.PAYINVOICE_ADMIN_SECRET) {
@@ -569,7 +572,10 @@ export async function handleBitrefillFunderCreate(
   // DUPLICATE_INVOICE body carries the order's source). Never falls back to
   // the direct model while the funder switch is on: an empty list is the
   // "pause all Bitrefill creation" state.
-  if (!bitrefillInvoiceAllowed(env, invoiceId)) {
+  const allowed = managedAccount === undefined
+    ? bitrefillInvoiceAllowed(env, invoiceId)
+    : await hasManagedClaim(env, invoiceId, managedAccount)
+  if (!allowed) {
     return fail(403, 'BITREFILL_INVOICE_NOT_ALLOWED', 'This Bitrefill invoice is not open for payment right now.')
   }
   if (!isBitrefillUuid(invoiceId)) {
@@ -678,9 +684,13 @@ export async function handleBitrefillFunderCreate(
         ...(row?.source ? { source: row.source } : {}),
       })
 
-  const claim = await claimInvoiceAccount(env, invoiceId, OPENROUTER_APP_ID)
+  const account = managedAccount ?? OPENROUTER_APP_ID
+  const claim = await claimInvoiceAccount(env, invoiceId, account)
   if (claim === 'error') {
     return fail(503, 'RETRY_LATER', 'Could not reserve this Bitrefill invoice. Retry shortly; do not pay yet.')
+  }
+  if ((managedAccount || claim.startsWith(MANAGED_ACCOUNT_PREFIX)) && claim !== account) {
+    return fail(409, 'INVOICE_CLAIMED', 'This invoice belongs to a different checkout.')
   }
   const crossEntry = await claimBitrefillCrossEntry(env, invoiceId)
   if (crossEntry) return crossEntry
@@ -688,7 +698,7 @@ export async function handleBitrefillFunderCreate(
   // both accounts are always checked (keyless when the legacy key is unset).
   const existing = await lookupAnyAccount(env, typeof rawId === 'string' ? rawId.trim() : invoiceId)
   if (existing.state === 'found') return duplicate(existing.row)
-  if (claim !== OPENROUTER_APP_ID && existing.state === 'missing') {
+  if (claim !== account && existing.state === 'missing') {
     return fail(409, 'DUPLICATE_INVOICE', 'A payment for this Bitrefill invoice was started under another checkout model. Resume it instead of paying again.', { invoiceId })
   }
   if (existing.state === 'error') {
@@ -751,6 +761,7 @@ export async function handleBitrefillFunderCreate(
     metadata: {
       source: 'mpprouter-create-invoice',
       provider: 'bitrefill',
+      ...(managedAccount ? { managedBitrefill: true } : {}),
       bitrefillInvoiceId: invoiceId,
       bitrefillExpiresAt: expiresAtIso,
       original: formatUsdcAtomic(invoiceAtomic),
