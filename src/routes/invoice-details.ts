@@ -17,6 +17,8 @@
 import type { Env } from '../index'
 import { detectProvider, extractCoinbaseCheckoutId, normalizeInvoiceUrl } from './pay-invoice-admin'
 import {
+  hostedInvoice,
+  readHostedInvoice,
   CoinbaseResolveError,
   resolveCoinbaseInvoice,
   resolveStripeInvoice,
@@ -129,11 +131,11 @@ export async function rateLimitOk(
 // A short, stable, non-secret identifier for the per-invoice bucket. For Stripe
 // we hash the /pay/<blob> segment so the raw blob is never persisted in a KV
 // key (it must not be logged either). For Coinbase we hash the checkout ID.
-async function sessionBucketId(url: string): Promise<string | null> {
+async function sessionBucketId(url: string, canonicalHostedUrl?: string): Promise<string | null> {
   try {
     const u = new URL(url)
     const m = u.pathname.match(/\/pay\/([A-Za-z0-9_-]+)/)
-    const id = m ? m[1] : extractCoinbaseCheckoutId(url)
+    const id = canonicalHostedUrl ?? (m ? m[1] : extractCoinbaseCheckoutId(url))
     if (!id) return null
     const bytes = new TextEncoder().encode(id)
     const digest = await crypto.subtle.digest('SHA-256', bytes)
@@ -212,6 +214,9 @@ export async function handleInvoiceDetails(request: Request, env: Env): Promise<
       ok: false,
       error: 'Body must contain { "url": "<invoice url>" }',
       supported_url_families: [
+        'https://pay.coingate.com/invoice/<uuid>',
+        'https://btcpay.namecheap.com/i/<id>',
+        'https://btcpay.namecheap.com/invoice?id=<id>',
         'https://crypto.stripe.com/pay/<blob>',
         'https://payments.coinbase.com/payment-links/pl_<id>',
         'https://payments.coinbase.com/payment-sessions/paymentSession_<id>',
@@ -219,12 +224,16 @@ export async function handleInvoiceDetails(request: Request, env: Env): Promise<
     })
   }
 
-  const provider = detectProvider(rawUrl)
+  const hosted = hostedInvoice(rawUrl)
+  const provider = hosted?.provider ?? detectProvider(rawUrl)
   if (!provider) {
     return json(400, {
       ok: false,
       error: 'Unsupported or malformed invoice URL',
       supported_url_families: [
+        'https://pay.coingate.com/invoice/<uuid>',
+        'https://btcpay.namecheap.com/i/<id>',
+        'https://btcpay.namecheap.com/invoice?id=<id>',
         'https://crypto.stripe.com/pay/<blob>',
         'https://payments.coinbase.com/payment-links/pl_<id>',
         'https://payments.coinbase.com/payment-sessions/paymentSession_<id>',
@@ -250,7 +259,9 @@ export async function handleInvoiceDetails(request: Request, env: Env): Promise<
   }
   // Per-invoice limit applies to BOTH providers: each request touches a live
   // upstream (a Stripe session, or the Coinbase checkout API).
-  const sessBucket = await sessionBucketId(rawUrl)
+  // A private Bitrefill link has no stored identifier, so it has no per-invoice bucket.
+  const sessBucket = hosted?.provider === 'bitrefill' && hosted.linkKind === 'private_claim'
+    ? null : await sessionBucketId(rawUrl, hosted && 'url' in hosted ? hosted.url : undefined)
   if (sessBucket) {
     const sessLimit = await rateLimitOk(
       env,
@@ -277,6 +288,8 @@ export async function handleInvoiceDetails(request: Request, env: Env): Promise<
   // kind union, so both branches share this mapping.
   const statusFor = (kind: string): number =>
     kind === 'invalid_url' ? 400 : kind === 'expired' ? 410 : kind === 'unsupported' ? 422 : 502
+
+  if (hosted) return readHostedInvoice(hosted)
 
   let invoice: NormalizedInvoice
   if (provider === 'stripe_crypto') {
