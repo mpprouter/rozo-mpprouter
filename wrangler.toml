@@ -106,6 +106,18 @@ class_name = "PlaygroundLedger"
 tag = "v2"
 new_classes = ["PlaygroundLedger"]
 
+# Netflix gift-card ledger (src/gift-cards/ledger.ts, docs/gift-cards-pilot.md).
+# One class; the mode picks the instance name (pilot-ledger-v1 for the
+# founder-only live pilot). Every mode is off unless its own enable flag and
+# all required names are present, so provisioning the class changes nothing.
+[[durable_objects.bindings]]
+name = "GIFT_CARDS"
+class_name = "GiftCardLedger"
+
+[[migrations]]
+tag = "v3"
+new_classes = ["GiftCardLedger"]
+
 # MPPRouter-specific D1 for the coupon security audit log (design 20260722).
 # Historical, redacted (keyed-HMAC only) record of every /coupon/redeem outcome.
 # This is NOT the Rozo Intents Supabase. Provision before deploy:
@@ -153,6 +165,14 @@ AC_CREATE_LIMIT_PER_HOUR = "60"
 PROVIDERS_ENDPOINT_ENABLED = "true"
 # Bitrefill invoice payment via create-invoice provider "bitrefill".
 BITREFILL_ENABLED = "true"
+# Netflix gift-card founder-only live pilot (docs/gift-cards-pilot.md). OFF.
+# Enabling needs GIFT_PILOT_LIVE_ENABLED = "true" plus every name listed in
+# that doc (limits GIFT_PILOT_MAX_FACE_USD / GIFT_PILOT_MAX_ORDERS have no code
+# default and are deliberately not set here). Kill switch for new orders:
+# GIFT_NEW_ORDERS_PAUSED = "true". Rollback: set GIFT_PILOT_LIVE_ENABLED = "false".
+GIFT_PILOT_LIVE_ENABLED = "false"
+GIFT_PILOT_FEE_BPS = "0"
+GIFT_PILOT_PAYMENT_ORIGIN = "https://apiserver.mpprouter.dev"
 # Tiered Base USDC funder wallets (src/funder-address.ts, rules in
 # src/funder-tiers.ts, docs/operations/funder-tiers.md). Documentation only:
 # NOT set, so the single legacy funder is used. Only the exact string "true"

@@ -164,6 +164,26 @@ export async function handleBitrefillCreateInvoice(
   if (bitrefillFunderSendEnabled(env)) {
     return handleBitrefillFunderCreate(request, env, parsed, resolveSource, contactEmail, deviceId)
   }
+  return handleBitrefillDirectCreate(request, env, parsed, resolveSource, contactEmail, deviceId)
+}
+
+/**
+ * The direct model only (wallet_bitrefillpay, Rozo pays the Bitrefill invoice
+ * address itself). Never routes to the funder model, whatever
+ * BITREFILL_FUNDER_SEND_ENABLED says. Used as-is by the gift-card pilot.
+ */
+export async function handleBitrefillDirectCreate(
+  request: Request,
+  env: Env,
+  parsed: Record<string, unknown>,
+  resolveSource: ResolveSource,
+  contactEmail: string | null = null,
+  deviceId: string | null = null,
+  // Optional: set to true just before the first outbound call (account claim,
+  // Intents reads, Intents create). A non-success while still false is a
+  // purely local refusal: nothing can have reached Rozo Intents.
+  progress?: { network: boolean },
+): Promise<Response> {
   // Never fall back to the OpenRouter key: payment-api derives the merchant
   // from the key, so that would file these orders under merchant_openrouter.
   const apiKey = env.ROZO_BITREFILL_API_KEY
@@ -268,6 +288,7 @@ export async function handleBitrefillCreateInvoice(
 
   // One order per invoice across BOTH accounts (direct and funder model): a
   // switch flip must never open a second payable order for the same invoice.
+  if (progress) progress.network = true
   const claim = await claimInvoiceAccount(env, invoiceId, BITREFILL_APP_ID)
   if (claim === 'error') {
     return fail(503, 'RETRY_LATER', 'Could not reserve this Bitrefill invoice. Retry shortly; do not pay yet.')
