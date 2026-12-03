@@ -1,7 +1,7 @@
 name = "mpprouter"
 main = "src/index.ts"
 compatibility_date = "2026-04-09"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["nodejs_compat", "fetch_redirect_error"]
 account_id = "2d3f34ca0a1426b30a7d07cf79bdac90"
 
 [triggers]
