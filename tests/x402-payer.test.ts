@@ -748,6 +748,59 @@ describe('topup', () => {
     expect(ledger.topups).toHaveLength(0)
   })
 
+  describe('Stellar deposit memo', () => {
+    const order = (source: Record<string, unknown>) => (async () => new Response(JSON.stringify({
+      id: '6f1c6c7e-1111-4222-8333-944455556670',
+      source: { chainId: '1500', tokenSymbol: 'USDC', receiverAddress: 'GSTELLARHUB', amount: '20', ...source },
+      destination: { receiverAddress: '0x282bE0C42E5c944b0285CEc363117AB077cC084A', amount: '19.80' },
+      expiresAt: '2999-01-01T00:00:00Z',
+    }), { status: 200 })) as any
+    const stellarTopup = async () => {
+      const key = await newKey(0)
+      return call('/v1/x402/topup', { method: 'POST', key, body: JSON.stringify({ amount: '20', token: 'USDC', chain: 'stellar' }) })
+    }
+
+    for (const [label, source] of [
+      ['missing', {}],
+      ['null', { receiverMemo: null }],
+      ['empty', { receiverMemo: '' }],
+      ['blank', { receiverMemo: '   ' }],
+      ['not a string', { receiverMemo: 12345678 }],
+    ] as const) {
+      it(`502 and no deposit address when the memo is ${label}`, async () => {
+        deps.fetchImpl = order(source)
+        const r = await stellarTopup()
+        expect(r.status).toBe(502)
+        expect(r.body.code).toBe('INTENTS_API_FAILED')
+        expect(r.body.deposit).toBeUndefined()
+        expect(JSON.stringify(r.body)).not.toContain('GSTELLARHUB')
+        expect(ledger.topups).toHaveLength(0)
+      })
+    }
+
+    it('returns the memo with memoType MEMO_TEXT when present', async () => {
+      deps.fetchImpl = order({ receiverMemo: '12345678' })
+      const r = await stellarTopup()
+      expect(r.status).toBe(200)
+      expect(r.body.deposit).toMatchObject({ address: 'GSTELLARHUB', memo: '12345678', memoType: 'MEMO_TEXT', chainId: '1500', token: 'USDC' })
+      expect(ledger.topups).toHaveLength(1)
+    })
+
+    it('non-Stellar chains are unchanged: no memo required, no memoType', async () => {
+      const key = await newKey(0)
+      deps.fetchImpl = (async () => new Response(JSON.stringify({
+        id: '6f1c6c7e-1111-4222-8333-944455556671',
+        source: { chainId: '900', tokenSymbol: 'USDT', receiverAddress: 'DepositAddr333', amount: '20' },
+        destination: { receiverAddress: '0x282bE0C42E5c944b0285CEc363117AB077cC084A', amount: '19.80' },
+      }), { status: 200 })) as any
+      const r = await call('/v1/x402/topup', { method: 'POST', key, body: JSON.stringify({ amount: '20', token: 'USDT', chain: 'solana' }) })
+      expect(r.status).toBe(200)
+      expect(r.body.deposit.address).toBe('DepositAddr333')
+      expect(r.body.deposit.memo).toBeNull()
+      expect(r.body.deposit).not.toHaveProperty('memoType')
+    })
+  })
+
   it('503 when the top-up API key is not configured', async () => {
     const key = await newKey(0)
     delete env.ROZO_X402_TOPUP_API_KEY

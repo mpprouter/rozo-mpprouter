@@ -388,6 +388,15 @@ async function topup(request: Request, env: X402PayerEnv, deps: X402PayerDeps): 
   }
   const depositAddress = typeof order?.source?.receiverAddress === 'string' ? order.source.receiverAddress : null
   if (!depositAddress) return fail(502, 'INTENTS_API_FAILED', 'Rozo intents API returned no deposit address.')
+  // Stellar deposits go to a shared hub and are attributed only by memo
+  // (payment-api issues it as a MEMO_TEXT). Without one the deposit could
+  // not be credited, so never hand out the address.
+  const isStellar = src.resolved.chainId === '1500'
+  const rawMemo = order?.source?.receiverMemo
+  if (isStellar && (typeof rawMemo !== 'string' || rawMemo.trim() === '')) {
+    console.error('[x402-payer] Stellar top-up order has no deposit memo')
+    return fail(502, 'INTENTS_API_FAILED', 'Rozo intents API returned no deposit memo for Stellar. Nothing was charged; try again later.')
+  }
 
   const reg = await deps.ledger!.registerTopup({
     key_digest: digest,
@@ -413,6 +422,7 @@ async function topup(request: Request, env: X402PayerEnv, deps: X402PayerDeps): 
     deposit: {
       address: depositAddress,
       memo: order?.source?.receiverMemo ?? null,
+      ...(isStellar ? { memoType: 'MEMO_TEXT' } : {}),
       chain: pick.chain,
       chainId: src.resolved.chainId,
       token: src.resolved.tokenSymbol,
