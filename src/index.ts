@@ -1,3 +1,6 @@
+import { giftRoute, scheduleGiftCards } from './gift-cards/ledger'
+import type { GiftEnv } from './gift-cards/auth'
+export { GiftCardLedger } from './gift-cards/ledger'
 import { privateKeyToAccount } from 'viem/accounts'
 /**
  * MPP Router — Cloudflare Worker
@@ -148,7 +151,7 @@ import { handleUsageActivity, handleUsageLogs } from './routes/usage-dashboard'
 import { handleMeLedger, handleMeSessions, handleMeUsage } from './routes/me'
 import { handleUsageDashboard } from './routes/usage-dashboard-ui'
 
-export interface Env {
+export interface Env extends GiftEnv {
   MPP_STORE: KVNamespace
   // P1-3: Durable Object namespace for the linearizable CAS store.
   // Replaces the non-atomic KV-based update() in the mppx Store adapter.
@@ -822,6 +825,7 @@ export default {
       ctx.waitUntil(warmIntentsPaymentApi(env))
       return
     }
+    ctx.waitUntil(scheduleGiftCards(env))
     ctx.waitUntil(reconcileAsyncRefunds(env))
     // stellar.x402 rows whose settlement outcome was unknown when the request
     // ended. Read-only on chain; no RPC calls when nothing is open.
@@ -1024,6 +1028,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
     const url = new URL(request.url)
 
     try {
+      if (url.pathname.startsWith('/v1/gift-cards/')) return await giftRoute(request, env)
       // Force HTTPS on the partner hostname, before anything else runs.
       //
       // Typing a bare hostname into a browser goes to http:// first, and this
