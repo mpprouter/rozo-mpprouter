@@ -496,7 +496,7 @@ describe('OpenClaw explicit quote to create analytics', () => {
     const { quote, event } = await quoteRequest(attribution)
     expect(event).toEqual({
       event: 'openclaw_quote_accepted_v1', payment_entry: 'openclaw',
-      ...(utm_source === 'openclaw-first-touch' ? { acquisition_source: 'openclaw' } : {}),
+      ...(utm_source === 'openclaw-first-touch' ? { reported_acquisition_source: 'openclaw' } : {}),
       visitor_id: expect.stringMatching(/^[0-9a-f]{64}$/), quote_id: quote.quoteId,
     })
     expect(JSON.stringify(event)).not.toContain(INSTALL_ID)
@@ -525,6 +525,28 @@ describe('OpenClaw explicit quote to create analytics', () => {
     const { status } = await createInvoice({ payment_id: PAYMENT_ID, source: EVM_SOURCE, attribution })
     expect(status).toBe(200)
     expect(createdIntent.metadata.openclaw_analytics).toBeUndefined()
+  })
+
+  it('keeps an acquisition claim unjoined if it differs from the accepted quote', async () => {
+    const { quote, event } = await quoteRequest({ utm_source: 'openclaw', install_id: INSTALL_ID })
+    const { status } = await createInvoice({ payment_id: PAYMENT_ID, source: EVM_SOURCE,
+      quoteReceipt: quote.quoteReceipt, attribution: {
+        utm_source: 'openclaw-first-touch', install_id: INSTALL_ID,
+      } })
+    expect(status).toBe(200)
+    expect(event.reported_acquisition_source).toBeUndefined()
+    // Same pseudonym/quote, different self-reported source: exact analytics
+    // join includes this field and therefore must not count this as first touch.
+    expect(createdIntent.metadata.openclaw_analytics.reported_acquisition_source).toBe('openclaw')
+  })
+
+  it('does not write a new pseudonym after opt-out between quote and create', async () => {
+    const { quote } = await quoteRequest({ utm_source: 'openclaw', install_id: INSTALL_ID })
+    const { status } = await createInvoice({ payment_id: PAYMENT_ID, source: EVM_SOURCE,
+      quoteReceipt: quote.quoteReceipt, attribution: { utm_source: 'openclaw' } })
+    expect(status).toBe(200)
+    expect(createdIntent.metadata.openclaw_analytics).toBeUndefined()
+    expect(createdIntent.metadata.attribution.install_id).toBeUndefined()
   })
 
   it('does not treat a different installation as the same quote visitor', async () => {

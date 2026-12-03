@@ -7,7 +7,7 @@ import { quoteIdentity } from './quote-receipt'
 type OpenClawSource = 'openclaw' | 'openclaw-first-touch'
 export interface OpenClawQuoteAttribution {
   payment_entry: 'openclaw'
-  acquisition_source?: 'openclaw'
+  reported_acquisition_source?: 'openclaw'
   visitor_id: string
   quote_id: string
 }
@@ -28,7 +28,7 @@ export async function openClawQuoteAttribution(
     ))
     return {
       payment_entry: 'openclaw',
-      ...(source === 'openclaw-first-touch' ? { acquisition_source: 'openclaw' as const } : {}),
+      ...(source === 'openclaw-first-touch' ? { reported_acquisition_source: 'openclaw' as const } : {}),
       visitor_id: Array.from(hash, b => b.toString(16).padStart(2, '0')).join(''),
       quote_id: identity.quoteId,
     }
