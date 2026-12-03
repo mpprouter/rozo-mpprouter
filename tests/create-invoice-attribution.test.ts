@@ -9,6 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
+import { handleQuoteInvoice } from '../src/routes/pay-invoice-admin'
 import {
   buildOrderAttribution,
   clientFromUserAgent,
@@ -473,5 +474,66 @@ describe('create-invoice — metadata.attribution', () => {
     expect(createdIntent).toBeNull()
     // No write of any kind reached upstream (no create, no metadata patch).
     expect(nonGetCalls.filter((c) => c.includes('payment-api'))).toEqual([])
+  })
+})
+
+describe('OpenClaw explicit quote to create analytics', () => {
+  const quoteRequest = async (attribution: unknown) => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const resp = await handleQuoteInvoice(new Request('https://mpp.test/quote-invoice', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ payment_id: PAYMENT_ID, attribution }),
+    }), makeEnv())
+    const event = log.mock.calls.map(([value]) => value).find(value =>
+      typeof value === 'string' && value.includes('openclaw_quote_accepted_v1'))
+    log.mockRestore()
+    expect(resp.status).toBe(200)
+    return { quote: await resp.json() as any, event: event ? JSON.parse(event) : null }
+  }
+
+  it.each(['openclaw', 'openclaw-first-touch'])('matches accepted %s quote to written order, without raw credentials', async (utm_source) => {
+    const attribution = { utm_source, install_id: INSTALL_ID, account_hash: 'not-a-hash', private_key: 'not-for-logs' }
+    const { quote, event } = await quoteRequest(attribution)
+    expect(event).toEqual({
+      event: 'openclaw_quote_accepted_v1', payment_entry: 'openclaw',
+      ...(utm_source === 'openclaw-first-touch' ? { acquisition_source: 'openclaw' } : {}),
+      visitor_id: expect.stringMatching(/^[0-9a-f]{64}$/), quote_id: quote.quoteId,
+    })
+    expect(JSON.stringify(event)).not.toContain(INSTALL_ID)
+    expect(JSON.stringify(event)).not.toContain('not-for-logs')
+    expect(JSON.stringify(event)).not.toContain(PAYMENT_ID)
+    const { status } = await createInvoice({ payment_id: PAYMENT_ID, source: EVM_SOURCE,
+      quoteReceipt: quote.quoteReceipt, attribution })
+    expect(status).toBe(200)
+    const { event: _event, ...expected } = event
+    expect(createdIntent.metadata.openclaw_analytics).toEqual(expected)
+    expect(createdIntent.metadata.attribution.utm_source).toBe(utm_source)
+  })
+
+  it.each([{ utm_source: 'openclaw' }, { client: 'rozo-checkout-skill/1' },
+    { utm_source: 'openclaw', install_id: 'invalid' }])('ignores missing opt-in or invalid identity', async attribution => {
+    const { quote, event } = await quoteRequest(attribution)
+    expect(event).toBeNull()
+    const { status } = await createInvoice({ payment_id: PAYMENT_ID, source: EVM_SOURCE,
+      quoteReceipt: quote.quoteReceipt, attribution })
+    expect(status).toBe(200)
+    expect(createdIntent.metadata.openclaw_analytics).toBeUndefined()
+  })
+
+  it('does not attach quote analytics without a verified receipt', async () => {
+    const attribution = { utm_source: 'openclaw', install_id: INSTALL_ID }
+    const { status } = await createInvoice({ payment_id: PAYMENT_ID, source: EVM_SOURCE, attribution })
+    expect(status).toBe(200)
+    expect(createdIntent.metadata.openclaw_analytics).toBeUndefined()
+  })
+
+  it('does not treat a different installation as the same quote visitor', async () => {
+    const { quote, event } = await quoteRequest({ utm_source: 'openclaw', install_id: INSTALL_ID })
+    const { status } = await createInvoice({ payment_id: PAYMENT_ID, source: EVM_SOURCE,
+      quoteReceipt: quote.quoteReceipt, attribution: {
+        utm_source: 'openclaw', install_id: '9f2b8c1e-9a4d-4b7e-8c21-0d5e6f7a8b9c',
+      } })
+    expect(status).toBe(200)
+    expect(createdIntent.metadata.openclaw_analytics.visitor_id).not.toBe(event.visitor_id)
   })
 })
