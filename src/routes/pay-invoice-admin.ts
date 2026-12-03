@@ -17,6 +17,7 @@ import {
   withBetaSources,
 } from './native-sources'
 import { createQuoteReceipt, quoteIdentity } from './quote-receipt'
+import { recordOpenClawAcceptedQuote } from './openclaw-attribution'
 import { resolveStripeInvoice, StripeResolveError } from './invoice-provider'
 import { invoiceResolveRateLimit } from './invoice-details'
 import {
@@ -1039,6 +1040,7 @@ export async function handleQuoteInvoice(request: Request, env: Env): Promise<Re
     Math.floor(Date.now() / 1000),
     { ...pricingFields, client: null, channel: channel?.id ?? null },
   )
+  await recordOpenClawAcceptedQuote((parsed as Record<string, unknown> | null)?.attribution, quoteReceipt, merchant)
   // Display fields, so a client can render the full invoice card from the quote
   // alone — before any order exists. `merchant` and `linkId` already reach the
   // caller via the `...quote` spread; `title` and `currency` are added here so

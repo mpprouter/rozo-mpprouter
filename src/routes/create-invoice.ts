@@ -56,6 +56,7 @@ import {
   custodyQuoteExpiredUnfunded,
 } from './relink-guard'
 import { verifyQuoteReceipt, type QuoteReceiptPayload } from './quote-receipt'
+import { isOpenRouterQuote, openClawQuoteAttribution } from './openclaw-attribution'
 import {
   ALL_NATIVE_SOURCES,
   BTC_DECIMALS,
@@ -3007,6 +3008,12 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
   // Native coins (ETH/BNB/POL/SOL) settle exactOut like Lightning: the merchant
   // receives exactly callerPays in Base USDC and rozo-intents-api quotes the
   // coin amount (locked price + buffer).
+  // Reporting only: no receipt/auth/pricing logic is altered. Existing/reused
+  // orders return earlier, so their first recorded attribution is immutable.
+  const openClawAnalytics = receipt && typeof receiptRaw === 'string' &&
+      testInvoiceCents === null && isOpenRouterQuote(merchantName)
+    ? await openClawQuoteAttribution(attributionRaw, receiptRaw) : null
+  const openClawMetadata = openClawAnalytics ? { openclaw_analytics: openClawAnalytics } : {}
   const intentsBody = isLightning || nativeSource
     ? {
         appId: OPENROUTER_APP_ID,
@@ -3040,6 +3047,7 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
           coinbasePaymentLinkId: linkId,
           ...provenance,
           ...orderAttribution,
+          ...openClawMetadata,
           ...priced,
           ...(merchantLinkExpiresAt ? { merchant_link_expires_at: merchantLinkExpiresAt } : {}),
           // Read back on reuse (refundAddressReuseBlock); upstream strips the
@@ -3082,6 +3090,7 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
           coinbasePaymentLinkId: linkId,
           ...provenance,
           ...orderAttribution,
+          ...openClawMetadata,
           ...priced,
           // Lets downstream analytics (GMV) drop internal test orders.
           ...(testInvoiceCents !== null ? { testMode: true } : {}),
