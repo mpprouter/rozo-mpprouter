@@ -165,12 +165,17 @@ AC_CREATE_LIMIT_PER_HOUR = "60"
 PROVIDERS_ENDPOINT_ENABLED = "true"
 # Bitrefill invoice payment via create-invoice provider "bitrefill".
 BITREFILL_ENABLED = "true"
-# Netflix gift-card founder-only live pilot (docs/gift-cards-pilot.md). OFF.
-# Enabling needs GIFT_PILOT_LIVE_ENABLED = "true" plus every name listed in
-# that doc (limits GIFT_PILOT_MAX_FACE_USD / GIFT_PILOT_MAX_ORDERS have no code
-# default and are deliberately not set here). Kill switch for new orders:
-# GIFT_NEW_ORDERS_PAUSED = "true". Rollback: set GIFT_PILOT_LIVE_ENABLED = "false".
-GIFT_PILOT_LIVE_ENABLED = "false"
+# Netflix gift-card founder-only live pilot (docs/gift-cards-pilot.md). ON
+# since 2026-12-03 for allowlisted wallets only (GIFT_PILOT_WALLETS is a
+# secret: an empty list keeps existing orders working and blocks new ones).
+# Kill switch for new orders: GIFT_NEW_ORDERS_PAUSED = "true".
+# Rollback: set GIFT_PILOT_LIVE_ENABLED = "false" and deploy.
+GIFT_PILOT_LIVE_ENABLED = "true"
+GIFT_PILOT_MAX_FACE_USD = "30"
+GIFT_PILOT_MAX_ORDERS = "3"
+GIFT_CLAIM_ORIGIN = "https://gift.rozo.ai"
+GIFT_PILOT_AUTHORITY_ORIGIN = "https://rozo.ai"
+GIFT_BITREFILL_PRODUCTS_JSON = '[{"brand":"NETFLIX","billing_country":"US","face_currency":"USD","product_id":"netflix-usa"}]'
 GIFT_PILOT_FEE_BPS = "0"
 GIFT_PILOT_PAYMENT_ORIGIN = "https://apiserver.mpprouter.dev"
 # Tiered Base USDC funder wallets (src/funder-address.ts, rules in
