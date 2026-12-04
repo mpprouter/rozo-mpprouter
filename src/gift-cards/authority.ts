@@ -33,13 +33,16 @@ export function createGiftAuthorityClient(origin: string, key: string, transport
     async fetch(input: RequestInfo | URL, init?: RequestInit) {
       try {
         const req = new Request(input, init), url = new URL(req.url)
-        const commit = url.href === 'https://gift-session-authority.internal/commit'
+        // commit-claim: the Passkey-mode consent, which also carries the
+        // digest of the claim key the session stored at login.
+        const claimCommit = url.href === 'https://gift-session-authority.internal/commit-claim'
+        const commit = claimCommit || url.href === 'https://gift-session-authority.internal/commit'
         if ((!commit && url.href !== 'https://gift-session-authority.internal/check') || req.method !== 'POST')
           return Response.json({ active: false }, { status: 404 })
         const raw = await req.text()
         if (raw.length > 512) return Response.json({ active: false }, { status: 400 })
         const ref = JSON.parse(raw)
-        const fields = commit ? ['sid', 'wallet_hash', 'generation', 'consent', 'fingerprint'] : ['sid', 'wallet_hash', 'generation']
+        const fields = claimCommit ? ['sid', 'wallet_hash', 'generation', 'consent', 'fingerprint', 'claim_key_digest'] : commit ? ['sid', 'wallet_hash', 'generation', 'consent', 'fingerprint'] : ['sid', 'wallet_hash', 'generation']
         if (!ref || Object.keys(ref).length !== fields.length || !fields.every(k => typeof ref[k] === 'string' && /^[a-f0-9]{64}$/.test(ref[k])))
           return Response.json({ active: false }, { status: 400 })
         const stamp = String(Math.floor(Date.now() / 1000))

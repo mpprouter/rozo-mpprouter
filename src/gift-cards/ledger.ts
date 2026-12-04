@@ -5,6 +5,10 @@ import { parseUsdcAtomic, formatUsdcAtomic, computeServiceFeeAtomic } from '../r
 import { BITREFILL_FEE_BPS, bitrefillReceiverRefusal } from '../routes/bitrefill-binding'
 import { BitrefillInvoiceDataError, type BitrefillProductSelection } from './bitrefill-procure'
 import { PILOT_METHODS, STELLAR_USDC_ASSET, createPilotSupplier, pilotConfig, toScaled7, fromScaled7, type PilotDeposit, type PilotInvoice, type PilotPayment, type PilotSupplier } from './pilot'
+import {
+  PASSKEY_CHANNEL_WINDOW_MS, PASSKEY_PROVEN_ORDER_LIMIT, PASSKEY_SOURCE_LIMIT, PASSKEY_SOURCE_WINDOW_MS, PASSKEY_UNPROVEN_GLOBAL_LIMIT, PASSKEY_UNPROVEN_ORDER_LIMIT,
+  claimKeyDigest, claimKeyId, issueClaimChallenge, openClaimChallenge, parseClaimAssertion, passkeyClaimConfig, passkeyNewOrdersEnabled, validClaimKey, verifyClaimSignature, type ClaimKey,
+} from './passkey-claim'
 
 const PREFIX = '/v1/gift-cards'
 type GiftMode='simulation'|'readonly-catalog'|'pilot'
@@ -85,7 +89,7 @@ type Invoice={invoice_id:string,line_id:string,chain_id:string,token_address:str
 type WalletInstructions={network:string,asset_id:string,beneficiary:string,memo:string,amount_atoms:string,network_fee:string,network_fee_asset:string}
 type Payment={wallet_instructions?:WalletInstructions,payment_id:string,payment_url:string,expires_at:string,chain_id:string,token_symbol:string,total:string,deposit?:PilotDeposit}
 type Pricing={supplier_price:string,fee:string,total:string}
-type Order={pilot?:true,created?:number,pricing?:Pricing,selection?:BitrefillProductSelection,supplier_ref?:string,payout_tx?:string,payout_time?:{at:number,upper_bound:boolean},supplier_window_uncertain?:boolean,paymentAttempted?:boolean,paymentAttemptedAt?:number,polled?:number,paidReceipt?:{amount:string,currency:string},invoiceAttempted?:boolean,case_reason?:string,reconcile_stage?:'settling'|'delivery'|'payout'|'payment_open',claim_receipt_hash?:string,claim_acknowledged?:boolean,funding_verified?:boolean,settlementAttempted?:boolean,fundingSubmission?:'public'|'wallet',pay_token?:string,order_id:string,owner:string,q:Quote,method:Method,pair:Pair,state:string,invoice?:Invoice,payment?:Payment,delivery?:{iv:number[],cipher:number[]},claim_until?:number,changed:number}
+type Order={pilot?:true,created?:number,pricing?:Pricing,selection?:BitrefillProductSelection,supplier_ref?:string,payout_tx?:string,payout_time?:{at:number,upper_bound:boolean},supplier_window_uncertain?:boolean,paymentAttempted?:boolean,paymentAttemptedAt?:number,polled?:number,paidReceipt?:{amount:string,currency:string},invoiceAttempted?:boolean,case_reason?:string,reconcile_stage?:'settling'|'delivery'|'payout'|'payment_open',claim_receipt_hash?:string,claim_acknowledged?:boolean,claim_mode?:'passkey',claim_keys?:ClaimKey[],passkey_ack_hash?:string,funding_verified?:boolean,settlementAttempted?:boolean,fundingSubmission?:'public'|'wallet',pay_token?:string,order_id:string,owner:string,q:Quote,method:Method,pair:Pair,state:string,invoice?:Invoice,payment?:Payment,delivery?:{iv:number[],cipher:number[]},claim_until?:number,changed:number}
 type WalletSnapshot={network:string,brand:string,billing_country:string,face_currency:string,face_amount:string,network_fee:string,network_fee_asset:string,amount_atoms:string,asset_id:string,snapshot_id:string,simulation:boolean,chain_id:string,token_symbol:string,amount:string,fee:string,total:string,beneficiary:string,memo:string,expires_at:string,payment_id:string}
 type WalletRequest={request_id:string,owner:string,wallet:string,generation:string,order_id:string,snapshot:WalletSnapshot,used:boolean}
 type AdapterRegion={country:string,currency:string,product:string,in_stock:boolean,face_amounts:string[],lowest_price:string}
@@ -99,7 +103,7 @@ const paymentView=(o:Order)=>!o.payment?{}:!o.pilot?{payment_url:o.payment.payme
 // Pilot: "paid to supplier" (Intents payout seen) is not "supplier delivered";
 // only ready/claimed mean Bitrefill delivered the card.
 const supplierView=(o:Order)=>o.pilot?{paid_to_supplier:!!o.payout_tx,supplier_delivered:o.state==='ready'||o.state==='claimed'}:{}
-const orderView=(o:Order,origin?:string,claimSession?:string)=>({order_id:o.order_id,state:o.state,funding_verified:o.funding_verified===true,...supplierView(o),...o.case_reason&&{case_reason:o.case_reason},...claimSession===o.pair.claim_session&&{quote_id:o.q.quote_id,claim_ack_pending:o.state==='claimed'&&!!o.delivery&&!!o.claim_until&&o.claim_until>now()},wallet_available:o.state==='awaiting_payment'&&!o.fundingSubmission&&o.method.chain_id==='stellar'&&o.method.token_symbol==='USDC'&&(!o.pilot||!!o.payment?.wallet_instructions&&Date.parse(o.payment.expires_at)>now()), ...paymentView(o), ...(o.state==='ready'||(o.state==='claimed'&&!!o.delivery&&!!o.claim_until&&o.claim_until>now()))&&origin&&{claim_url:origin+'/claim/'+o.order_id}})
+const orderView=(o:Order,origin?:string,claimSession?:string)=>({order_id:o.order_id,state:o.state,funding_verified:o.funding_verified===true,...supplierView(o),...o.case_reason&&{case_reason:o.case_reason},...claimSession===o.pair.claim_session&&{quote_id:o.q.quote_id,claim_ack_pending:o.state==='claimed'&&!!o.delivery&&!!o.claim_until&&o.claim_until>now()},wallet_available:o.state==='awaiting_payment'&&!o.fundingSubmission&&o.method.chain_id==='stellar'&&o.method.token_symbol==='USDC'&&(!o.pilot||!!o.payment?.wallet_instructions&&Date.parse(o.payment.expires_at)>now()), ...paymentView(o), ...(o.state==='ready'||(o.state==='claimed'&&!!o.delivery&&!!o.claim_until&&o.claim_until>now()))&&origin&&{claim_url:origin+(o.claim_mode==='passkey'?'/claim-pk/':'/claim/')+o.order_id}})
 const money=(o:Order)=>{
   const p=o.pricing??(o.q.supplier_price&&o.q.fee&&o.q.total?{supplier_price:o.q.supplier_price,fee:o.q.fee,total:o.q.total}:undefined)
   return p?{supplier_price:p.supplier_price,fee:p.fee,total:p.total}:{}
@@ -159,11 +163,11 @@ export async function giftRoute(req:Request,env:GiftEnv):Promise<Response> {
     if (body.length>8192) return err('BODY_TOO_LARGE',413)
   }
   const route=new URL(req.url).pathname.slice(PREFIX.length)
-  if(route==='/operator/resolve'){
+  if(route==='/operator/resolve'||route==='/operator/passkey-claim-status'){
     // Operator-only: separate issuer and key; never a buyer, claim or wallet token.
     const op=await authenticateOperator(req,body,env,mode)
     if(!op)return err('NOT_FOUND',404)
-    return env.GIFT_CARDS.get(env.GIFT_CARDS.idFromName(ledgerName(mode))).fetch(new Request('https://gift.internal/operator/resolve',{method:'POST',headers:{'content-type':'application/json','x-operator-id':op.id,'x-jti':op.jti,'x-exp':String(op.exp)},body}))
+    return env.GIFT_CARDS.get(env.GIFT_CARDS.idFromName(ledgerName(mode))).fetch(new Request('https://gift.internal'+route,{method:'POST',headers:{'content-type':'application/json','x-operator-id':op.id,'x-jti':op.jti,'x-exp':String(op.exp)},body}))
   }
   const publicPay=(mode==='simulation'&&['GET','POST'].includes(req.method)||mode==='pilot'&&req.method==='GET')&&/^\/pay\/[a-f0-9-]{36}$/.test(route)
   if(publicPay&&new URL(req.url).origin!==(mode==='pilot'?pilotConfig(env)?.paymentOrigin:env.GIFT_SIM_PAYMENT_ORIGIN))return err('NOT_FOUND',404)
@@ -172,7 +176,9 @@ export async function giftRoute(req:Request,env:GiftEnv):Promise<Response> {
   const buyer=await authenticate(req,body,env,mode)
   if (!publicPay&&!buyer) return err('NOT_FOUND',404)
   const h=new Headers({'content-type':'application/json'})
-  if(buyer){h.set('x-owner',buyer.sub);h.set('x-wallet',buyer.wallet);h.set('x-claim',String(buyer.claim));h.set('x-wallet-actor',String(buyer.walletActor));h.set('x-jti',buyer.jti);h.set('x-exp',String(buyer.exp))}
+  if(buyer){h.set('x-owner',buyer.sub);h.set('x-wallet',buyer.wallet);h.set('x-claim',String(buyer.claim));h.set('x-wallet-actor',String(buyer.walletActor));h.set('x-jti',buyer.jti);h.set('x-exp',String(buyer.exp))
+    if(buyer.claimPasskey)h.set('x-claim-passkey','true')
+    if(buyer.claimCapability)h.set('x-claim-capability','passkey-v1')}
   h.set('accept',req.headers.get('accept')??'')
   h.set('x-origin',req.headers.get('origin')??'')
   h.set('idempotency-key',req.headers.get('idempotency-key')??'')
@@ -525,6 +531,8 @@ export class GiftCardLedger {
     if(this.env.GIFT_NEW_ORDERS_PAUSED==='true')return err('ENTRY_PAUSED',503)
     if(Date.parse(q.expires_at)<=now())return err('QUOTE_EXPIRED')
     if(typeof b.pairing_id!=='string')return err('INVALID_PAIR',403)
+    // A quote already used for a Passkey-mode order never enters the legacy flow.
+    if(await this.passkeyQuoteOrder(q.quote_id))return err('INVALID_PAIR',403)
     const pkey='pair:'+b.pairing_id
     const challenge=action==='approve'?b.challenge_hash:typeof b.challenge==='string'?await hash(b.challenge):null
     const csrf=typeof b.csrf==='string'?await hash(b.csrf):null
@@ -622,6 +630,9 @@ export class GiftCardLedger {
         await tx.put(idem,priorConfirmation)
         return {oid:priorConfirmation.oid,created:false}
       }
+      // One quote never yields orders of both claim modes.
+      const quoteOrder=await tx.get<string>('quote-order:'+q.quote_id)
+      if(quoteOrder&&(await tx.get<Order>('o:'+quoteOrder))?.claim_mode==='passkey')return null
       const c=await tx.get<Confirmation>(cid)
       if(await tx.get('latest:'+owner)!==q.quote_id||(!q.authority&&(!activeBinding(active,this.env)||q.generation!==active.generation))||!c||c.pair.generation!==q.generation||c.pair.claim_session!==session||c.used||c.owner!==owner||c.quote!==q.quote_id||c.version!==q.version||c.expires<=now()||Date.parse(q.expires_at)<=now()||c.method.chain_id!==b.chain_id||c.method.token_symbol!==b.token_symbol)return null
       if(await this.slotFull(tx as unknown as DurableObjectStorage))return giftMode(this.env)==='pilot'?'limit' as const:null
@@ -629,6 +640,7 @@ export class GiftCardLedger {
       const o:Order={...pilot&&{pilot:true},order_id:id(),owner,q,method:c.method,pair:c.pair,state:'opening',created:now(),changed:now()}
       const ownerOrders=[...(await tx.get<string[]>('owner-orders:'+owner)??[]),o.order_id]
       await tx.put({[idem]:{fp,oid:o.order_id},[confirmedIndex]:{fp,oid:o.order_id},[cid]:{...c,used:true},['o:'+o.order_id]:o,['claim-latest-order:'+session]:o.order_id,['owner-orders:'+owner]:ownerOrders,
+        ...!quoteOrder&&{['quote-order:'+q.quote_id]:o.order_id},
         ...pilot?{'pilot-slots':[...(await tx.get<string[]>('pilot-slots')??[]),o.order_id],'pilot-orders':[...(await tx.get<string[]>('pilot-orders')??[]),o.order_id]}:{pilot:o.order_id}} as Record<string,unknown>)
       if((await tx.getAlarm())===null)await tx.setAlarm(now()+60000)
       return {oid:o.order_id,created:true}
@@ -710,6 +722,286 @@ export class GiftCardLedger {
       }
     }
     return json(orderView((await this.store.get<Order>('o:'+o.order_id))!,this.env.GIFT_CLAIM_ORIGIN,session))
+  }
+  // ── Passkey claim mode (default off, see passkey-claim.ts) ─────────────────
+  /** True when this quote already produced a Passkey-mode order. */
+  private async passkeyQuoteOrder(qid:string){
+    const oid=await this.store.get<string>('quote-order:'+qid)
+    return !!oid&&(await this.store.get<Order>('o:'+oid))?.claim_mode==='passkey'
+  }
+  /**
+   * In-chat confirmation (buyer identity). Recovery first: an existing
+   * confirmation for this buyer and quote is returned (with its order, if
+   * any) without expiry, latest, pause or quote-order checks, since it
+   * creates nothing. A different payment method is a conflict.
+   */
+  private async confirmChat(owner:string,qid:string,b:Record<string,unknown>){
+    const fields=['version','billing_country','face_currency','face_amount','chain_id','token_symbol']
+    if(Object.keys(b).length!==fields.length||!fields.every(k=>typeof b[k]==='string'))return err('INVALID_CONFIRMATION',400)
+    const q=await this.getQuote(qid,owner)
+    if(!q)return err('NOT_FOUND',404)
+    if(!quoteMatches(q,b))return err('CONFIRMATION_REQUIRED',403)
+    const ckey='chat-confirmation:'+owner+':'+qid
+    type Rec={confirmation:string,method:Method}
+    const recover=async(rec:Rec)=>{
+      if(rec.method.chain_id!==b.chain_id||rec.method.token_symbol!==b.token_symbol)return err('CONFIRMATION_METHOD_CONFLICT')
+      const idx=await this.store.get<{fp:string,oid:string}>('confirmation-order:'+owner+':'+rec.confirmation)
+      const o=idx?await this.store.get<Order>('o:'+idx.oid):null
+      return json({confirmation:rec.confirmation,...o&&o.owner===owner&&o.claim_mode==='passkey'&&{order_id:o.order_id}})
+    }
+    const prior=await this.store.get<Rec>(ckey)
+    if(prior)return recover(prior)
+    if(!methodMatches(q,b))return err('CONFIRMATION_REQUIRED',403)
+    if(this.env.GIFT_NEW_ORDERS_PAUSED==='true')return err('ENTRY_PAUSED',503)
+    if(Date.parse(q.expires_at)<=now())return err('QUOTE_EXPIRED')
+    if(!q.authority||!validAuthority(q.authority)||q.authority.generation!==q.generation||!await this.authorizedBinding(owner))return err('NOT_FOUND',404)
+    const result=await this.store.transaction(async tx=>{
+      const again=await tx.get<Rec>(ckey)
+      if(again)return {recover:again}
+      const active=await tx.get<Binding>('wallet:'+owner)
+      if(await tx.get('latest:'+owner)!==q.quote_id||!activeBinding(active,this.env)||active.generation!==q.generation||Date.parse(q.expires_at)<=now()||
+        this.env.GIFT_NEW_ORDERS_PAUSED==='true'||!this.quoteWalletAllowed(q,active))return null
+      // A quote already ordered by either flow is never confirmed again.
+      if(await tx.get('quote-order:'+q.quote_id))return 'used' as const
+      const rec:Rec={confirmation:id(),method:{chain_id:b.chain_id as string,token_symbol:b.token_symbol as string}}
+      await tx.put(ckey,rec)
+      return {created:rec}
+    })
+    if(result==='used')return err('QUOTE_ALREADY_ORDERED')
+    if(!result)return err('CONFIRMATION_REQUIRED',403)
+    if('recover' in result&&result.recover)return recover(result.recover)
+    return 'created' in result&&result.created?json({confirmation:result.created.confirmation}):err('CONFIRMATION_REQUIRED',403)
+  }
+  /** Existing Passkey-mode order for this idempotency key or confirmation, or undefined. */
+  private async recoverChatOrder(owner:string,idem:string,confirmedIndex:string,fp:string):Promise<Response|undefined>{
+    const byKey=await this.store.get<{fp:string,oid:string}>(idem),byConf=await this.store.get<{fp:string,oid:string}>(confirmedIndex)
+    const hit=byKey??byConf
+    if(!hit)return undefined
+    const o=await this.store.get<Order>('o:'+hit.oid)
+    if(hit.fp!==fp||!o||o.owner!==owner||o.claim_mode!=='passkey'||(byKey&&byConf&&byKey.oid!==byConf.oid))return err('IDEMPOTENCY_CONFLICT')
+    if(!byKey){
+      const saved=await this.store.transaction(async tx=>{
+        const old=await tx.get<{fp:string,oid:string}>(idem)
+        if(old&&(old.fp!==fp||old.oid!==o.order_id))return false
+        await tx.put(idem,hit);return true
+      })
+      if(!saved)return err('IDEMPOTENCY_CONFLICT')
+    }
+    return json(orderView(o,this.env.GIFT_CLAIM_ORIGIN))
+  }
+  private async commitAuthorityClaim(ref:AuthorityRef,consent:string,fingerprint:string,claimKey:ClaimKey):Promise<'granted'|'denied'|'unknown'>{
+    const authority=this.authority()
+    if(!authority)return 'unknown'
+    try{
+      const r=await authority.fetch('https://gift-session-authority.internal/commit-claim',{
+        method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...ref,consent,fingerprint,claim_key_digest:await claimKeyDigest(claimKey)}),redirect:'error',signal:AbortSignal.timeout(5000),
+      })
+      if(!r.ok)return 'unknown'
+      const result=await r.json() as {authorized?:boolean}
+      return result.authorized===true?'granted':result.authorized===false?'denied':'unknown'
+    }catch{return 'unknown'}
+  }
+  /**
+   * Order creation from the chat card (buyer identity, pilot only). Separate
+   * from create(): never reads or writes pair, claim session or claim
+   * binding keys. Recovery first; then, before any outbound call, the Agent
+   * capability claim, this Router's claim switch and a trusted claim key;
+   * then the Landing claim-verify probe; then the existing stock, consent
+   * and capacity steps. The order is claim_mode "passkey" with immutable
+   * claim_keys.
+   */
+  private async createFromChat(owner:string,key:string,b:Record<string,unknown>,capability:boolean){
+    const base=['quote_id','confirmation','version','billing_country','face_currency','face_amount','chain_id','token_symbol']
+    if(!uuid.test(key)||!base.every(k=>typeof b[k]==='string')||Object.keys(b).some(k=>!base.includes(k)&&k!=='claim_key'))return err('INVALID_ORDER',400)
+    const q=await this.getQuote(b.quote_id as string,owner)
+    if(!q)return err('NOT_FOUND',404)
+    if(!quoteMatches(q,b)||!methodMatches(q,b))return err('CONFIRMATION_REQUIRED',403)
+    const fp=await hash(JSON.stringify(['chat-v1',q.quote_id,b.version,b.confirmation,b.chain_id,b.token_symbol]))
+    const idem='oi:'+owner+':'+key,confirmedIndex='confirmation-order:'+owner+':'+b.confirmation,ckey='chat-confirmation:'+owner+':'+q.quote_id
+    const origin=this.env.GIFT_CLAIM_ORIGIN
+    const recovered=await this.recoverChatOrder(owner,idem,confirmedIndex,fp)
+    if(recovered)return recovered
+    // Claim capability is checked before anything is reserved or called.
+    if(!capability||!passkeyClaimConfig(this.env))return err('PASSKEY_CLAIM_UNAVAILABLE')
+    if(!validClaimKey(b.claim_key))return err('PASSKEY_RELOGIN_REQUIRED')
+    const claimKey:ClaimKey={key_id:b.claim_key.key_id,public_key:b.claim_key.public_key}
+    if(!q.authority||!validAuthority(q.authority)||q.authority.generation!==q.generation)return err('NOT_FOUND',404)
+    const chatConfirmed=(c:{confirmation:string,method:Method}|undefined)=>!!c&&c.confirmation===b.confirmation&&c.method.chain_id===b.chain_id&&c.method.token_symbol===b.token_symbol
+    const local=await this.store.transaction(async tx=>{
+      const ok=this.env.GIFT_NEW_ORDERS_PAUSED!=='true'&&Date.parse(q.expires_at)>now()&&!await tx.get(idem)&&await tx.get('latest:'+owner)===q.quote_id&&
+        chatConfirmed(await tx.get(ckey))&&!await tx.get('quote-order:'+q.quote_id)
+      if(!ok)return false
+      return await this.slotFull(tx as unknown as DurableObjectStorage)?'limit' as const:true
+    })
+    if(local==='limit')return err('PILOT_ORDER_LIMIT_REACHED')
+    if(!local)return await this.recoverChatOrder(owner,idem,confirmedIndex,fp)??err('CONFIRMATION_OR_CAPACITY_CONFLICT')
+    const claimCfg=passkeyClaimConfig(this.env)
+    if(!claimCfg||!await claimCfg.probe())return err('PASSKEY_CLAIM_UNAVAILABLE')
+    const r=this.catalogRegions().find(r=>r[0]===q.billing_country)
+    if(!r)return err('QUOTE_UNAVAILABLE')
+    try{if(!stockAllows(await this.live(r),q.face_amount))return err('STOCK_UNAVAILABLE')}catch{return err('QUOTE_UNAVAILABLE')}
+    const grant=await this.commitAuthorityClaim(q.authority,await hash(owner+'\0chat-v1\0'+b.confirmation),fp,claimKey)
+    if(grant==='denied')return err('NOT_FOUND',404)
+    if(grant==='unknown')return err('AUTHORITY_OUTCOME_UNKNOWN',503)
+    const outcome=await this.store.transaction(async tx=>{
+      const active=await tx.get<Binding>('wallet:'+owner)
+      if(this.env.GIFT_NEW_ORDERS_PAUSED==='true'||Date.parse(q.expires_at)<=now()||!this.quoteWalletAllowed(q,active)||!this.pilotCapOk(q))return null
+      if(!passkeyClaimConfig(this.env)||!passkeyNewOrdersEnabled(this.env))return 'unavailable' as const
+      if(await tx.get(idem)||await tx.get(confirmedIndex)||await tx.get('quote-order:'+q.quote_id))return null
+      if(await tx.get('latest:'+owner)!==q.quote_id||!chatConfirmed(await tx.get(ckey)))return null
+      if(await this.slotFull(tx as unknown as DurableObjectStorage))return 'limit' as const
+      const pair:Pair={quote:q.quote_id,owner,claim_session:'',challenge_hash:'',claim_hash:'',csrf_hash:'',expires:0,approved:false,confirmed:false}
+      const o:Order={pilot:true,order_id:id(),owner,q,method:{chain_id:b.chain_id as string,token_symbol:b.token_symbol as string},pair,claim_mode:'passkey',claim_keys:[claimKey],state:'opening',created:now(),changed:now()}
+      await tx.put({[idem]:{fp,oid:o.order_id},[confirmedIndex]:{fp,oid:o.order_id},['quote-order:'+q.quote_id]:o.order_id,['o:'+o.order_id]:o,
+        ['owner-orders:'+owner]:[...(await tx.get<string[]>('owner-orders:'+owner)??[]),o.order_id],
+        'pilot-slots':[...(await tx.get<string[]>('pilot-slots')??[]),o.order_id],'pilot-orders':[...(await tx.get<string[]>('pilot-orders')??[]),o.order_id]})
+      if((await tx.getAlarm())===null)await tx.setAlarm(now()+60000)
+      return o.order_id
+    })
+    if(outcome==='limit')return err('PILOT_ORDER_LIMIT_REACHED')
+    if(outcome==='unavailable')return err('PASSKEY_CLAIM_UNAVAILABLE')
+    if(!outcome)return await this.recoverChatOrder(owner,idem,confirmedIndex,fp)??err('CONFIRMATION_OR_CAPACITY_CONFLICT')
+    const o=(await this.store.get<Order>('o:'+outcome))!
+    const view=async()=>json(orderView((await this.store.get<Order>('o:'+o.order_id))!,origin))
+    try{
+      if(!stockAllows(await this.live(r),q.face_amount)){await this.releaseBeforeInvoice(o,'PRE_INVOICE_STOCK_UNAVAILABLE');return view()}
+      let selection:BitrefillProductSelection
+      try{selection=await this.supplier().selectProduct(r[2],q.face_amount,q.face_currency)}
+      catch{await this.releaseBeforeInvoice(o,'PRE_INVOICE_STOCK_UNAVAILABLE');return view()}
+      const attempt=await this.store.transaction(async tx=>{
+        const current=await tx.get<Order>('o:'+o.order_id),active=await tx.get<Binding>('wallet:'+owner)
+        if(!current||current.state!=='opening'||current.invoiceAttempted||!await this.holdsSlot(tx as unknown as DurableObjectStorage,o.order_id)||this.env.GIFT_NEW_ORDERS_PAUSED==='true'||
+          Date.parse(q.expires_at)<=now()||!this.quoteWalletAllowed(q,active)||!this.pilotCapOk(q))return false
+        await tx.put('o:'+o.order_id,{...current,invoiceAttempted:true,changed:now()})
+        return true
+      })
+      if(!attempt){await this.releaseBeforeInvoice(o,'PRE_INVOICE_QUOTE_OR_WALLET_EXPIRED');return view()}
+      if(Date.parse(q.expires_at)<=now()){await this.cancelAttemptedWithoutCall(o,'QUOTE_EXPIRED_BEFORE_INVOICE');return view()}
+      await this.createPilotInvoice(o,selection)
+    }catch{
+      if(!await this.releaseBeforeInvoice(o,'PRE_INVOICE_CHECK_FAILED')){
+        await this.change(o,'opening','manual_review',{case_reason:'INVOICE_OUTCOME_UNKNOWN'})
+        await this.change(o,'invoice_created','manual_review',{case_reason:'PAYMENT_OPEN_OUTCOME_UNKNOWN'})
+      }
+    }
+    return view()
+  }
+  /** Fixed-window counter; returns whether the bucket was below its limit. */
+  private async bucket(tx:DurableObjectStorage,key:string,windowMs:number,limit:number,commit:boolean){
+    const w=Math.floor(now()/windowMs),cur=await tx.get<{w:number,n:number}>(key)
+    const n=cur?.w===w?cur.n:0
+    if(commit)await tx.put(key,{w,n:n+1})
+    return n<limit
+  }
+  /** Counts a locally failed reveal against its source (never rejects by itself). */
+  private async passkeySourceFailure(source:string){
+    await this.store.transaction(async tx=>{await this.bucket(tx as unknown as DurableObjectStorage,'pk-src:'+source,PASSKEY_SOURCE_WINDOW_MS,PASSKEY_SOURCE_LIMIT,true)})
+  }
+  /**
+   * Challenge, reveal and ack for Passkey-mode orders (rozo-claim-passkey
+   * only). Order of reveal: challenge MAC/expiry/order, local signature check
+   * against the order's claim_keys, then rate limits (proven requests skip
+   * the source limit), then nonce reservation, then Landing claim-verify,
+   * then the atomic reveal.
+   */
+  private async passkeyClaim(oid:string,action:string,b:Record<string,unknown>,source:string){
+    const cfg=passkeyClaimConfig(this.env)
+    if(!cfg)return err('NOT_FOUND',404)
+    if(action==='challenge'){
+      // Stateless: the order is not read, so the answer never reveals whether it exists.
+      if(Object.keys(b).length!==0)return err('NOT_FOUND',404)
+      const c=await issueClaimChallenge(cfg.challengeKey,oid,now())
+      return json({challenge:c.challenge,expires_at:new Date(c.expires).toISOString(),rp_id:'rozo.ai'})
+    }
+    if(action==='ack'){
+      if(Object.keys(b).length!==1||typeof b.ack_token!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(b.ack_token))return err('NOT_FOUND',404)
+      const tokenHash=await hash(b.ack_token)
+      const done=await this.store.transaction(async tx=>{
+        const current=await tx.get<Order>('o:'+oid)
+        if(!current||current.claim_mode!=='passkey'||current.state!=='claimed'||!current.passkey_ack_hash||current.passkey_ack_hash!==tokenHash)return false
+        if(current.claim_acknowledged)return true
+        if(!current.delivery||!current.claim_until||current.claim_until<=now())return false
+        await tx.put('o:'+oid,{...current,delivery:undefined,claim_acknowledged:true,changed:now()})
+        return true
+      })
+      return done?json({acknowledged:true}):err('NOT_FOUND',404)
+    }
+    const fail=async()=>{await this.passkeySourceFailure(source);return err('NOT_FOUND',404)}
+    const a=await parseClaimAssertion(b,cfg.claimOrigin)
+    if(!a)return fail()
+    const ch=await openClaimChallenge(cfg.challengeKey,a.challenge,oid,now())
+    if(!ch)return fail()
+    const o=await this.store.get<Order>('o:'+oid)
+    if(!o||o.claim_mode!=='passkey'||!o.claim_keys?.length)return fail()
+    const keyId=await claimKeyId(a.credentialId)
+    const claimKey=o.claim_keys.find(k=>k.key_id===keyId)
+    // Proven: the order's own claim key signed this exact challenge. A key
+    // listed on the order that fails the local check never reaches Landing.
+    if(claimKey&&!await verifyClaimSignature(claimKey.public_key,a))return fail()
+    const proven=!!claimKey
+    const admitted=await this.store.transaction(async tx=>{
+      const t=tx as unknown as DurableObjectStorage
+      if(proven)return this.bucket(t,'pk-op:'+oid,PASSKEY_CHANNEL_WINDOW_MS,PASSKEY_PROVEN_ORDER_LIMIT,true)
+      const ok=await this.bucket(t,'pk-src:'+source,PASSKEY_SOURCE_WINDOW_MS,PASSKEY_SOURCE_LIMIT,false)&&
+        await this.bucket(t,'pk-ou:'+oid,PASSKEY_CHANNEL_WINDOW_MS,PASSKEY_UNPROVEN_ORDER_LIMIT,false)&&
+        await this.bucket(t,'pk-landing',PASSKEY_CHANNEL_WINDOW_MS,PASSKEY_UNPROVEN_GLOBAL_LIMIT,false)
+      if(!ok)return false
+      for(const [k,w,l] of [['pk-src:'+source,PASSKEY_SOURCE_WINDOW_MS,PASSKEY_SOURCE_LIMIT],['pk-ou:'+oid,PASSKEY_CHANNEL_WINDOW_MS,PASSKEY_UNPROVEN_ORDER_LIMIT],['pk-landing',PASSKEY_CHANNEL_WINDOW_MS,PASSKEY_UNPROVEN_GLOBAL_LIMIT]] as const)
+        await this.bucket(t,k,w,l,true)
+      return true
+    })
+    if(!admitted)return err(proven?'RATE_LIMITED':'PASSKEY_UNPROVEN_RATE_LIMITED',429)
+    const nonceKey='claim-nonce:'+ch.nonce
+    const reserved=await this.store.transaction(async tx=>{
+      if(await tx.get(nonceKey))return false
+      // Expired reservations are removed here; an expired challenge is refused by its own expiry.
+      const all=await tx.get<[string,number][]>('claim-nonce-index')??[],index:[string,number][]=[]
+      for(const [k,exp] of all){if(exp>now())index.push([k,exp]);else await tx.delete(k)}
+      await tx.put({[nonceKey]:{state:'pending',order_id:oid,expires:ch.expires},'claim-nonce-index':[...index,[nonceKey,ch.expires]]})
+      return true
+    })
+    if(!reserved)return err('NOT_FOUND',404)
+    const verified=await cfg.verify(a.raw)
+    if(verified.kind==='unavailable'){
+      // Nothing was decided: release the reservation so a new challenge can retry.
+      await this.store.transaction(async tx=>{const r=await tx.get<{state:string}>(nonceKey);if(r?.state==='pending')await tx.delete(nonceKey)})
+      return err('CLAIM_VERIFY_UNAVAILABLE',503)
+    }
+    const ackToken=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')
+    const ackHash=await hash(ackToken)
+    const outcome=await this.store.transaction(async tx=>{
+      const r=await tx.get<{state:string,order_id:string,expires:number}>(nonceKey)
+      if(!r||r.state!=='pending'||r.order_id!==oid)return null
+      await tx.put(nonceKey,{...r,state:'used'})
+      if(verified.kind!=='ok')return null
+      const current=await tx.get<Order>('o:'+oid)
+      if(!current||current.claim_mode!=='passkey'||await tx.get<string>('owner-wallet:'+current.owner)!==verified.wallet_hash)return null
+      if(!['ready','claimed'].includes(current.state))return {status:{state:current.state,...current.case_reason&&{case_reason:current.case_reason}}}
+      if(!current.delivery||!current.claim_until||current.claim_until<=now()||current.claim_acknowledged)return null
+      const audit=await tx.get<unknown[]>('audit:'+oid)??[]
+      // Each reveal replaces the confirm token: only the latest one can ACK.
+      await tx.put({['o:'+oid]:{...current,state:'claimed',passkey_ack_hash:ackHash,changed:now()},
+        ['audit:'+oid]:[...audit,{at:new Date(now()).toISOString(),credential:verified.credential_hash.slice(0,8),action:'passkey_reveal'}]})
+      return {delivery:current.delivery}
+    })
+    if(!outcome)return err('NOT_FOUND',404)
+    if('status' in outcome)return json(outcome.status)
+    try{
+      const content=await crypto.subtle.decrypt({name:'AES-GCM',iv:new Uint8Array(outcome.delivery.iv),additionalData:new TextEncoder().encode(oid)},await this.contentKey(),new Uint8Array(outcome.delivery.cipher))
+      const d=JSON.parse(new TextDecoder().decode(content)) as {code?:string,pin?:string,url?:string}
+      return json({...typeof d.code==='string'&&{code:d.code},...typeof d.pin==='string'&&{pin:d.pin},...typeof d.url==='string'&&d.url.startsWith('https://')&&{url:d.url},ack_token:ackToken})
+    }catch{return err('NOT_CLAIMABLE')}
+  }
+  /** Operator read-only: Passkey-mode orders that still need their claim path. */
+  private async passkeyClaimStatus(){
+    const ids=await this.store.get<string[]>('pilot-orders')??[]
+    let open=0
+    for(const oid of ids){
+      const o=await this.store.get<Order>('o:'+oid)
+      if(o?.claim_mode!=='passkey')continue
+      if(PILOT_ACTIVE_STATES.has(o.state)||o.state==='expired'||(o.state==='claimed'&&!!o.delivery))open++
+    }
+    return json({passkey_open_orders:open,new_orders_enabled:passkeyNewOrdersEnabled(this.env),claim_enabled:!!passkeyClaimConfig(this.env)})
   }
   // ── Live pilot (direct pay) ────────────────────────────────────────────────
   /** Called once, after the durable invoiceAttempted marker. Never retried:
@@ -1123,7 +1415,7 @@ export class GiftCardLedger {
     })
   }
   private async reveal(o:Order,b:Record<string,unknown>,origin:string,ack=false){
-    if(!this.env.GIFT_CLAIM_ORIGIN||origin!==this.env.GIFT_CLAIM_ORIGIN||typeof b.claim_secret!=='string'||typeof b.csrf!=='string'||typeof b.receipt_id!=='string'||!uuid.test(b.receipt_id)||await hash(b.claim_secret)!==o.pair.claim_hash||await hash(b.csrf)!==o.pair.csrf_hash)return err('NOT_FOUND',404)
+    if(o.claim_mode==='passkey'||!this.env.GIFT_CLAIM_ORIGIN||origin!==this.env.GIFT_CLAIM_ORIGIN||typeof b.claim_secret!=='string'||typeof b.csrf!=='string'||typeof b.receipt_id!=='string'||!uuid.test(b.receipt_id)||await hash(b.claim_secret)!==o.pair.claim_hash||await hash(b.csrf)!==o.pair.csrf_hash)return err('NOT_FOUND',404)
     const receiptHash=await hash(b.receipt_id)
     try{
       const delivery=await this.store.transaction(async tx=>{
@@ -1228,6 +1520,24 @@ export class GiftCardLedger {
         if(pinned&&pinned!==wallet&&!walletActor)return err('NOT_FOUND',404)
       }
       const operator=req.headers.get('x-operator-id')
+      if(path==='/operator/passkey-claim-status'){
+        if(!operator||owner||req.method!=='POST')return err('NOT_FOUND',404)
+        const jti=req.headers.get('x-jti')??'',exp=Number(req.headers.get('x-exp'))
+        const consumed=await this.store.transaction(async tx=>{
+          if(!jti||!Number.isFinite(exp)||exp<Math.floor(now()/1000)||await tx.get('jti:'+jti))return false
+          await tx.put('jti:'+jti,exp+5);return true
+        })
+        return consumed?this.passkeyClaimStatus():err('NOT_FOUND',404)
+      }
+      // Passkey claim identity: only the three dedicated handlers, never any
+      // legacy claim, order, pairing or buyer path.
+      if(req.headers.get('x-claim-passkey')==='true'){
+        const m=path.match(/^\/claim-passkey\/([a-f0-9-]{36})\/(challenge|reveal|ack)$/)
+        if(mode!=='pilot'||!owner||claim||walletActor||wallet||!m||req.method!=='POST')return err('NOT_FOUND',404)
+        const pb=await req.json().catch(()=>null) as Record<string,unknown>|null
+        if(!pb||typeof pb!=='object'||Array.isArray(pb))return err('NOT_FOUND',404)
+        return this.passkeyClaim(m[1],m[2],pb,owner)
+      }
       if(path==='/operator/resolve'){
         // Only giftRoute sets x-operator-id, after verifying the operator token.
         if(!operator||owner||req.method!=='POST')return err('NOT_FOUND',404)
@@ -1369,7 +1679,7 @@ export class GiftCardLedger {
         // or expired quote, or a buyer no longer eligible (allowlist + session
         // authority), writes no pairing. approve/confirm re-check independently.
         const pq=await this.store.get<Quote>('q:'+start[1])
-        if(!pq||Date.parse(pq.expires_at)<=now()||await this.store.get('latest:'+pq.owner)!==pq.quote_id||!await this.authorizedBinding(pq.owner))return err('NOT_FOUND',404)
+        if(!pq||Date.parse(pq.expires_at)<=now()||await this.store.get('latest:'+pq.owner)!==pq.quote_id||await this.passkeyQuoteOrder(pq.quote_id)||!await this.authorizedBinding(pq.owner))return err('NOT_FOUND',404)
         const pairing_id=id()
         await this.store.put('pair:'+pairing_id,{quote:start[1],owner:'',claim_session:session,challenge_hash:b.challenge_hash,claim_hash:b.claim_hash,csrf_hash:b.csrf_hash,expires:now()+300000,approved:false,confirmed:false})
         return json({pairing_id})
@@ -1402,6 +1712,12 @@ export class GiftCardLedger {
       const key=req.headers.get('idempotency-key')??''
       if(!claim&&path==='/quotes'&&req.method==='POST')return this.quote(owner,key,b)
       if(claim&&path==='/orders'&&req.method==='POST')return this.create(owner,session,key,b)
+      // In-chat confirmation and creation (new-order switch, buyer identity only).
+      if(!claim&&mode==='pilot'&&req.method==='POST'&&passkeyNewOrdersEnabled(this.env)){
+        const chat=path.match(/^\/quotes\/([^/]+)\/confirm-chat$/)
+        if(chat)return this.confirmChat(owner,chat[1],b)
+        if(path==='/orders')return this.createFromChat(owner,key,b,req.headers.get('x-claim-capability')==='passkey-v1')
+      }
       const cancel=path.match(/^\/quotes\/([^/]+)\/cancel$/)
       if(cancel&&req.method==='POST'&&!claim){
         const q=await this.getQuote(cancel[1],owner)
@@ -1425,7 +1741,8 @@ export class GiftCardLedger {
       const match=path.match(/^\/orders\/([^/]+)(?:\/(reveal|ack|retry))?$/)
       if(match){
         let o=await this.store.get<Order>('o:'+match[1])
-        if(!o||o.owner!==owner||(claim&&o.pair.claim_session!==session))return err('NOT_FOUND',404)
+        // The legacy claim identity never reads, reveals or ACKs a Passkey-mode order.
+        if(!o||o.owner!==owner||(claim&&(o.pair.claim_session!==session||o.claim_mode==='passkey')))return err('NOT_FOUND',404)
         // Pilot: authenticated owner reads also drive a bounded, idempotent poll.
         if(!match[2]&&req.method==='GET'&&mode==='pilot')o=await this.pollPilot(o)
         if((match[2]==='reveal'||match[2]==='ack')&&req.method==='POST'&&claim&&o.pair.claim_session===session)return this.reveal(o,b,origin,match[2]==='ack')

@@ -5,6 +5,10 @@ export interface Buyer {
   walletActor: boolean
   jti: string
   exp: number
+  /** rozo-claim-passkey issuer (only while the Passkey claim switch is on). */
+  claimPasskey?: boolean
+  /** rozo-checkout token that carries claim_capability "passkey-v1". */
+  claimCapability?: boolean
 }
 export interface GiftEnv {
   GIFT_CARDS?: DurableObjectNamespace
@@ -35,6 +39,12 @@ export interface GiftEnv {
   GIFT_PILOT_SESSION_AUTHORITY?: Fetcher
   GIFT_OPERATOR_PUBLIC_KEY?: string
   BITREFILL_API_KEY?: string
+  // Passkey claim mode (passkey-claim.ts). Every name is default off.
+  GIFT_PILOT_PASSKEY_NEW_ORDERS?: string
+  GIFT_PILOT_PASSKEY_CLAIM_ENABLED?: string
+  GIFT_PASSKEY_CLAIM_PUBLIC_KEY?: string
+  GIFT_PASSKEY_CHALLENGE_KEY?: string
+  GIFT_PILOT_CLAIM_VERIFY_KEY?: string
 }
 export type GiftAuthMode='simulation'|'readonly-catalog'|'pilot'
 const enc = new TextEncoder()
@@ -53,12 +63,22 @@ export async function authenticate(request: Request, body: string, env: GiftEnv,
     const c = parse(payload)
     const claim = c.iss === 'rozo-claim'
     const walletActor=c.iss==='rozo-wallet'
-    const pub = walletActor ? env.GIFT_WALLET_PUBLIC_KEY : claim ? env.GIFT_CLAIM_PUBLIC_KEY : env.GIFT_BUYER_PUBLIC_KEY
-    if (!pub || (claim && request.headers.get('origin') !== env.GIFT_CLAIM_ORIGIN)) return null
+    // Passkey claim issuer: recognized only in pilot mode with its switch on.
+    const passkey = c.iss === 'rozo-claim-passkey' && mode === 'pilot' && env.GIFT_PILOT_PASSKEY_CLAIM_ENABLED === 'true'
+    const pub = passkey ? env.GIFT_PASSKEY_CLAIM_PUBLIC_KEY : walletActor ? env.GIFT_WALLET_PUBLIC_KEY : claim ? env.GIFT_CLAIM_PUBLIC_KEY : env.GIFT_BUYER_PUBLIC_KEY
+    if (!pub || ((claim || passkey) && request.headers.get('origin') !== env.GIFT_CLAIM_ORIGIN)) return null
     const key = await crypto.subtle.importKey('raw', decode(pub), {name:'Ed25519'}, false, ['verify'])
     if (!await crypto.subtle.verify('Ed25519', key, decode(sig), enc.encode(head + '.' + payload))) return null
     const url = new URL(request.url)
     const now = Math.floor(Date.now()/1000)
+    if (passkey) {
+      if (c.aud !== 'gift-cards' || c.env !== mode || c.method !== request.method || c.path !== url.pathname + url.search ||
+        (c.idempotency_key ?? '') !== (request.headers.get('idempotency-key') ?? '') || c.body_sha256 !== await hash(body) ||
+        !Number.isInteger(c.iat) || !Number.isInteger(c.exp) || c.iat > now + 5 || c.exp < now || c.exp <= c.iat || c.exp - c.iat > 60 ||
+        typeof c.sub !== 'string' || !/^[A-Za-z0-9:_-]{16,128}$/.test(c.sub) || typeof c.jti !== 'string' || !/^[A-Za-z0-9_-]{20,128}$/.test(c.jti) ||
+        c.wallet !== undefined || c.claim_capability !== undefined) return null
+      return {sub:await hash(env.GIFT_OWNER_SALT + '\0' + c.iss + '\0' + c.sub),wallet:'',claim:false,walletActor:false,claimPasskey:true,jti:c.jti,exp:c.exp}
+    }
     if ((!walletActor && !claim && c.iss !== 'rozo-checkout') || c.aud !== 'gift-cards' || c.env !== mode || (mode==='readonly-catalog' && (claim||walletActor)) || c.method !== request.method ||
       c.path !== url.pathname + url.search || (c.idempotency_key ?? '') !== (request.headers.get('idempotency-key') ?? '') || c.body_sha256 !== await hash(body) ||
       !Number.isInteger(c.iat) || !Number.isInteger(c.exp) || c.iat > now + 5 || c.exp < now || c.exp <= c.iat || c.exp - c.iat > 60 ||
@@ -68,7 +88,9 @@ export async function authenticate(request: Request, body: string, env: GiftEnv,
       // that start or advance a NEW purchase, so reads of existing orders keep
       // working after revocation. The ledger also pins owner to wallet.
       (!claim && c.wallet !== undefined && (typeof c.wallet !== 'string' || (mode === 'pilot' ? !/^[a-f0-9]{64}$/.test(c.wallet) : !env.GIFT_PILOT_WALLETS?.split(',').map(x=>x.trim()).includes(c.wallet)))) || (claim && c.wallet !== undefined)) return null
-    return {sub:await hash(env.GIFT_OWNER_SALT + '\0' + c.iss + '\0' + c.sub),wallet:c.wallet??'',claim,walletActor,jti:c.jti,exp:c.exp}
+    const buyer: Buyer = {sub:await hash(env.GIFT_OWNER_SALT + '\0' + c.iss + '\0' + c.sub),wallet:c.wallet??'',claim,walletActor,jti:c.jti,exp:c.exp}
+    if (c.iss === 'rozo-checkout' && c.claim_capability === 'passkey-v1') buyer.claimCapability = true
+    return buyer
   } catch { return null }
 }
 
