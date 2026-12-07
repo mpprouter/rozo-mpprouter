@@ -1,0 +1,169 @@
+# Gift purchase API (v1, dark)
+
+A generic purchase API for approved Bitrefill gift cards on the existing gift
+order ledger (Durable Object `GiftCardLedger`, instance `pilot-ledger-v1`).
+First products: US Netflix (`netflix-usa`) and US Steam (`steam-usa`).
+Status: shipped dark. Nothing is reachable until the flags below are set.
+
+Code: `src/gift-cards/purchase-route.ts` (HTTP), `src/gift-cards/purchase-api.ts`
+(ledger side), `src/gift-cards/delegations.ts`, `src/gift-cards/purchase-config.ts`,
+`src/gift-cards/managed-invoice.ts`. OpenAPI: `/openapi.json` (tag
+"Gift purchase"). Tests: `tests/gift-purchase-api.test.ts`.
+
+## Money path (new orders, `settlement: "funder"`)
+
+1. The buyer pays a Rozo Intents exactOut order under `merchant_openrouter`,
+   orderId `bitrefill_<invoiceId>`, from the source chain and token of the
+   quote. Payment instructions come only from that Intents order's `source`
+   (never the supplier address, never the funder address).
+2. Intents pays out Base USDC, invoice amount + `BITREFILL_FEE_BPS` (100 bps,
+   the existing Bitrefill funder fee), to the funder wallet
+   `resolveFunder(env, 'bitrefill', ...)` selects (tier T3B).
+3. The existing settle handler (`src/routes/bitrefill-settle.ts`) pays the
+   Bitrefill invoice once through pay-invoice (exec gate, daily cap,
+   `paying` persisted before the call, deterministic nonce, read-only
+   resolution of unknown outcomes).
+4. The ledger reads the Bitrefill delivery, stores it encrypted, and the
+   original buyer reveals it on the Passkey claim page.
+
+Orders without the `settlement` field are legacy pilot orders. They keep the
+direct `wallet_bitrefillpay` path and the `/v1/gift-cards/*` routes, unchanged.
+`GIFT_PILOT_FEE_BPS` keeps its legacy meaning (must stay "0").
+
+## Configuration
+
+All new flags are keys inside `ROUTER_CONFIG_JSON` (no new `[vars]` entry;
+the Worker is near its binding limit). All default OFF. None is set in
+`wrangler.toml` by this change.
+
+| Key | Meaning |
+| --- | --- |
+| `GIFT_PURCHASE_API_ENABLED` | Exactly `"true"`: the `/v1` catalog, quote, order, delegation and claim-alias paths exist. Anything else: those paths answer the Worker's ordinary text 404, as before. Also needs the live pilot config (`pilotConfig`). |
+| `GIFT_PURCHASE_PRODUCTS` | Comma-separated product ids that are `buyable` through this API, e.g. `netflix-usa,steam-usa`. A product must ALSO be an approved catalog product in `GIFT_BITREFILL_PRODUCTS_JSON`; approved but not listed here = `browse_only`. |
+| `GIFT_CATALOG_PUBLIC` | Exactly `"true"`: `GET /v1/catalog*` is anonymous and returns only the public fields. Otherwise it needs a buyer credential (401). |
+
+Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
+`brand: "STEAM"` with US/USD; Steam is NOT in the production list),
+`GIFT_PILOT_WALLETS` (purchase eligibility), `GIFT_PILOT_MAX_FACE_USD` and
+`GIFT_PILOT_MAX_ORDERS` (caps, shared with the pilot), `GIFT_NEW_ORDERS_PAUSED`,
+`BITREFILL_FUNDER_SEND_ENABLED`, `FUNDER_TIERS_ENABLED` / `FUNDER_T3B_ADDRESS`
+/ `FUNDER_T3_BACKEND`, the Passkey claim names.
+
+`purchase_status` is `buyable` only when the product is listed in
+`GIFT_PURCHASE_PRODUCTS`, the API is enabled, new orders are not paused and
+the funder precheck passes.
+
+## Funder-only precheck
+
+Before any eligibility call, slot or capacity reservation, supplier invoice
+or Intents call (quote and order), with no network call:
+
+- `GIFT_PURCHASE_API_ENABLED` and the live pilot config,
+- `GIFT_NEW_ORDERS_PAUSED` is not `"true"`,
+- `BITREFILL_FUNDER_SEND_ENABLED === "true"`,
+- `resolveFunder(env, 'bitrefill', amount)` returns tier **T3B** (tiers off or
+  phase 2a legacy backend = paused),
+- the funder address is not on the EVM block list, not the retired funder,
+  not zero.
+
+Failure: quotes are `indicative` (`reason: purchase_paused`, no invoice),
+`POST /v1/orders` returns `503 PURCHASE_PAUSED`.
+
+## Managed invoices
+
+- The ledger writes `managed-invoice:<invoiceId> -> {order_id, owner}` in the
+  same transaction that creates the order, before the Intents create.
+- The public `POST /v1/services/rozo-agent-api/create-invoice` (provider
+  bitrefill) asks the ledger first and refuses a managed invoice with
+  `409 INVOICE_MANAGED` before the account claim, the capacity reservation
+  and any Intents call. A ledger that cannot answer: `503 RETRY_LATER`.
+- The ledger calls the funder create in process with a branded
+  authorization object for exactly that invoice (not an HTTP parameter), so
+  `BITREFILL_FUNDER_ALLOWED_INVOICES` stays the public allowlist only.
+- Settle admits an invoice when the env allowlist does, OR the ledger
+  attests a managed funder order whose payin it verified on time and that is
+  not frozen for review. The sweep re-drive does the same.
+- Cross-app duplicates: the existing funder create claims the invoice account
+  and reads both `merchant_openrouter` and `wallet_bitrefillpay` before
+  creating; any read error = no create. After the create, the response must
+  say `model: "funder"` and the Intents READ must show the selected funder,
+  Base USDC, invoice + fee and the frozen invoice binding; otherwise the order
+  goes to review without payment instructions.
+- The Intents create POST is sent at most once per order. A lost response is
+  recovered by read-only lookups of the original orderId, never re-created.
+
+## Endpoints
+
+All JSON, all responses `Cache-Control: private, no-store`. Amounts are
+decimal strings with a currency.
+
+| Method and path | Credential |
+| --- | --- |
+| `GET /v1/catalog?query=&country=&category=` | anonymous if public, else JWS or delegation (`catalog`) |
+| `GET /v1/catalog/{product_id}` | same |
+| `POST /v1/quotes` | JWS or delegation (`quote`) |
+| `POST /v1/orders` (`Idempotency-Key` required) | JWS or delegation (`order:create`) |
+| `GET /v1/orders`, `GET /v1/orders/{order_id}` | JWS or delegation (`order:read`); other buyers get 404 |
+| `POST /v1/orders/{order_id}/claim/challenge`, `POST /v1/orders/{order_id}/claim` | `rozo-claim-passkey` JWS from the claim origin only (alias of the existing Passkey claim) |
+| `POST /v1/buyer/delegations`, `GET /v1/buyer/delegations`, `DELETE /v1/buyer/delegations/{id}` | JWS from the verified web session only |
+
+Order status shows four separately evidenced stages: `payment_status`
+(awaiting_funds, received, review_required, expired), `payout.status` (none,
+started, completed, with `tx_hash`), `supplier_settlement.status` (none,
+paying, paid, unknown) and `fulfillment_status` (pending, processing,
+ready_to_claim, completed, review_required). When ready:
+`next_action = {type: "open_owner_claim_page", url: "<GIFT_CLAIM_ORIGIN>/claim-pk/<order_id>"}`.
+Card codes appear only in the claim reveal.
+
+## Credentials
+
+- `Authorization: Bearer <JWS>`: the existing per-request EdDSA buyer token
+  (aud, env, method, path, body hash, idempotency key, at most 60 s, one-time
+  jti). Accepted only on the paths above; legacy `/v1/gift-cards/*` still
+  refuses any Authorization header.
+- `Authorization: Bearer gb_live_<secret>`: a delegation for CLI and MCP
+  agents. 32 random bytes; only SHA-256 is stored; bound to the creating
+  buyer and wallet; scopes catalog, quote, order:create, order:read (never
+  claim, wallet binding or delegation management); 30 days by default, at
+  most 90; at most 5 active per buyer; last-used recorded; 60 requests per
+  minute per credential. Revoked or expired = 401.
+- Eligibility: JWS purchases use the existing `authorizedBinding` (wallet
+  allowlist + live session authority). A delegation has no browser session,
+  so the session-authority check is replaced by: the delegation was created
+  under an authorized binding, it is unexpired and unrevoked, its wallet is
+  the owner's pinned wallet and that wallet is on `GIFT_PILOT_WALLETS` at the
+  time of each quote and order.
+
+## Failure handling
+
+- Underpaid, late (payin confirmed after `pay_by`), evidence mismatch, payin
+  returned, or payout complete but the settle record failed or the invoice
+  could not be paid: the order goes to manual review (`review_required`),
+  procurement is frozen, received amounts stay recorded. No automatic reopen
+  and no top-up. Operators use the existing `/v1/gift-cards/operator/resolve`.
+- Supplier payment unknown: shown as `supplier_settlement: unknown`; only the
+  existing sweep resolves it read-only; nothing pays twice.
+- Slots: an open supplier invoice holds one pilot slot until it is ordered
+  (the slot passes to the order) or can no longer be ordered (released). An
+  order's slot is released only by an operator (legacy rule).
+
+## Rollback
+
+Close new purchases while still serving status, settlement and claim for
+orders already paid:
+
+1. Set `GIFT_NEW_ORDERS_PAUSED` to `"true"` (existing kill switch), or remove
+   the product from `GIFT_PURCHASE_PRODUCTS`. Quotes become `indicative`,
+   `POST /v1/orders` returns `503 PURCHASE_PAUSED`; status reads, the settle
+   attestation, the alarm and the claim keep working.
+2. Do NOT set `GIFT_PURCHASE_API_ENABLED` to false while any purchase order is
+   unfinished: that hides `/v1/orders*` and the claim aliases (the order
+   remains in the ledger; settlement still runs because the settle
+   attestation does not depend on the flag, and the legacy Passkey claim
+   route `/v1/gift-cards/claim-passkey/<id>/...` still serves the reveal).
+3. Do not turn the live pilot off while purchase orders are unfinished: the
+   ledger alarm that advances them runs only in pilot mode.
+
+Full code rollback: revert the commits; existing orders with `settlement`
+would then be invisible to the legacy routes (they already refuse them) and
+need operator handling.

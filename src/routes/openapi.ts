@@ -5,8 +5,9 @@
  * endpoints including the pay-per-call proxy, catalog, search, and
  * discovery endpoints.
  */
+import { purchaseOpenApiPaths, purchaseOpenApiSchemas, purchaseSecuritySchemes } from './openapi-purchase'
 
-const spec = {
+export const spec = {
   openapi: '3.1.0',
   info: {
     title: 'MPP Router',
@@ -195,9 +196,13 @@ const spec = {
         },
       },
     },
+    // Gift purchase API (openapi-purchase.ts, docs/gift-purchase-api.md).
+    ...purchaseOpenApiPaths,
   },
   components: {
+    securitySchemes: purchaseSecuritySchemes,
     schemas: {
+      ...purchaseOpenApiSchemas,
       CatalogResponse: {
         type: 'object',
         properties: {
