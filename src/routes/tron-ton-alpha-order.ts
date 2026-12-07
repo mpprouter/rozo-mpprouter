@@ -31,6 +31,7 @@ import {
   ROZO_INTENTS_URL,
   paysOtherThanTier,
   paysRetiredFunder,
+  pendingPricingMatches,
   SETTLEMENT_RECEIVER,
 } from './create-invoice'
 import {
@@ -145,8 +146,35 @@ export function buildAlphaBusinessOrderBody(a: AlphaOrderArgs, receiver: string 
 }
 
 export type EnsureAlphaOrderResult =
-  | { ok: true; state: 'cached' | 'existing' | 'created' | 'raced' }
-  | { ok: false; reason: 'lookup_failed' | 'create_failed' | 'retired_funder' | 'funder_tier'; upstreamStatus?: number }
+  | { ok: true; state: 'cached' | 'existing' | 'created' | 'raced' | 'recovered' }
+  | {
+    ok: false
+    reason: 'lookup_failed' | 'create_failed' | 'create_timeout' | 'create_threw' | 'retired_funder' | 'funder_tier'
+    upstreamStatus?: number
+  }
+
+/** AbortSignal.timeout rejects the fetch with a DOMException named TimeoutError. */
+function isTimeoutError(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'TimeoutError'
+}
+
+/**
+ * A row read back after a create that gave no answer (timeout or thrown
+ * fetch) is reused only when it is provably the order this request tried to
+ * create: same app and invoice key, a Base USDC source, and the exact price
+ * (pendingPricingMatches: caller-pays amount and pricing tuple, never the
+ * retired funder, the tier wallet when the flag is on). Anything else, or a
+ * row missing those fields, is a mismatch and fails closed.
+ */
+export function isSameAlphaOrder(row: any, a: AlphaOrderArgs, expectedFunder: string | undefined): boolean {
+  if (!row || typeof row !== 'object') return false
+  if (row.appId !== OPENROUTER_APP_ID || row.orderId !== a.invoiceKey) return false
+  const source = row.source
+  if (!source || typeof source !== 'object') return false
+  if (String(source.chainId) !== '8453' || source.tokenSymbol !== 'USDC') return false
+  if (typeof source.amount !== 'string') return false
+  return pendingPricingMatches(row, a.pricing, expectedFunder)
+}
 
 export async function ensureAlphaBusinessOrder(
   env: Env,
@@ -211,8 +239,22 @@ export async function ensureAlphaBusinessOrder(
       body: JSON.stringify(buildAlphaBusinessOrderBody(a, alphaFunder.address)),
       signal: AbortSignal.timeout(ORDER_TIMEOUT_MS),
     })
-  } catch {
-    return { ok: false, reason: 'create_failed' }
+  } catch (e) {
+    // No answer (timeout or thrown fetch), but payment-api may still have
+    // committed the order (2026-12-07 10:33Z: the create timed out at 8 s
+    // while payment-api, starting late, inserted the row a second before).
+    // Read it back once; reuse it only when it is provably this order.
+    const failure = isTimeoutError(e) ? 'create_timeout' as const : 'create_threw' as const
+    const back = await lookupIntentsOrder(env, OPENROUTER_APP_ID, a.invoiceKey, AbortSignal.timeout(ORDER_TIMEOUT_MS))
+    if (back.state !== 'found') return { ok: false, reason: failure }
+    if (!isSameAlphaOrder(back.row, a, alphaFunder.expectedFunder) || wrongAlphaReceiver(back.row)) {
+      console.warn('[tron-ton-alpha] business order read back after a failed create does not match; not reused', failure)
+      return { ok: false, reason: failure }
+    }
+    // Counted from the logs; recovered requests are not alerted.
+    console.warn('[tron-ton-alpha] business order create recovered by lookup', failure)
+    await mark(back.row)
+    return { ok: true, state: 'recovered' }
   }
   if (res.ok) {
     const created = await res.json().catch(() => null)

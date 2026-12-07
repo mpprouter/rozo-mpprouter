@@ -138,7 +138,7 @@ const ALPHA_DETAIL_RE = new RegExp(
   'provider_invoice_conflict|order_not_open|order_expired|order_cap_exceeded|daily_budget_exhausted|' +
   'amount_space_exhausted|payment_reference_exhausted|increment_budget_unset|price_unavailable|' +
   'ton_native_disabled|order_already_fulfilled|exposure_full|unknown)' +
-  '|business_order_(?:lookup_failed|create_failed|retired_funder|funder_tier)(?:_\\d{3})?)$',
+  '|business_order_(?:lookup_failed|create_failed|create_timeout|create_threw|retired_funder|funder_tier)(?:_\\d{3})?)$',
 )
 
 /** Alpha upstream reasons behind ALPHA_CAPACITY that are configuration, not load. */

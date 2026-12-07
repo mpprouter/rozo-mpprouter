@@ -98,6 +98,15 @@ describe('classifyCreateFailure', () => {
     })
   }
 
+  it.each(['business_order_create_timeout', 'business_order_create_threw'])(
+    'an unrecovered business order create (%s) alerts and is keyed by that reason',
+    (detail) => {
+      const v = classifyCreateFailure(502, { ok: false, code: 'ALPHA_UPSTREAM_FAILED' }, { detail })
+      expect(v.alert).toBe(true)
+      expect(v.reason).toBe(`ALPHA_UPSTREAM_FAILED:${detail}`)
+    },
+  )
+
   it('names the upstream status and code for today\'s incident', () => {
     const v = classifyCreateFailure(502, intentsFailed(400, TODAY_UPSTREAM_400))
     expect(v.reason).toBe('INTENTS_API_FAILED:create_http_error:400:invalidRequest')

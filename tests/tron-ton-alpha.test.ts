@@ -30,6 +30,7 @@ import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 import { checkCreateInvoiceGate } from '../src/routes/create-invoice-gate'
 import { readCheckoutIntake, resumeCheckoutIntake, stopCheckout, stopCheckoutIntake } from '../src/routes/checkout-control'
 import { pendingPricingMatches } from '../src/routes/create-invoice'
+import { classifyCreateFailure } from '../src/routes/create-failure-alert'
 import { resolveCheckoutPricing } from '../src/routes/checkout-web-pricing'
 import { ORDER_CAP_USD, signTestPaymentId } from '../src/routes/native-sources'
 import { alphaOrderMarkerKey, buildAlphaBusinessOrderBody } from '../src/routes/tron-ton-alpha-order'
@@ -683,6 +684,99 @@ describe('tron-ton-alpha option: the invoice business order (delivery gap, 2026-
     intents.lookup = undefined
     intents.create = undefined
     expect((await handleTronTonAlphaOption(optionReq({ payment_id: PL, network: 'tron', token: 'USDT' }), env)).status).toBe(200)
+  })
+
+  describe('a create that gives no answer (2026-12-07 timeout)', () => {
+    const timeout = (): never => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError') }
+    // The row payment-api would answer for the order the timed-out create committed.
+    const rowFrom = (body: any, over: Record<string, unknown> = {}) => ({
+      id: 'b0000000-0000-4000-8000-000000000009', appId: body.appId, orderId: body.orderId, status: 'payment_unpaid',
+      source: body.source, destination: body.destination, metadata: body.metadata, ...over,
+    })
+    // First lookup (before the create) misses; the read-back after the failure answers `row`.
+    const readBack = (row: (() => unknown) | null) => {
+      let n = 0
+      intents.lookup = () => (n++ === 0 || row === null ? null : new Response(JSON.stringify(row()), { status: 200 }))
+    }
+
+    it('timeout, then the read-back finds the same order: instructions shown, no second create, no alert', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      let sent: any = null
+      intents.create = (body) => { sent = body; return timeout() }
+      readBack(() => rowFrom(sent))
+      const env = makeEnv()
+      const note: any = {}
+      const r = await handleTronTonAlphaOption(optionReq({ payment_id: PL, network: 'ton', token: 'USDT' }), env, note)
+      expect(r.status).toBe(200)
+      expect(((await r.json()) as any).ok).toBe(true)
+      expect(intents.creates).toHaveLength(1)
+      expect(intents.lookups).toEqual([PL, PL])
+      expect(note.detail).toBeUndefined()
+      expect(await (env.MPP_STORE as any).get(alphaOrderMarkerKey(PL))).toBe('1')
+      expect(warn).toHaveBeenCalledWith('[tron-ton-alpha] business order create recovered by lookup', 'create_timeout')
+    })
+
+    it('timeout, then the read-back finds nothing: 502 and the alert names create_timeout', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      intents.create = timeout as any
+      readBack(null)
+      const env = makeEnv()
+      const note: any = {}
+      const r = await handleTronTonAlphaOption(optionReq({ payment_id: PL, network: 'ton', token: 'USDT' }), env, note)
+      expect(r.status).toBe(502)
+      expect(((await r.json()) as any).code).toBe('ALPHA_UPSTREAM_FAILED')
+      expect(note.detail).toBe('business_order_create_timeout')
+      expect(classifyCreateFailure(502, { ok: false, code: 'ALPHA_UPSTREAM_FAILED' }, note).alert).toBe(true)
+      expect(intents.lookups).toEqual([PL, PL])
+      expect(await (env.MPP_STORE as any).get(alphaOrderMarkerKey(PL))).toBeNull()
+    })
+
+    it('a thrown fetch (not a timeout) that cannot be recovered is create_threw', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      intents.create = () => { throw new TypeError('Network connection lost.') }
+      readBack(null)
+      const note: any = {}
+      const r = await handleTronTonAlphaOption(optionReq({ payment_id: PL, network: 'tron', token: 'USDT' }), makeEnv(), note)
+      expect(r.status).toBe(502)
+      expect(note.detail).toBe('business_order_create_threw')
+    })
+
+    it('a read-back that fails is still create_timeout (502)', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      intents.create = timeout as any
+      let n = 0
+      intents.lookup = () => (n++ === 0 ? null : new Response('boom', { status: 500 }))
+      const note: any = {}
+      const r = await handleTronTonAlphaOption(optionReq({ payment_id: PL, network: 'tron', token: 'USDT' }), makeEnv(), note)
+      expect(r.status).toBe(502)
+      expect(note.detail).toBe('business_order_create_timeout')
+    })
+
+    it.each([
+      ['another invoice key', (b: any) => ({ orderId: 'pl_someoneelse' })],
+      ['another app', (_b: any) => ({ appId: 'merchant_other' })],
+      ['another amount', (b: any) => ({ source: { ...b.source, amount: '25' } })],
+      ['another chain', (b: any) => ({ source: { ...b.source, chainId: '56' } })],
+      ['another token', (b: any) => ({ source: { ...b.source, tokenSymbol: 'USDT' } })],
+      ['another pricing tuple', (b: any) => ({ metadata: { ...b.metadata, serviceFee: '9' } })],
+      ['the retired funder', (b: any) => ({ destination: { ...b.destination, receiverAddress: RETIRED_FUNDER_ADDRESS_20261124 } })],
+      ['no source at all', (_b: any) => ({ source: undefined })],
+    ])('a read-back order with %s is never reused: 502, alert kept', async (_n, change) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      let sent: any = null
+      intents.create = (body) => { sent = body; return timeout() }
+      readBack(() => rowFrom(sent, change(sent)))
+      const env = makeEnv()
+      const note: any = {}
+      const r = await handleTronTonAlphaOption(optionReq({ payment_id: PL, network: 'tron', token: 'USDT' }), env, note)
+      expect(r.status).toBe(502)
+      expect(await r.text()).not.toContain('TQ6s')
+      expect(note.detail).toBe('business_order_create_timeout')
+      expect(intents.creates).toHaveLength(1)
+      expect(await (env.MPP_STORE as any).get(alphaOrderMarkerKey(PL))).toBeNull()
+      expect(warn).toHaveBeenCalledWith(
+        '[tron-ton-alpha] business order read back after a failed create does not match; not reused', 'create_timeout')
+    })
   })
 
   it('does not create an order when the alpha refuses or the link dies first', async () => {
