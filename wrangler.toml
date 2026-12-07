@@ -241,6 +241,15 @@ CHECKOUT_AGENT_BETA_FEE_BPS = "0"
 # Rollback: set NATIVE_SOURCES = "" and redeploy.
 # Internal rozotest invoices still open every native coin for testing.
 NATIVE_SOURCES = "ETH@8453,ETH@1,BNB@56,SOL@900,ETH@42161,POL@137"
+# Native ETH / BNB / SOL per-order cap (callerPays, fee included), overriding
+# the ORDER_CAP_USD default (native-sources.ts nativeMaxUsd). Founder
+# 2026-12-07: every coin gets the 10,700 cap where the deposit address is per
+# order. POL keeps its own $3,500 (NEAR 100,000-coin limit), ZEC its
+# ZEC_MAX_USD, BTC on-chain its Beta band (nativeMaxUsdFor takes the lower).
+# intents app_config NATIVE_MAX_ORDER_USD_merchant_openrouter must be 10700
+# BEFORE this deploys (intents stays the final gate). Rollback: delete this
+# line and redeploy (back to ORDER_CAP_USD, 3,500).
+NATIVE_MAX_USD = "10700"
 # create-invoice: rotate an unpaid Lightning order OUT to another source via
 # rozo-intents-api /checkout. Flip to "true" only after rozo-intents-api #672
 # and #674 are deployed: older upstreams rotate without retiring the old BOLT11
