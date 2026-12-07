@@ -7,6 +7,11 @@ describe('usage dashboard UI', () => {
     const html = await response.text()
     expect(response.status).toBe(200)
     expect(response.headers.get('Cache-Control')).toBe('no-store')
+    expect(html).toContain('<title>MPP Router (powered by ROZO) | Usage</title>')
+    expect(html).toContain('<a href="https://rozo.ai" target="_blank" rel="noopener">ROZO</a>')
+    expect(html).toMatch(/<footer class="foot">MPP Router \(powered by <a href="https:\/\/rozo\.ai"/)
+    // No en or em dashes in page copy (founder copy rule).
+    expect(html).not.toMatch(/[–—]/)
     expect(html).toContain('Usage truth,')
     expect(html).toContain('Usage by model')
     expect(html).toContain('Usage by provider')

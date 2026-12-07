@@ -1,4 +1,4 @@
-# MPP Router
+# MPP Router (powered by [ROZO](https://rozo.ai))
 
 ## Recover an unused Stellar channel balance
 
