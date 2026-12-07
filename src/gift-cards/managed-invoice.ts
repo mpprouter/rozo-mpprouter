@@ -18,6 +18,44 @@ export const MANAGED_INTERNAL_HEADER = 'x-purchase-internal'
 
 type Namespace = { idFromName(name: string): unknown; get(id: unknown): { fetch(r: Request): Promise<Response> } }
 
+/** True when the purchase API master flag is on (GIFT_PURCHASE_API_ENABLED). */
+export function purchaseFlagOn(env: { GIFT_PURCHASE_API_ENABLED?: string }): boolean {
+  return env.GIFT_PURCHASE_API_ENABLED === 'true'
+}
+
+export type SettleVerdict =
+  | { kind: 'not_managed' }
+  | { kind: 'permitted' }
+  | { kind: 'refused'; reason: string }
+  | { kind: 'error' }
+
+/**
+ * Settle-side view of one invoice: is it managed by the gift ledger and, if
+ * so, does the ledger attest it (on-time verified payin, not frozen)? For a
+ * managed invoice this verdict is MANDATORY whatever the env allowlist says.
+ * 'error' = the ledger could not answer.
+ */
+export async function managedSettleVerdict(env: { GIFT_CARDS?: unknown }, invoiceId: string, rozoPaymentId?: string | null): Promise<SettleVerdict> {
+  const ns = env.GIFT_CARDS as Namespace | undefined
+  if (!ns) return { kind: 'not_managed' }
+  const id = invoiceId.trim().toLowerCase()
+  if (!/^[a-z0-9_-]{1,128}$/.test(id)) return { kind: 'error' }
+  try {
+    const stub = ns.get(ns.idFromName(PURCHASE_LEDGER_NAME))
+    const r = await stub.fetch(new Request('https://gift.internal/__purchase-internal/attest/' + id + (rozoPaymentId ? '?rozo=' + encodeURIComponent(rozoPaymentId) : ''), {
+      method: 'POST', headers: { [MANAGED_INTERNAL_HEADER]: 'attest' },
+    }))
+    if (!r.ok) return { kind: 'error' }
+    const v = await r.json() as { managed?: unknown, permitted?: unknown, reason?: unknown }
+    if (v.managed === false && v.permitted === false) return { kind: 'not_managed' }
+    if (v.managed !== true || typeof v.permitted !== 'boolean') return { kind: 'error' }
+    if (v.permitted) return { kind: 'permitted' }
+    return { kind: 'refused', reason: typeof v.reason === 'string' && /^[A-Z0-9_:]{1,64}$/.test(v.reason) ? v.reason : 'NOT_ATTESTED' }
+  } catch {
+    return { kind: 'error' }
+  }
+}
+
 /**
  * 'yes' / 'no', or 'error' when the ledger could not answer (callers fail
  * closed). No binding = no ledger = no managed invoice can exist: 'no'.

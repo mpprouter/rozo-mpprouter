@@ -50,7 +50,7 @@ import {
   resolvePayingFunder,
   sameEvmAddress,
 } from '../funder-address'
-import { queryManagedInvoice } from '../gift-cards/managed-invoice'
+import { purchaseFlagOn, queryManagedInvoice } from '../gift-cards/managed-invoice'
 
 const ROZO_INTENTS_URL = 'https://intentapiv4.rozo.ai/functions/v1/payment-api/'
 // Dedicated WALLET-type account. It must not be a merchant account: payment-api
@@ -163,9 +163,11 @@ export async function handleBitrefillCreateInvoice(
   // Gift purchase API invoices (src/gift-cards/managed-invoice.ts) belong to
   // one ledger order and are never payable through this public entry. Asked
   // before the account claim, the capacity reservation and any Intents call;
-  // a ledger that cannot answer refuses (fail closed).
+  // a ledger that cannot answer refuses (fail closed). Only while the
+  // purchase API flag is on: off, this path is byte for byte the old one (no
+  // ledger call); see docs/gift-purchase-api.md (rollback uses the pause).
   const rawInvoiceId = (parsed.bitrefill as Record<string, unknown> | undefined)?.invoiceId
-  if (typeof rawInvoiceId === 'string') {
+  if (purchaseFlagOn(env) && typeof rawInvoiceId === 'string') {
     const managed = await queryManagedInvoice(env, 'check', rawInvoiceId)
     if (managed === 'yes') {
       return fail(409, 'INVOICE_MANAGED', 'This Bitrefill invoice belongs to a ROZO gift order and cannot be paid here.')

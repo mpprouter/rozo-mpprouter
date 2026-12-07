@@ -77,12 +77,19 @@ Failure: quotes are `indicative` (`reason: purchase_paused`, no invoice),
   bitrefill) asks the ledger first and refuses a managed invoice with
   `409 INVOICE_MANAGED` before the account claim, the capacity reservation
   and any Intents call. A ledger that cannot answer: `503 RETRY_LATER`.
+  This lookup runs ONLY while `GIFT_PURCHASE_API_ENABLED` is `"true"`; with
+  the flag off the public path is exactly the pre-purchase-API code (no
+  ledger call).
 - The ledger calls the funder create in process with a branded
   authorization object for exactly that invoice (not an HTTP parameter), so
   `BITREFILL_FUNDER_ALLOWED_INVOICES` stays the public allowlist only.
-- Settle admits an invoice when the env allowlist does, OR the ledger
-  attests a managed funder order whose payin it verified on time and that is
-  not frozen for review. The sweep re-drive does the same.
+- Settle first asks the ledger whether the invoice is managed. A managed
+  invoice is paid ONLY when the ledger attests an on-time verified payin that
+  is not frozen for review; the env allowlist is irrelevant for it (even
+  `"*"`). A non-managed invoice keeps the allowlist rule exactly. Ledger
+  unreachable: refuse while the flag is on; with the flag off the allowlist
+  alone decides. The sweep re-drive uses the same rule; refusals alert with
+  the ledger reason (`managed_not_attested`) or `ledger_unavailable`.
 - Cross-app duplicates: the existing funder create claims the invoice account
   and reads both `merchant_openrouter` and `wallet_bitrefillpay` before
   creating; any read error = no create. After the create, the response must
@@ -106,6 +113,13 @@ decimal strings with a currency.
 | `GET /v1/orders`, `GET /v1/orders/{order_id}` | JWS or delegation (`order:read`); other buyers get 404 |
 | `POST /v1/orders/{order_id}/claim/challenge`, `POST /v1/orders/{order_id}/claim` | `rozo-claim-passkey` JWS from the claim origin only (alias of the existing Passkey claim) |
 | `POST /v1/buyer/delegations`, `GET /v1/buyer/delegations`, `DELETE /v1/buyer/delegations/{id}` | JWS from the verified web session only |
+
+Catalog search (`query`, at most 64 letters, digits, space, `.`, `_`, `-`)
+is answered from the approved list only, matched on brand and product id;
+there is no upstream search call. Inventory comes from the live product
+detail, cached 5 minutes, coalesced across concurrent requests and bounded
+by a persisted daily upstream budget (500 reads per UTC day); past the
+budget the last cached detail or `unknown` is shown, never an error.
 
 Order status shows four separately evidenced stages: `payment_status`
 (awaiting_funds, received, review_required, expired), `payout.status` (none,
@@ -156,11 +170,18 @@ orders already paid:
    the product from `GIFT_PURCHASE_PRODUCTS`. Quotes become `indicative`,
    `POST /v1/orders` returns `503 PURCHASE_PAUSED`; status reads, the settle
    attestation, the alarm and the claim keep working.
-2. Do NOT set `GIFT_PURCHASE_API_ENABLED` to false while any purchase order is
-   unfinished: that hides `/v1/orders*` and the claim aliases (the order
-   remains in the ledger; settlement still runs because the settle
-   attestation does not depend on the flag, and the legacy Passkey claim
-   route `/v1/gift-cards/claim-passkey/<id>/...` still serves the reveal).
+2. Rollback MUST use the pause switch above. Do NOT set
+   `GIFT_PURCHASE_API_ENABLED` to false while any managed order is open
+   (not yet claimed, closed or resolved by an operator). The master flag off:
+   - hides `/v1/orders*` and the claim aliases (the legacy Passkey route
+     `/v1/gift-cards/claim-passkey/<id>/...` still serves the reveal);
+   - removes the managed-invoice isolation of the public create-invoice
+     (no ledger lookup): the cross-app duplicate guard on
+     `bitrefill_<invoiceId>` (account claim + reads of both apps) is then the
+     only protection against paying a managed invoice through the public path;
+   - makes settle fall back to the env allowlist when the ledger cannot be
+     reached (a reachable ledger still enforces the attestation).
+   Keep the flag on until every open managed order is closed.
 3. Do not turn the live pilot off while purchase orders are unfinished: the
    ledger alarm that advances them runs only in pilot mode.
 

@@ -22,6 +22,8 @@ export const DELEGATION_RATE_LIMIT = 60
 export const DELEGATION_RATE_WINDOW_MS = 60_000
 /** last_used is written at most this often (saves writes). */
 const LAST_USED_RESOLUTION_MS = 60_000
+/** Revoked / expired ids kept in the owner index for listing. */
+export const DELEGATION_HISTORY_KEPT = 20
 const DAY = 86_400_000
 
 export interface DelegationRecord {
@@ -87,16 +89,20 @@ export function parseDelegationBody(b: Record<string, unknown>): { ok: true; lab
 /** Atomic create inside the caller's transaction. null = cap reached. */
 export async function createDelegation(tx: Store, owner: string, wallet: string, label: string, days: number, now: number): Promise<{ record: DelegationRecord; secret: string } | null> {
   const ids = await tx.get<string[]>('dlg-owner:' + owner) ?? []
-  let active = 0
+  // Classify the FULL index: active ids are never dropped (they must stay
+  // listed, counted and authenticable); only revoked or expired history is
+  // pruned, keeping the most recent DELEGATION_HISTORY_KEPT of it.
+  const active: string[] = [], inactive: string[] = []
   for (const id of ids) {
     const h = await tx.get<string>('dlg-id:' + id)
-    if (activeDelegation(h ? await tx.get<DelegationRecord>('dlg:' + h) : undefined, now)) active++
+    ;(activeDelegation(h ? await tx.get<DelegationRecord>('dlg:' + h) : undefined, now) ? active : inactive).push(id)
   }
-  if (active >= DELEGATION_MAX_ACTIVE) return null
+  if (active.length >= DELEGATION_MAX_ACTIVE) return null
   const secret = newDelegationSecret(), hash = await delegationHash(secret), id = 'dlg_' + crypto.randomUUID().replace(/-/g, '')
   const record: DelegationRecord = { id, hash, owner, wallet, label, scopes: [...DELEGATION_SCOPES], created: now, expires: now + days * DAY }
-  // Bounded index: keep the 50 most recent ids.
-  await tx.put({ ['dlg:' + hash]: record, ['dlg-id:' + id]: hash, ['dlg-owner:' + owner]: [...ids, id].slice(-50) })
+  const keepHistory = new Set(inactive.slice(-DELEGATION_HISTORY_KEPT))
+  const index = [...ids.filter(x => active.includes(x) || keepHistory.has(x)), id]
+  await tx.put({ ['dlg:' + hash]: record, ['dlg-id:' + id]: hash, ['dlg-owner:' + owner]: index })
   return { record, secret }
 }
 
@@ -109,6 +115,8 @@ export async function resolveDelegation(tx: Store, presentedHash: string, now: n
   if (!/^[a-f0-9]{64}$/.test(presentedHash)) return null
   const r = await tx.get<DelegationRecord>('dlg:' + presentedHash)
   if (!r || !sameDigest(r.hash, presentedHash) || !activeDelegation(r, now)) return null
+  // Must still be tracked by its owner's index (listed, counted, revocable).
+  if (!(await tx.get<string[]>('dlg-owner:' + r.owner) ?? []).includes(r.id)) return null
   if (!r.last_used || now - r.last_used >= LAST_USED_RESOLUTION_MS) await tx.put('dlg:' + presentedHash, { ...r, last_used: now })
   return { ...r, last_used: now }
 }

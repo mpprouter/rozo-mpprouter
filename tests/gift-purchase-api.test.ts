@@ -15,7 +15,8 @@ import { SimulationStorage } from '../src/gift-cards/simulation-harness'
 import { hash } from '../src/gift-cards/auth'
 import { purchaseRoute, PURCHASE_API_ROUTES } from '../src/gift-cards/purchase-route'
 import { claimKeyId, derToP1363 } from '../src/gift-cards/passkey-claim'
-import { filterSearchResults, approvedCatalogProducts, approvedProducts } from '../src/gift-cards/bitrefill-catalog'
+import { approvedCatalogProducts, approvedProducts } from '../src/gift-cards/bitrefill-catalog'
+import { computeBitrefillBinding } from '../src/routes/bitrefill-binding'
 import { handleRozoWebhook } from '../src/routes/webhook'
 import { sweepBitrefillFulfillments } from '../src/routes/bitrefill-settle'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
@@ -51,7 +52,8 @@ const BRANDS = [
   { product: 'steam-usa', name: 'Steam USA', packages: [['steam-usa<&>20', 20], ['steam-usa<&>30', 30], ['steam-usa<&>50', 50]] as [string, number][], pick: 'steam-usa<&>20', face: '20' },
 ]
 type Brand = typeof BRANDS[number]
-// Search returns other regions and brands too; only the US entries survive.
+// Upstream search fixture (other regions and brands). The API must never call
+// it: search is answered from the approved list (tests assert zero calls).
 const SEARCH = [
   { id: 'netflix-usa', name: 'Netflix USA', country_code: 'US', currency: 'USD', in_stock: true },
   { id: 'netflix-united-kingdom', name: 'Netflix UK', country_code: 'GB', currency: 'GBP', in_stock: true },
@@ -101,8 +103,8 @@ function makeKv() {
 async function fixture(over: Record<string, unknown> = {}) {
   const calls: Record<string, number> = {}
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
-  const bitrefill = { invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false }
-  const intents = { rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination' }
+  const bitrefill = { invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string> }
+  const intents = { rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -116,7 +118,7 @@ async function fixture(over: Record<string, unknown> = {}) {
     const body = raw && raw.startsWith('{') ? JSON.parse(raw) : undefined
     if (url.origin === 'https://api.bitrefill.com') {
       const b = BRANDS.find(x => url.pathname === '/v2/products/' + x.product)
-      if (b) { count('bitrefill:product'); return Response.json({ data: { id: b.product, name: b.name, country_code: 'US', currency: 'USD', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: b.packages.map(([package_id, value]) => ({ package_id, value })) } }) }
+      if (b) { count('bitrefill:product'); return Response.json({ data: { id: b.product, name: b.name, country_code: bitrefill.detailCountry[b.product] ?? 'US', currency: 'USD', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: b.packages.map(([package_id, value]) => ({ package_id, value })) } }) }
       if (url.pathname === '/v2/products/search') { count('bitrefill:search'); return bitrefill.searchFails ? new Response(null, { status: 502 }) : Response.json({ data: SEARCH }) }
       if (url.pathname === '/v2/invoices' && method === 'POST') {
         count('bitrefill:invoice')
@@ -146,9 +148,9 @@ async function fixture(over: Record<string, unknown> = {}) {
         count('intents:create')
         if (intents.rows.has(body.orderId)) return Response.json({ error: { code: 'orderIdConflict' } }, { status: 409 })
         const stellar = body.source.chainId === '1500'
-        const amount = (Number(body.destination.amount) + 0.05).toFixed(stellar ? 7 : 6).replace(/0+$/, '').replace(/\.$/, '')
+        const amount = intents.sourceAmount ?? (Number(body.destination.amount) + 0.05).toFixed(stellar ? 7 : 6).replace(/0+$/, '').replace(/\.$/, '')
         const row: any = { id: crypto.randomUUID(), appId: body.appId, orderId: body.orderId, status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3600000).toISOString(), metadata: body.metadata,
-          source: { chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC, receiverAddress: stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE, receiverMemo: stellar ? 'memo-7731' : null, amount, amountReceived: null, confirmedAt: null, txHash: null },
+          source: { chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC, receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar ? 'memo-7731' : null, amount, amountReceived: null, confirmedAt: null, txHash: null },
           destination: { chainId: body.destination.chainId, tokenSymbol: body.destination.tokenSymbol, tokenAddress: body.destination.tokenAddress, receiverAddress: intents.createMode === 'wrongDestination' ? '0x' + '77'.repeat(20) : body.destination.receiverAddress, amount: body.destination.amount, txHash: null, confirmedAt: null } }
         intents.rows.set(body.orderId, row)
         if (intents.createMode === 'lost') throw Error('synthetic intents response lost')
@@ -343,17 +345,40 @@ describe('catalog', () => {
     expect((await pub.api('POST', '/v1/quotes', { cred: null, body: quoteBody(BRANDS[0]) })).status).toBe(401)
   })
 
-  it('search filters out other regions and brands; only approved entries appear', async () => {
+  it('search is answered from the approved list only (no upstream search); a non-US upstream detail is never available', async () => {
     const f = await fixture()
     await f.bind()
-    for (const [q, want] of [['netflix', ['netflix-usa']], ['steam', ['steam-usa']]] as const) {
+    for (const [q, want] of [['netflix', ['netflix-usa']], ['Steam', ['steam-usa']], ['steam-europe', []]] as const) {
       const r = await f.api('GET', '/v1/catalog?query=' + q + '&country=US')
-      expect(r.json.items.map((i: any) => i.product_id)).toContain(want[0])
-      expect(r.json.items.every((i: any) => i.country === 'US' && i.face_currency === 'USD')).toBe(true)
+      expect(r.json.items.map((i: any) => i.product_id)).toEqual(want)
     }
-    expect(filterSearchResults({ data: SEARCH }, approvedCatalogProducts(f.env.GIFT_BITREFILL_PRODUCTS_JSON)!).map(x => x.product.product_id)).toEqual(['netflix-usa', 'steam-usa'])
+    expect(f.calls['bitrefill:search']).toBeUndefined()
+    expect((await f.api('GET', '/v1/catalog?query=' + encodeURIComponent('<script>'))).json).toMatchObject({ error: 'INPUT_REQUIRED', fields: ['query'] })
+    expect((await f.api('GET', '/v1/catalog?query=' + 'a'.repeat(65))).status).toBe(422)
+    // The upstream detail of an approved id that reports another region is dropped.
+    const g = await fixture()
+    await g.bind()
+    g.bitrefill.detailCountry['steam-usa'] = 'GB'
+    const list = await g.api('GET', '/v1/catalog?country=US')
+    expect(list.json.items.find((i: any) => i.product_id === 'steam-usa').inventory_status).toBe('unknown')
+    expect((await g.api('GET', '/v1/catalog/steam-usa')).json.packages).toEqual([])
     // Legacy Netflix view never sees Steam.
+    expect(approvedCatalogProducts(f.env.GIFT_BITREFILL_PRODUCTS_JSON)!.map(p => p.product_id)).toEqual(['netflix-usa', 'steam-usa'])
     expect(approvedProducts(f.env.GIFT_BITREFILL_PRODUCTS_JSON)!.map(p => p.product_id)).toEqual(['netflix-usa'])
+  })
+
+  it('anonymous searches share one upstream read per product per TTL; an exhausted budget makes no upstream call', async () => {
+    const f = await fixture({ GIFT_CATALOG_PUBLIC: 'true' })
+    await f.bind() // initializes the ledger
+    const rs = await Promise.all(Array.from({ length: 8 }, () => f.api('GET', '/v1/catalog?query=netflix', { cred: null })))
+    expect(rs.every(r => r.status === 200 && r.json.items[0].inventory_status === 'available')).toBe(true)
+    for (let i = 0; i < 5; i++) await f.api('GET', '/v1/catalog?query=steam', { cred: null })
+    expect(f.calls['bitrefill:product']).toBe(2)
+    at(clock + 6 * 60_000)
+    f.store.data.set('pcat-rate:' + new Date(Date.now()).toISOString().slice(0, 10), 500)
+    const before = f.fetches()
+    for (let i = 0; i < 5; i++) expect((await f.api('GET', '/v1/catalog?query=netflix', { cred: null })).status).toBe(200)
+    expect(f.fetches()).toBe(before)
   })
 })
 
@@ -433,14 +458,14 @@ describe.each(BRANDS)('purchase lifecycle: $product', (b) => {
     payin(r1, { received: '1' }); step()
     expect((await f.api('GET', '/v1/orders/' + under.o.order_id)).json).toMatchObject({ payment_status: 'review_required', fulfillment_status: 'review_required', case_reason: 'UNDERPAID', next_action: { type: 'contact_support' } })
     payoutCompleted(r1)
-    expect((await f.webhook(r1)).deferred).toBe('invoice_not_allowlisted')
+    expect(await f.webhook(r1)).toMatchObject({ deferred: 'managed_not_attested', reason: 'UNDERPAID' })
 
     await f.bind(SUB2, WALLET2)
     const late = await buy(f, b, { cred: { jws: SUB2 } })
     const r2 = f.rowOf(late.o.order_id), payBy = Date.parse(late.o.next_action.pay_by)
     at(payBy + 60_000)
     payin(r2); payoutCompleted(r2)
-    expect((await f.webhook(r2)).deferred).toBe('invoice_not_allowlisted')
+    expect(await f.webhook(r2)).toMatchObject({ deferred: 'managed_not_attested', reason: 'LATE_PAYIN' })
     expect((await f.api('GET', '/v1/orders/' + late.o.order_id, { cred: { jws: SUB2 } })).json).toMatchObject({ payment_status: 'review_required', case_reason: 'LATE_PAYIN' })
     await sweepBitrefillFulfillments(f.env, Date.now())
     expect(f.calls.pay ?? 0).toBe(0)
@@ -712,13 +737,129 @@ describe('buyer delegations', () => {
     expect(legacy.status).toBe(404)
   })
 
-  it('a delegation is only as eligible as its buyer: removed from the wallet allowlist -> no new quote', async () => {
+  it('a delegation is only as eligible as its buyer: wallet removed from the allowlist -> 401 for every delegated call incl. reads and replays; the JWS buyer still reads', async () => {
     const f = await fixture()
     await f.bind()
     const d = (await f.api('POST', '/v1/buyer/delegations', { body: {} })).json
+    const q = (await f.api('POST', '/v1/quotes', { cred: { dlg: d.secret }, body: quoteBody(BRANDS[0]) })).json
+    const o = await f.api('POST', '/v1/orders', { cred: { dlg: d.secret }, body: orderBody(q.quote_id), idem: 'dlg-replay-0001' })
+    expect(o.status).toBe(201)
     f.env.GIFT_PILOT_WALLETS = WALLET2
-    expect((await f.api('POST', '/v1/quotes', { cred: { dlg: d.secret }, body: quoteBody(BRANDS[0]) })).status).toBe(404)
-    expect((await f.api('GET', '/v1/orders', { cred: { dlg: d.secret } })).status).toBe(200)
+    for (const [m, p, body, idem] of [['POST', '/v1/quotes', quoteBody(BRANDS[0]), ''], ['GET', '/v1/orders', undefined, ''], ['GET', '/v1/orders/' + o.json.order_id, undefined, ''],
+      ['POST', '/v1/orders', orderBody(q.quote_id), 'dlg-replay-0001'], ['GET', '/v1/catalog', undefined, '']] as const)
+      expect((await f.api(m, p, { cred: { dlg: d.secret }, body, idem })).status).toBe(401)
+    const web = await f.api('GET', '/v1/orders')
+    expect(web.status).toBe(200)
+    expect(web.json.orders.map((x: any) => x.order_id)).toEqual([o.json.order_id])
+  })
+
+  it('index never drops a live credential: 60 create/revoke rotations keep it listed, counted and usable; never more than 5 active', async () => {
+    const f = await fixture()
+    await f.bind()
+    const keep = (await f.api('POST', '/v1/buyer/delegations', { body: { label: 'long-lived' } })).json
+    for (let i = 0; i < 60; i++) {
+      const c = (await f.api('POST', '/v1/buyer/delegations', { body: { label: 'rot' + i } })).json
+      expect((await f.api('DELETE', '/v1/buyer/delegations/' + c.id)).status).toBe(200)
+    }
+    const list = (await f.api('GET', '/v1/buyer/delegations')).json.delegations
+    expect(list.filter((x: any) => x.status === 'active').map((x: any) => x.id)).toEqual([keep.id])
+    // 1 active + at most 20 kept history at the last create + the one revoked after it.
+    expect(list.length).toBeLessThanOrEqual(22)
+    expect((await f.api('GET', '/v1/orders', { cred: { dlg: keep.secret } })).status).toBe(200)
+    for (let i = 0; i < 4; i++) expect((await f.api('POST', '/v1/buyer/delegations', { body: {} })).status).toBe(201)
+    expect((await f.api('POST', '/v1/buyer/delegations', { body: {} })).json.error).toBe('DELEGATION_LIMIT_REACHED')
+    expect((await f.api('GET', '/v1/buyer/delegations')).json.delegations.filter((x: any) => x.status === 'active')).toHaveLength(5)
+    // A record no longer tracked by its owner's index never authenticates.
+    const owner = [...f.store.data.keys()].find(k => k.startsWith('dlg-owner:'))!
+    f.store.data.set(owner, (f.store.data.get(owner) as string[]).filter(x => x !== keep.id))
+    expect((await f.api('GET', '/v1/orders', { cred: { dlg: keep.secret } })).status).toBe(401)
+  })
+})
+
+describe('review fixes', () => {
+  it('A1: with BITREFILL_FUNDER_ALLOWED_INVOICES="*", late and underpaid managed orders are never paid; a non-managed allowlisted invoice settles as before', async () => {
+    const f = await fixture({ BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    await f.bind(); await f.bind(SUB2, WALLET2)
+    const under = await buy(f, BRANDS[0])
+    const r1 = f.rowOf(under.o.order_id)
+    payin(r1, { received: '1' }); payoutCompleted(r1)
+    expect(await f.webhook(r1)).toMatchObject({ deferred: 'managed_not_attested', reason: 'UNDERPAID' })
+    const late = await buy(f, BRANDS[1], { cred: { jws: SUB2 } })
+    const r2 = f.rowOf(late.o.order_id)
+    at(Date.parse(late.o.next_action.pay_by) + 60_000)
+    payin(r2); payoutCompleted(r2)
+    expect(await f.webhook(r2)).toMatchObject({ deferred: 'managed_not_attested', reason: 'LATE_PAYIN' })
+    await sweepBitrefillFulfillments(f.env, Date.now())
+    expect(f.calls.pay ?? 0).toBe(0)
+    expect(logs.join('\n')).toContain('gift ledger did not attest')
+    // Non-managed invoice, allowlisted by "*": settles exactly as before.
+    const invoiceId = crypto.randomUUID(), facts = { invoiceId, address: SINK, amountAtomic: 40_500_000n, expiresAt: new Date(Date.now() + 40 * 60_000).toISOString(), feeBps: 100, serviceFeeAtomic: 410_000n, callerPaysAtomic: 40_910_000n }
+    const row = { id: crypto.randomUUID(), appId: 'merchant_openrouter', orderId: 'bitrefill_' + invoiceId, status: 'payment_payout_completed', source: { chainId: '8453', tokenSymbol: 'USDC', amount: '40.96' },
+      destination: { chainId: '8453', receiverAddress: T3B, tokenSymbol: 'USDC', amount: '40.91', txHash: '0x' + '3'.repeat(64) },
+      metadata: { provider: 'bitrefill', bitrefill: { v: 1, ...facts, amountAtomic: '40500000', serviceFeeAtomic: '410000', callerPaysAtomic: '40910000', binding: await computeBitrefillBinding(ADMIN, facts) } } }
+    f.intents.rows.set(row.orderId, row)
+    expect((await f.webhook(row)).status).toBe('paid')
+    expect(f.calls.pay).toBe(1)
+  })
+
+  it('A1: ledger unreachable while the purchase API is on -> nothing paid, even with "*"', async () => {
+    const f = await fixture({ BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    await f.bind()
+    const { o } = await buy(f, BRANDS[0])
+    const row = f.rowOf(o.order_id)
+    payin(row); payoutCompleted(row)
+    f.env.GIFT_CARDS = { idFromName: () => ({}), get: () => ({ fetch: async () => { throw Error('ledger down') } }) }
+    expect((await f.webhook(row)).deferred).toBe('ledger_unavailable')
+    await sweepBitrefillFulfillments(f.env, Date.now())
+    expect(f.calls.pay ?? 0).toBe(0)
+  })
+
+  it('A2: 8- and 18-decimal source amounts: instructions, exact pay, 1-unit underpay, overpay', async () => {
+    const f = await fixture()
+    await f.bind()
+    const ln = 'lnbc' + 'q'.repeat(300)
+    f.intents.sourceReceiver = ln
+    const run = async (amount: string, received: string) => {
+      f.intents.sourceAmount = amount
+      const { o } = await buy(f, BRANDS[1], { source: { chainId: 'lightning', tokenSymbol: 'BTC' } })
+      expect(o.next_action).toMatchObject({ type: 'pay', payment: { chainId: 'lightning', tokenSymbol: 'BTC', amount, receiverAddress: ln } })
+      payin(f.rowOf(o.order_id), { received }); step()
+      return (await f.api('GET', '/v1/orders/' + o.order_id)).json
+    }
+    expect(await run('0.00030123', '0.00030123')).toMatchObject({ payment_status: 'received', paid: { amount: '0.00030123', currency: 'BTC' } })
+    expect(await run('0.00030123', '0.00030122')).toMatchObject({ payment_status: 'review_required', case_reason: 'UNDERPAID' })
+    expect(await run('0.000301230000000001', '0.000301230000000001')).toMatchObject({ payment_status: 'received', paid: { amount: '0.000301230000000001' } })
+    expect(await run('0.000301230000000001', '0.00030123')).toMatchObject({ payment_status: 'review_required', case_reason: 'UNDERPAID' })
+    expect(await run('0.000301230000000001', '0.000301230000000002')).toMatchObject({ payment_status: 'received', paid: { amount: '0.000301230000000002' } })
+  })
+
+  it('A3: flag off -> public create-invoice makes no ledger call (a throwing ledger stub changes nothing); flag on + ledger failure -> 503, no reservation, no outbound', async () => {
+    const create = async (env: any, invoiceId: string) => {
+      const r = await handleCreateInvoice(new Request(ORIGIN + '/v1/services/rozo-agent-api/create-invoice', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ provider: 'bitrefill', bitrefill: { invoiceId, address: SINK, amount: '30.5', expiresAt: new Date(Date.now() + 40 * 60_000).toISOString() }, source: { chainId: '8453', tokenSymbol: 'USDC' } }),
+      }), env)
+      return { status: r.status, body: await r.json() as any }
+    }
+    let ledgerCalls = 0
+    const throwing = { idFromName: () => { ledgerCalls++; throw Error('ledger down') }, get: () => { ledgerCalls++; throw Error('ledger down') } }
+    const off = await fixture({ GIFT_PURCHASE_API_ENABLED: undefined, BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    off.env.GIFT_CARDS = throwing
+    const a = await create(off.env, crypto.randomUUID())
+    const plain = await fixture({ GIFT_PURCHASE_API_ENABLED: undefined, BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    delete plain.env.GIFT_CARDS
+    const b = await create(plain.env, crypto.randomUUID())
+    expect(ledgerCalls).toBe(0)
+    expect(a.status).toBe(200)
+    expect([a.status, Object.keys(a.body).sort()]).toEqual([b.status, Object.keys(b.body).sort()])
+    expect(a.body.model).toBe('funder')
+    const on = await fixture({ BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    on.env.GIFT_CARDS = throwing
+    const before = on.fetches(), id = crypto.randomUUID()
+    const c = await create(on.env, id)
+    expect(c).toMatchObject({ status: 503, body: { error: 'RETRY_LATER' } })
+    expect(on.fetches()).toBe(before)
+    expect(await readBitrefillCapacityRecord(on.env, 'bitrefill_' + id)).toBeNull()
   })
 })
 

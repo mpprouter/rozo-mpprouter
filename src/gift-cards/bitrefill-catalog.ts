@@ -157,42 +157,11 @@ export function parseProductPackages(response:unknown,approved:ApprovedProduct):
   const packages=[...out.values()].sort((a,b)=>{const x=parseUsdcAtomic(a.face_amount),y=parseUsdcAtomic(b.face_amount);return x<y?-1:x>y?1:0})
   return {status:packages.length?'available':'sold_out',packages}
 }
-/**
- * Upstream search result filter. Keeps only rows whose id is an approved
- * product AND whose upstream country and currency equal that entry AND whose
- * name carries the brand word. Everything else (other regions, other brands,
- * malformed rows) is dropped. in_stock is kept only when boolean.
- */
-export function filterSearchResults(response:unknown,approved:ApprovedProduct[]):{product:ApprovedProduct,in_stock?:boolean}[]{
-  let rows:unknown
-  try{rows=fields(response).data}catch{return []}
-  if(!Array.isArray(rows))return []
-  const out:{product:ApprovedProduct,in_stock?:boolean}[]=[]
-  for(const raw of rows.slice(0,256)){
-    if(!raw||typeof raw!=='object'||Array.isArray(raw))continue
-    const r=raw as Record<string,unknown>
-    const country=r.country_code??r.country
-    if(r.country!==undefined&&r.country_code!==undefined&&r.country!==r.country_code)continue
-    const match=approved.find(a=>a.product_id===r.id&&a.billing_country===country&&a.face_currency===r.currency&&
-      typeof r.name==='string'&&BRAND_RULES[a.brand].name.test(r.name))
-    if(!match||out.some(x=>x.product===match))continue
-    out.push({product:match,...typeof r.in_stock==='boolean'&&{in_stock:r.in_stock}})
-  }
-  return out
-}
 /** Read-only GET of one product's JSON (bounded, no redirect, fixed errors). */
 export async function readBitrefillProductJson(apiKey:string,productId:string,fetcher:typeof fetch=fetch):Promise<unknown>{
-  return readJson(apiKey,'/v2/products/'+productId,productId,fetcher)
-}
-/** Read-only upstream search, GET /v2/products/search?q=&country=. */
-export async function searchBitrefillProducts(apiKey:string,query:string,country:string|null,fetcher:typeof fetch=fetch):Promise<unknown>{
-  if(!/^[\p{L}\p{N} ._-]{1,64}$/u.test(query)||(country!==null&&!/^[A-Z]{2}$/.test(country)))throw Error('provider catalog unavailable')
-  return readJson(apiKey,'/v2/products/search?q='+encodeURIComponent(query)+(country?'&country='+country:''),'search',fetcher)
-}
-async function readJson(apiKey:string,path:string,sku:string,fetcher:typeof fetch):Promise<unknown>{
   try{
-    if(!apiKey||/[\r\n]/.test(apiKey)||(sku!=='search'&&!SKU.test(sku)))throw Error('provider catalog unavailable')
-    const response=await fetcher(ORIGIN+path,{
+    if(!apiKey||/[\r\n]/.test(apiKey)||!SKU.test(productId))throw Error('provider catalog unavailable')
+    const response=await fetcher(ORIGIN+'/v2/products/'+productId,{
       method:'GET',headers:{Authorization:'Bearer '+apiKey,Accept:'application/json'},redirect:'error',
       signal:AbortSignal.timeout(15_000),
     })

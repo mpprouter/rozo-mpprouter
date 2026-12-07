@@ -29,11 +29,11 @@
  *    reopen and no top-up.
  */
 import { hash, type GiftEnv } from './auth'
-import { type ApprovedProduct, parseProductPackages, readBitrefillProductJson, searchBitrefillProducts, filterSearchResults, type ProductDetail } from './bitrefill-catalog'
+import { type ApprovedProduct, parseProductPackages, readBitrefillProductJson, type ProductDetail } from './bitrefill-catalog'
 import { BitrefillInvoiceDataError, type BitrefillProductSelection } from './bitrefill-procure'
 import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
-  pilotConfig, toScaled7, fromScaled7, type PilotInvoice, type PilotSupplier,
+  pilotConfig, type PilotInvoice, type PilotSupplier,
 } from './pilot'
 import { catalogProducts, catalogPublic, funderPrecheck, purchaseProductIds } from './purchase-config'
 import {
@@ -116,6 +116,21 @@ export const pjson = (b: unknown, status = 200, extra: Record<string, string> = 
 export const perr = (status: number, error: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) => pjson({ error, ...extra }, status, headers)
 const BRAND_LABEL: Record<string, string> = { NETFLIX: 'Netflix', STEAM: 'Steam' }
 const allowlisted = (env: GiftEnv, wallet: string) => !!wallet && env.GIFT_PILOT_WALLETS?.split(',').map(x => x.trim()).includes(wallet) === true
+/**
+ * Exact decimal at 18 fractional digits (BigInt, never floats). Source amounts
+ * can be native or Lightning coins with 8 to 18 decimals, beyond the 7-place
+ * toScaled7 the legacy pilot uses. null = not a plain decimal.
+ */
+export function exactDecimal(v: unknown): bigint | null {
+  if (typeof v === 'number') { if (!Number.isFinite(v) || v < 0) return null; v = String(v) }
+  if (typeof v !== 'string') return null
+  const m = /^(0|[1-9]\d{0,29})(?:\.(\d{1,18}))?$/.exec(v)
+  return m ? BigInt(m[1]) * 10n ** 18n + BigInt((m[2] ?? '').padEnd(18, '0')) : null
+}
+export function decimalString(n: bigint): string {
+  const whole = n / 10n ** 18n, frac = (n % 10n ** 18n).toString().padStart(18, '0').replace(/0+$/, '')
+  return frac ? whole + '.' + frac : String(whole)
+}
 const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase()
 const absent = (v: unknown) => v === undefined || v === null || v === ''
 
@@ -161,9 +176,9 @@ export class PurchaseLedger {
     if (!m || kind !== m[1] || req.method !== 'POST') return perr(404, 'NOT_FOUND')
     const rec = await this.store.get<{ order_id: string; owner: string }>('managed-invoice:' + m[2])
     if (kind === 'check') return pjson({ managed: !!rec })
-    if (!rec) return pjson({ permitted: false })
+    if (!rec) return pjson({ managed: false, permitted: false })
     let o = await this.store.get<FunderOrder>('o:' + rec.order_id)
-    if (!o || o.settlement !== 'funder' || o.invoice.invoice_id !== m[2]) return pjson({ permitted: false })
+    if (!o || o.settlement !== 'funder' || o.invoice.invoice_id !== m[2]) return pjson({ managed: true, permitted: false, reason: 'ORDER_MISSING' })
     const rozo = url.searchParams.get('rozo')
     // Refresh the payin evaluation first: lateness and underpayment are
     // decided here, before the settle path may pay anything.
@@ -173,7 +188,8 @@ export class PurchaseLedger {
     }
     const permitted = o.state === 'payment_received' && o.funding_verified === true && !o.case_reason &&
       !!o.rozo_payment_id && (!rozo || rozo === o.rozo_payment_id) && Date.parse(o.invoice.expires_at) > now()
-    return pjson({ permitted })
+    // reason: a fixed code for the operator alert (never buyer data).
+    return pjson({ managed: true, permitted, ...!permitted && { reason: o.case_reason ?? (o.funding_verified ? 'STATE_' + o.state.toUpperCase() : 'PAYIN_NOT_VERIFIED') } })
   }
 
   /** Authenticated purchase routes. `route` is the path after /__purchase. */
@@ -246,6 +262,12 @@ export class PurchaseLedger {
       })
       if (result === 'rate') return perr(429, 'RATE_LIMITED', {}, { 'Retry-After': String(Math.ceil(DELEGATION_RATE_WINDOW_MS / 1000)) })
       if (!result) return perr(401, 'UNAUTHENTICATED')
+      // A delegation is only as eligible as its buyer, for EVERY operation
+      // including reads: the bound wallet must still be the owner's pinned
+      // wallet and on GIFT_PILOT_WALLETS right now. (Web-session JWS reads stay
+      // allowed after revocation, as in the legacy pilot.)
+      const pinned = await this.store.get<string>('owner-wallet:' + result.owner)
+      if (!pinned || pinned !== result.wallet || !allowlisted(this.env, result.wallet)) return perr(401, 'UNAUTHENTICATED')
       return { kind: 'delegation', owner: result.owner, wallet: result.wallet, delegation: result }
     }
     return perr(401, 'UNAUTHENTICATED')
@@ -278,10 +300,19 @@ export class PurchaseLedger {
     return await this.eligibleWallet(ctx) ? null : perr(404, 'NOT_FOUND')
   }
   /** Live product detail, cached CATALOG_TTL_MS, bounded per UTC day. null = unknown. */
+  private detailFlights = new Map<string, Promise<{ detail: ProductDetail; observed: number } | null>>()
   private async detail(p: ApprovedProduct, cachedOnly = false): Promise<{ detail: ProductDetail; observed: number } | null> {
     const key = 'pcat-detail:' + p.brand + ':' + p.billing_country + ':' + p.product_id
     const cached = await this.store.get<{ detail: ProductDetail | null; observed: number }>(key)
     if (cachedOnly || (cached && cached.observed + CATALOG_TTL_MS > now())) return cached?.detail ? { detail: cached.detail, observed: cached.observed } : null
+    // Concurrent identical lookups share one upstream call.
+    const flying = this.detailFlights.get(key)
+    if (flying) return flying
+    const run = this.readDetail(p, key, cached)
+    this.detailFlights.set(key, run)
+    try { return await run } finally { if (this.detailFlights.get(key) === run) this.detailFlights.delete(key) }
+  }
+  private async readDetail(p: ApprovedProduct, key: string, cached: { detail: ProductDetail | null; observed: number } | undefined) {
     const admitted = await this.store.transaction(async tx => {
       const k = 'pcat-rate:' + iso(now()).slice(0, 10), n = await tx.get<number>(k) ?? 0
       if (n >= CATALOG_DAILY_LIMIT) return false
@@ -307,26 +338,24 @@ export class PurchaseLedger {
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
     const query = (q.get('query') ?? '').trim(), country = (q.get('country') ?? '').trim().toUpperCase(), category = (q.get('category') ?? '').trim()
-    if (query.length > 64 || (country && !/^[A-Z]{2}$/.test(country))) return perr(422, 'INPUT_REQUIRED', { fields: [query.length > 64 ? 'query' : 'country'] })
+    const badQuery = query.length > 64 || !/^[\p{L}\p{N} ._-]*$/u.test(query)
+    if (badQuery || (country && !/^[A-Z]{2}$/.test(country))) return perr(422, 'INPUT_REQUIRED', { fields: [badQuery ? 'query' : 'country'] })
     let candidates = catalogProducts(this.env).filter(p => !country || p.billing_country === country)
     if (category && category !== 'gift_card') candidates = []
+    // Search is answered from the approved list only (only approved products
+    // can ever be returned), filtered locally by brand / product id. There is
+    // no upstream search call: inventory comes from detail(), which shares
+    // the persisted daily budget, the cache and request coalescing. A product
+    // whose live detail contradicts its approved country or currency is
+    // never shown as available (detail() reads it as unknown).
+    if (query) {
+      const ql = query.toLowerCase()
+      candidates = candidates.filter(p => p.product_id.includes(ql) || p.brand.toLowerCase().includes(ql) || (BRAND_LABEL[p.brand] ?? '').toLowerCase().includes(ql))
+    }
     const items = []
-    if (query && candidates.length) {
-      // Upstream search: only rows matching an approved entry (id, country,
-      // currency, brand name) survive; other regions are dropped.
-      let found: { product: ApprovedProduct; in_stock?: boolean }[] | null = null
-      try { found = filterSearchResults(await searchBitrefillProducts(this.env.BITREFILL_API_KEY ?? '', query, country || null), candidates) } catch { found = null }
-      const t = now()
-      if (found) for (const f of found) items.push(this.item(f.product, { status: f.in_stock === undefined ? 'unknown' : f.in_stock ? 'available' : 'sold_out', observed: f.in_stock === undefined ? null : t }))
-      else {
-        const ql = query.toLowerCase()
-        for (const p of candidates.filter(p => p.product_id.includes(ql) || p.brand.toLowerCase().includes(ql))) items.push(this.item(p, { status: 'unknown', observed: null }))
-      }
-    } else {
-      for (const p of candidates) {
-        const d = await this.detail(p)
-        items.push(this.item(p, d ? { status: d.detail.status, observed: d.observed } : { status: 'unknown', observed: null }))
-      }
+    for (const p of candidates) {
+      const d = await this.detail(p)
+      items.push(this.item(p, d ? { status: d.detail.status, observed: d.observed } : { status: 'unknown', observed: null }))
     }
     return pjson({ items })
   }
@@ -709,19 +738,20 @@ export class PurchaseLedger {
   private verifyCreated(row: any, o: FunderOrder): { ok: true; payment: PaymentInstructions; expiresAt?: number } | { ok: false; reason: string } {
     const src = row?.source ?? {}, dest = row?.destination ?? {}
     const facts = readBitrefillFacts(row)
-    const total = toScaled7(o.pricing.total)
+    const total = exactDecimal(o.pricing.total)
     const sym = String(src.tokenSymbol ?? '').toUpperCase()
     const wantSym = o.source.chainId === 'lightning' ? 'BTC' : o.source.tokenSymbol.toUpperCase()
     const identity = typeof row?.id === 'string' && (row.appId ?? row.app_id) === OPENROUTER_APP_ID && (row.orderId ?? row.order_id) === o.intents_order_id &&
       (!o.rozo_payment_id || row.id === o.rozo_payment_id)
     const destination = String(dest.chainId ?? '') === '8453' && String(dest.tokenSymbol ?? '').toUpperCase() === 'USDC' &&
       (absent(dest.tokenAddress) || same(dest.tokenAddress, BASE_USDC)) && same(dest.receiverAddress, o.funder) &&
-      total !== null && toScaled7(dest.amount) === total
+      total !== null && exactDecimal(dest.amount) === total
     const bound = !!facts && facts.invoiceId === o.invoice.invoice_id && facts.address === o.invoice.address.toLowerCase() &&
       facts.amountAtomic === parseUsdcAtomic(o.invoice.amount) && formatUsdcAtomic(facts.callerPaysAtomic) === o.pricing.total && facts.feeBps === BITREFILL_FEE_BPS
-    const receiver = typeof src.receiverAddress === 'string' && src.receiverAddress.length >= 20 && src.receiverAddress.length <= 128 &&
-      !same(src.receiverAddress, o.invoice.address) && !same(src.receiverAddress, o.funder)
-    const paySource = String(src.chainId ?? '') === o.source.chainId && sym === wantSym && (toScaled7(src.amount) ?? 0n) > 0n && receiver
+    // Lightning invoices are long bech32 strings; addresses are short.
+    const receiver = typeof src.receiverAddress === 'string' && src.receiverAddress.length >= 20 && src.receiverAddress.length <= 2048 &&
+      !/[\u0000-\u001f\s]/.test(src.receiverAddress) && !same(src.receiverAddress, o.invoice.address) && !same(src.receiverAddress, o.funder)
+    const paySource = String(src.chainId ?? '') === o.source.chainId && sym === wantSym && (exactDecimal(src.amount) ?? 0n) > 0n && receiver
     if (!identity || !destination || !bound) return { ok: false, reason: 'FUNDER_DESTINATION_MISMATCH' }
     if (!paySource) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const exp = row?.expiresAt === undefined || row?.expiresAt === null ? undefined : Date.parse(String(row.expiresAt))
@@ -747,13 +777,13 @@ export class PurchaseLedger {
     const paidOut = INTENTS_PAID_OUT.has(status)
     if (!paidOut && !INTENTS_PAYIN_DETECTED.has(status)) return
     const v = this.verifyCreated(row, o)
-    if (!v.ok || v.payment.rozoPaymentId !== o.payment.rozoPaymentId || toScaled7(v.payment.amount) !== toScaled7(o.payment.amount) ||
+    if (!v.ok || v.payment.rozoPaymentId !== o.payment.rozoPaymentId || exactDecimal(v.payment.amount) !== exactDecimal(o.payment.amount) ||
       v.payment.receiverAddress !== o.payment.receiverAddress) {
       await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'PAYIN_EVIDENCE_MISMATCH' })
       return
     }
     const src = row.source ?? {}
-    const want = toScaled7(src.amount), got = toScaled7(src.amountReceived)
+    const want = exactDecimal(src.amount), got = exactDecimal(src.amountReceived)
     const confirmed = typeof src.confirmedAt === 'string' ? Date.parse(src.confirmedAt) : NaN
     if (got === null || !Number.isFinite(confirmed)) {
       // Never advance on partial evidence; review after a bounded wait.
@@ -761,7 +791,7 @@ export class PurchaseLedger {
       else if (now() - o.evidence_since >= EVIDENCE_TIMEOUT_MS) await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'PAYIN_EVIDENCE_INCOMPLETE' })
       return
     }
-    const paid_amount = fromScaled7(got)
+    const paid_amount = decimalString(got)
     if (want === null || got < want) {
       await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'UNDERPAID', funding_verified: false, paid_amount })
       return
