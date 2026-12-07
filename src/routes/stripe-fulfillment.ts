@@ -381,8 +381,13 @@ export async function readDailySpentAtomic(
 
 // Local mirror of the fail-closed daily cap default so the caller-side ledger
 // can reject BEFORE calling pay-invoice (defence in depth — pay-invoice also
-// enforces its own cap). Overridable via STRIPE_FULFILLMENT_DAILY_CAP_USD.
-const DEFAULT_DAILY_CAP_ATOMIC = 200_000_000n // $200 in 6-dp USDC
+// enforces its own cap). Overridable via STRIPE_FULFILLMENT_DAILY_CAP_USD,
+// which is not set in production (the Worker is at the 128 text binding
+// limit), so this default IS the production cap. Kept equal to the signer's
+// STRIPE_DAILY_CAP_ATOMIC on pay-invoice (120 USD since 2026-12-07; was 200
+// here) so the quote/create pre-check refuses what the signer would refuse.
+// Change both together.
+const DEFAULT_DAILY_CAP_ATOMIC = 120_000_000n // $120 in 6-dp USDC
 
 function dailyCapAtomic(env: Env): bigint {
   const raw = env.STRIPE_FULFILLMENT_DAILY_CAP_USD
@@ -460,7 +465,7 @@ export async function checkStripeDailyHeadroom(
 /**
  * Cap for the 'coinbase' ledger, from COINBASE_SETTLE_DAILY_CAP_USD.
  *
- * No default value on purpose: the Stripe default ($200/day) is far below the
+ * No default value on purpose: the Stripe default ($120/day) is far below the
  * Coinbase line's normal daily volume (single native orders go up to $12,750), so
  * reusing it would stop OpenRouter delivery. Until the variable is set the
  * ledger runs in record-only mode: every settlement is still counted, nothing

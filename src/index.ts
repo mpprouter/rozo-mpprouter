@@ -695,12 +695,13 @@ export interface Env extends GiftEnv {
   // (defence in depth — pay-invoice enforces its own fail-closed cap too).
   // quote-invoice and create-invoice also refuse a Stripe invoice that would
   // not fit today's remaining allowance (advisory, no reservation). Defaults
-  // to $200 when unset. Set in wrangler.toml [vars], equal to the signer cap.
+  // to $120 when unset (equal to the signer cap). Not set in production: the
+  // Worker is at the 128 text binding limit.
   STRIPE_FULFILLMENT_DAILY_CAP_USD?: string
   // Daily cap (USD) for the Coinbase settle path's own spend ledger
   // (coinbase-daily-spent:<UTC day>, webhook.ts settleCoinbaseEvent). Unset =
   // record-only: settlements are counted but never refused. There is no code
-  // default because the Stripe $200 default would block normal Coinbase
+  // default because the Stripe $120 default would block normal Coinbase
   // volume.
   COINBASE_SETTLE_DAILY_CAP_USD?: string
 
