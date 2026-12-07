@@ -41,7 +41,13 @@
  */
 
 import type { Env } from '../index'
-import { orderKey, txIndexKey, type OrderLedgerEntry } from '../services/order-ledger'
+import {
+  orderKey,
+  txIndexKey,
+  UNKNOWN_PROTOCOL,
+  type OrderLedgerEntry,
+  type PaymentProtocol,
+} from '../services/order-ledger'
 import { checkAndBumpWindowLimit } from '../mpp/rate-limit-do'
 
 const DEFAULT_LIMIT = 25
@@ -101,6 +107,11 @@ export interface PublicLedgerRow {
   ts: string
   /** Service slug, e.g. `firecrawl_scrape` — matches `id` in /v1/services/catalog. */
   service: string
+  /**
+   * x402 | mpp_charge | mpp_session, or `unknown` for a row written before
+   * 2026-12-07 that never recorded how it was paid. Never inferred.
+   */
+  protocol: PaymentProtocol | typeof UNKNOWN_PROTOCOL
   /** Stellar G... address of the payer, or null when the payment dialect did not expose it. */
   payer: string | null
   /** Amount quoted and charged for this call, in USD, as a decimal string. */
@@ -181,6 +192,7 @@ export function toPublicRow(entry: OrderLedgerEntry, lists: PayerLists): PublicL
     order_id: entry.order_id,
     ts: entry.ts,
     service: entry.route_id,
+    protocol: entry.protocol ?? UNKNOWN_PROTOCOL,
     payer: entry.payer,
     amount_usd: entry.amount_usd,
     settlement_tx: entry.settlement_ref,
@@ -191,6 +203,13 @@ export function toPublicRow(entry: OrderLedgerEntry, lists: PayerLists): PublicL
     internal,
     attribution,
   }
+}
+
+/** Rows per protocol, only for protocols present. */
+export function countByProtocol(rows: PublicLedgerRow[]): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const r of rows) out[r.protocol] = (out[r.protocol] ?? 0) + 1
+  return out
 }
 
 function parseAddressList(raw: string | undefined): Set<string> {
@@ -292,6 +311,9 @@ export async function handleLedger(request: Request, env: Env): Promise<Response
   return json(200, {
     ok: true,
     count: entries.length,
+    // Row counts by protocol for THIS page only; window-wide totals are on
+    // /v1/stats. Legacy rows count under `unknown`.
+    by_protocol: countByProtocol(entries),
     // Oldest first — see the file header. `next_cursor` is null on the last page.
     order: 'ts_asc',
     entries,

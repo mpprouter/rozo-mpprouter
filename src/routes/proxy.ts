@@ -66,7 +66,14 @@ import { claimTempoLowBalanceAlertSlot, getTempoTokenBalance, LOW_BALANCE_THRESH
 import { checkSessionPreflight } from '../mpp/session-preflight'
 import { extractStellarAddress, type JobAuthRecord } from './job-status'
 import { checkAndBumpDailyLimit, peekDailyLimit, secondsUntilUtcMidnight, utcDateKey } from '../mpp/rate-limit-do'
-import { newOrderId, recordOrder, updateOrderRefundStatus, type RefundStatus } from '../services/order-ledger'
+import {
+  mppProtocolForAuthKind,
+  newOrderId,
+  recordOrder,
+  updateOrderRefundStatus,
+  type PaymentProtocol,
+  type RefundStatus,
+} from '../services/order-ledger'
 import {
   getAllowedMethodsWithOverlay,
   getRouteWithOverlay,
@@ -2693,6 +2700,11 @@ export async function handleProxy(
     return wrapped
   }
 
+  // Ledger protocol for every order row this MPP path writes. stellar.x402
+  // returned earlier and records its own rows as 'x402'; passthrough and
+  // unauthenticated requests never reach a write. Mirrors X-Payment-Method.
+  const mppLedgerProtocol: PaymentProtocol = mppProtocolForAuthKind(authKind)
+
   if (authKind === 'stellar.channel' && !channelVoucher) {
     const response = new Response(JSON.stringify({
       error: 'Channel payment verified but delivery stopped for refund safety',
@@ -2842,6 +2854,7 @@ export async function handleProxy(
         order_id: orderId,
         ts: new Date().toISOString(),
         route_id: route.id,
+        protocol: mppLedgerProtocol,
         payer: settledPayment.payer ?? null,
         amount_usd: baseUnitsToDecimalString(parsed.request.amount, TEMPO_DEFAULT_DECIMALS),
         upstream_currency: parsed.request.currency,
@@ -2933,6 +2946,7 @@ export async function handleProxy(
         order_id: failedLegOrderId,
         ts: new Date().toISOString(),
         route_id: route.id,
+        protocol: mppLedgerProtocol,
         payer: settledPayment.payer ?? null,
         amount_usd: baseUnitsToDecimalString(parsed.request.amount, TEMPO_DEFAULT_DECIMALS),
         upstream_currency: parsed.request.currency,
@@ -3104,6 +3118,7 @@ export async function handleProxy(
       order_id: newOrderId(),
       ts: new Date().toISOString(),
       route_id: route.id,
+      protocol: mppLedgerProtocol,
       payer: settledPayment?.payer ?? null,
       amount_usd: baseUnitsToDecimalString(parsed.request.amount, TEMPO_DEFAULT_DECIMALS),
       upstream_currency: parsed.request.currency,

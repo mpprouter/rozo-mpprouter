@@ -34,7 +34,8 @@ function order(o: Partial<any> & { route_id: string; ts: string }) {
 const MIGRATION =
   readFileSync(new URL('../migrations-metrics/0002_order_ledger_stats.sql', import.meta.url), 'utf8') +
   readFileSync(new URL('../migrations-metrics/0003_order_ledger_stats_settled.sql', import.meta.url), 'utf8') +
-  readFileSync(new URL('../migrations-metrics/0004_order_ledger_stats_upstream_ok.sql', import.meta.url), 'utf8')
+  readFileSync(new URL('../migrations-metrics/0004_order_ledger_stats_upstream_ok.sql', import.meta.url), 'utf8') +
+  readFileSync(new URL('../migrations-metrics/0006_order_ledger_stats_protocol.sql', import.meta.url), 'utf8')
 
 /**
  * D1 stub: `order_ledger_stats` SQL runs against a real in-memory SQLite
@@ -387,5 +388,74 @@ describe('getStats last_verified_at', () => {
     expect((await getStats(e, '30d')).services[0].last_verified_at).toBeNull()
     db.prepare(UPSERT_ORDER_STATS_SQL).run(row.order_id, row.created_at, row.service_id, row.amount_micros, row.payer_digest, row.refunded, row.settled, row.upstream_ok)
     expect((await getStats(e, '30d')).services[0].last_verified_at).toBe(t1)
+  })
+})
+
+describe('getStats by_protocol', () => {
+  function kvEnv(db = metricsDb()): Env {
+    const store = new Map<string, string>()
+    return {
+      MPP_STORE: {
+        put: async (k: string, v: string) => void store.set(k, v),
+        get: async (k: string) => store.get(k) ?? null,
+      },
+      ROUTE_METRICS_DB: db,
+      LEDGER_INTERNAL_PAYERS: INTERNAL,
+    } as unknown as Env
+  }
+  const read = (e: Env) => getStats({ ...e, MPP_STORE: forbiddenKv } as unknown as Env, '30d')
+
+  it('splits commerce by protocol and reports legacy rows as unknown', async () => {
+    const e = kvEnv()
+    const rows = [
+      order({ route_id: 'exa_search', ts: iso(now - 1000), protocol: 'x402', amount_usd: '1' }),
+      order({ route_id: 'exa_search', ts: iso(now - 2000), protocol: 'x402', amount_usd: '2', payer: BUYER_B }),
+      order({ route_id: 'exa_search', ts: iso(now - 3000), protocol: 'mpp_charge', amount_usd: '4' }),
+      order({ route_id: 'exa_search', ts: iso(now - 4000), protocol: 'mpp_session', amount_usd: '8', payer: INTERNAL }),
+      order({ route_id: 'exa_search', ts: iso(now - 5000), protocol: 'x402', amount_usd: '16', settlement_status: 'failed', settlement_ref: null }),
+      order({ route_id: 'exa_search', ts: iso(now - 6000), amount_usd: '32' }), // legacy: no protocol
+    ]
+    for (const raw of rows) await recordOrder(e, JSON.parse(raw))
+    const s = await read(e)
+    expect(s.by_protocol).toEqual([
+      { protocol: 'mpp_charge', calls: 1, unsettled_calls: 0, internal_calls: 0, volume_usd: '4' },
+      { protocol: 'mpp_session', calls: 0, unsettled_calls: 0, internal_calls: 1, volume_usd: '0' },
+      { protocol: 'unknown', calls: 1, unsettled_calls: 0, internal_calls: 0, volume_usd: '32' },
+      { protocol: 'x402', calls: 2, unsettled_calls: 1, internal_calls: 0, volume_usd: '3' },
+    ])
+    // The split adds up to the existing totals.
+    expect(s.by_protocol!.reduce((n, p) => n + p.calls, 0)).toBe(s.totals.calls)
+  })
+
+  it('a refund update keeps the stored protocol, and a legacy re-upsert never sets one', async () => {
+    const db = metricsDb()
+    const e = kvEnv(db)
+    const tagged = JSON.parse(order({ route_id: 'exa_search', ts: iso(now - 1000), protocol: 'mpp_charge', refund_status: 'pending' }))
+    const legacy = JSON.parse(order({ route_id: 'exa_search', ts: iso(now - 2000), refund_status: 'pending' }))
+    await recordOrder(e, tagged)
+    await recordOrder(e, legacy)
+    await updateOrderRefundStatus(e, tagged.order_id, 'refunded')
+    await updateOrderRefundStatus(e, legacy.order_id, 'refunded')
+    const got = db.sqlite.prepare('SELECT order_id, protocol, refunded FROM order_ledger_stats ORDER BY order_id').all() as any[]
+    expect(got.find((r) => r.order_id === tagged.order_id)).toMatchObject({ protocol: 'mpp_charge', refunded: 1 })
+    expect(got.find((r) => r.order_id === legacy.order_id)).toMatchObject({ protocol: null, refunded: 1 })
+  })
+
+  it('before migration 0006: writes still land without protocol and only the split is null', async () => {
+    const sqlite = new DatabaseSync(':memory:')
+    const pre =
+      readFileSync(new URL('../migrations-metrics/0002_order_ledger_stats.sql', import.meta.url), 'utf8') +
+      readFileSync(new URL('../migrations-metrics/0003_order_ledger_stats_settled.sql', import.meta.url), 'utf8') +
+      readFileSync(new URL('../migrations-metrics/0004_order_ledger_stats_upstream_ok.sql', import.meta.url), 'utf8')
+    const db = metricsDb([], [], sqlite)
+    // metricsDb applied the full MIGRATION; rebuild the table without the column.
+    sqlite.exec('DROP TABLE order_ledger_stats')
+    sqlite.exec(pre)
+    const e = kvEnv(db)
+    await recordOrder(e, JSON.parse(order({ route_id: 'exa_search', ts: iso(now - 1000), protocol: 'x402', amount_usd: '1' })))
+    const s = await read(e)
+    expect(s.totals.calls).toBe(1)
+    expect(s.truncated).toBe(false)
+    expect(s.by_protocol).toBeNull()
   })
 })
