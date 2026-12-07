@@ -161,19 +161,25 @@ function isTimeoutError(e: unknown): boolean {
 /**
  * A row read back after a create that gave no answer (timeout or thrown
  * fetch) is reused only when it is provably the order this request tried to
- * create: same app and invoice key, a Base USDC source, and the exact price
- * (pendingPricingMatches: caller-pays amount and pricing tuple, never the
- * retired funder, the tier wallet when the flag is on). Anything else, or a
- * row missing those fields, is a mismatch and fails closed.
+ * create: same app and invoice key, a Base USDC source, a Base USDC
+ * destination paying exactly the receiver the create sent (whatever the tier
+ * flag), and the exact price (pendingPricingMatches: caller-pays amount and
+ * pricing tuple, never the retired funder). Anything else, or a row missing
+ * those fields, is a mismatch and fails closed.
  */
-export function isSameAlphaOrder(row: any, a: AlphaOrderArgs, expectedFunder: string | undefined): boolean {
+export function isSameAlphaOrder(row: any, a: AlphaOrderArgs, receiver: string): boolean {
   if (!row || typeof row !== 'object') return false
   if (row.appId !== OPENROUTER_APP_ID || row.orderId !== a.invoiceKey) return false
   const source = row.source
   if (!source || typeof source !== 'object') return false
   if (String(source.chainId) !== '8453' || source.tokenSymbol !== 'USDC') return false
   if (typeof source.amount !== 'string') return false
-  return pendingPricingMatches(row, a.pricing, expectedFunder)
+  const destination = row.destination
+  if (!destination || typeof destination !== 'object') return false
+  if (String(destination.chainId) !== '8453' || destination.tokenSymbol !== 'USDC') return false
+  // A defined expected receiver makes paysOtherThanTier compare it, and a
+  // missing receiver on the row is a mismatch.
+  return pendingPricingMatches(row, a.pricing, receiver)
 }
 
 export async function ensureAlphaBusinessOrder(
@@ -247,7 +253,7 @@ export async function ensureAlphaBusinessOrder(
     const failure = isTimeoutError(e) ? 'create_timeout' as const : 'create_threw' as const
     const back = await lookupIntentsOrder(env, OPENROUTER_APP_ID, a.invoiceKey, AbortSignal.timeout(ORDER_TIMEOUT_MS))
     if (back.state !== 'found') return { ok: false, reason: failure }
-    if (!isSameAlphaOrder(back.row, a, alphaFunder.expectedFunder) || wrongAlphaReceiver(back.row)) {
+    if (!isSameAlphaOrder(back.row, a, alphaFunder.address) || wrongAlphaReceiver(back.row)) {
       console.warn('[tron-ton-alpha] business order read back after a failed create does not match; not reused', failure)
       return { ok: false, reason: failure }
     }

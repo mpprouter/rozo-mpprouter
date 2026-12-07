@@ -761,6 +761,11 @@ describe('tron-ton-alpha option: the invoice business order (delivery gap, 2026-
       ['another pricing tuple', (b: any) => ({ metadata: { ...b.metadata, serviceFee: '9' } })],
       ['the retired funder', (b: any) => ({ destination: { ...b.destination, receiverAddress: RETIRED_FUNDER_ADDRESS_20261124 } })],
       ['no source at all', (_b: any) => ({ source: undefined })],
+      // Tier flag off (makeEnv default): the receiver is still bound to the one the create sent.
+      ['another receiver (tier flag off)', (b: any) => ({ destination: { ...b.destination, receiverAddress: '0x1111111111111111111111111111111111111111' } })],
+      ['no receiver (tier flag off)', (b: any) => ({ destination: { chainId: '8453', tokenSymbol: 'USDC' } })],
+      ['no destination at all', (_b: any) => ({ destination: undefined })],
+      ['a destination on another chain', (b: any) => ({ destination: { ...b.destination, chainId: '56' } })],
     ])('a read-back order with %s is never reused: 502, alert kept', async (_n, change) => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
       let sent: any = null
