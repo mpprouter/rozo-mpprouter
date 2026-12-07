@@ -296,6 +296,7 @@ export function createGuardedSigner(keypair, policy) {
     address: signer,
     signAuthEntry: async (preimageB64) => {
       if (used) throw new Error('refusing a second auth signature for one payment')
+      if (typeof policy.deadlineMs === 'number' && Date.now() > policy.deadlineMs) throw new Error('refusing to sign: quote expired')
       const bad = checkAuthPreimage(preimageB64, { ...policy, signer })
       if (bad) throw new Error(`refusing to sign: ${bad}`)
       used = true
@@ -348,10 +349,11 @@ export async function loadSignerFromEnv({
   const { ExactStellarScheme } = await import('@x402/stellar/exact/client')
   return {
     address,
-    async buildPayload(requirement) {
+    async buildPayload(requirement, { deadlineMs } = {}) {
       // Fresh guarded signer per payment: one signature, policy-checked.
       const maxLedger = maxExpirationLedger(await horizonLatestLedger(), requirement.maxTimeoutSeconds)
       const guarded = createGuardedSigner(keypair, {
+        deadlineMs,
         payTo: requirement.payTo,
         amountUnits: BigInt(requirement.amount),
         maxLedger,
@@ -439,7 +441,9 @@ export async function payX402Once({
   }
   let xdrB64
   try {
-    xdrB64 = await signer.buildPayload(v.requirement)
+    xdrB64 = await signer.buildPayload(v.requirement, {
+      deadlineMs: fetchedAtMs + v.requirement.maxTimeoutSeconds * 1000 - QUOTE_SAFETY_MARGIN_MS,
+    })
   } catch (e) {
     return { ...base, http_status: 402, amount_usd: amountUsd, verdict: 'FAIL', blame: 'us', detail: `building signed payload failed (not sent): ${redactSecrets(e?.message || e).slice(0, 200)}` }
   }

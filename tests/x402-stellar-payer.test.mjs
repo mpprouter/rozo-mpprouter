@@ -214,6 +214,10 @@ describe('guarded signer (checks the preimage before the key is used)', () => {
     expect(spy).not.toHaveBeenCalled()
     spy.mockRestore()
   })
+  it('refuses to sign after the quote deadline', async () => {
+    const g = createGuardedSigner(payer, { payTo, amountUnits: 30_000n, maxLedger: 1000, deadlineMs: Date.now() - 1 })
+    await expect(g.signAuthEntry(preimage())).rejects.toThrow(/expired/)
+  })
   it('expiration bound tracks the quote window', () => {
     expect(maxExpirationLedger(100, 300)).toBe(100 + 75 + 20)
   })
