@@ -102,15 +102,34 @@ export interface NativeSourceDef {
  * change the order cap"); keep it equal to rozo-intents-api app_config
  * NATIVE_MAX_ORDER_USD_merchant_openrouter and NATIVE_MAX_ORDER_USD_ZEC, the
  * checkout (rozo-rescue-landing site/assets/js/caps.js) and rozo-checkout-mcp
- * src/coins.ts. Native: amount <= cap. ZEC: strictly below (ZEC_MAX_USD).
- * The NATIVE_MAX_USD env var still overrides the native default.
+ * src/coins.ts. Native: amount <= cap. ZEC has its own cap (ZEC_MAX_USD).
+ * The NATIVE_MAX_USD env var still overrides the native default (not ZEC).
+ * Every non-native source (stablecoins, Lightning) has the same default
+ * cap on the invoice amount (orderCapUsdFor).
  * History: 3500 from 2026-11-24 after both funder tier phases went live
  * (founder "3500"), 1200 earlier on 2026-11-24 (founder "maybe update to
  * 1200 first"), native 12750 / ZEC 11699.99 from 2026-11-18.
  */
 export const ORDER_CAP_USD = 3500
-/** ZEC: intents refuses at >= NATIVE_MAX_ORDER_USD_ZEC, so the router stops a cent below. */
-export const ZEC_MAX_USD = ORDER_CAP_USD - 0.01
+/**
+ * Transparent ZEC cap on callerPays, its own constant (not derived from
+ * ORDER_CAP_USD, not changed by NATIVE_MAX_USD). intents refuses at >=
+ * NATIVE_MAX_ORDER_USD_ZEC (5000), so the router stops a cent below.
+ * History: 4999.99 from 2026-12-07 (founder-approved per-order caps),
+ * ORDER_CAP_USD - 0.01 (3499.99) before.
+ */
+export const ZEC_MAX_USD = 4999.99
+/**
+ * Funder ceiling for an order-backed Coinbase invoice (funder-address.ts
+ * funderOrderCapAtomic, kind 'coinbase'), on the invoice amount the funder
+ * signs for. The largest customer-side cap of any source (ZEC_MAX_USD on
+ * callerPays, so its invoice is below it); every other source stays at its
+ * own lower cap through orderCapUsdFor. Must be <= the signer's
+ * ORDER_CAP_USD (rozo-signer secret and KMS tier signer Lambda) and below the
+ * intents merchant_destination_tiers T3A band. Every other funder kind
+ * (Stripe, Bitrefill, TRON / TON alpha, no-order payments) keeps ORDER_CAP_USD.
+ */
+export const FUNDER_COINBASE_ORDER_CAP_USD = 5000
 
 export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
   '8453': { symbol: 'ETH', tokenAddress: '0x0000000000000000000000000000000000000000' },
@@ -131,10 +150,10 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
     symbol: 'ZEC',
     tokenAddress: '',
     provider: 'near',
-    // Strictly below ORDER_CAP_USD like the custody rail (intents
-    // NATIVE_MAX_ORDER_USD_ZEC under the 13,500 hard cap). Was 11699.99 from
-    // 2026-11-18, 3199.99 from 2026-11-14, 3500 from 2026-10-23, 3200 from
-    // 2026-10-21, 2000 before.
+    // ZEC_MAX_USD, a cent below intents NATIVE_MAX_ORDER_USD_ZEC, like the
+    // custody rail. Was 3499.99 before 2026-12-07, 11699.99 from 2026-11-18,
+    // 3199.99 from 2026-11-14, 3500 from 2026-10-23, 3200 from 2026-10-21,
+    // 2000 before.
     maxUsd: ZEC_MAX_USD,
     etaSeconds: 480,
     refundAddressRequired: true,
@@ -307,9 +326,9 @@ export const ZEC_CUSTODY_LINK_SAFETY_MARGIN_MIN = 10
 export const ZEC_BLOCK_TARGET_SECONDS = 75
 
 /**
- * ZEC def overrides when ZEC_RAIL = custody. G must stay strictly below the
- * customer cap ORDER_CAP_USD (intents NATIVE_MAX_ORDER_USD_ZEC under the
- * 13,500 hard cap); intents stays the final gate. Was 11699.99 from
+ * ZEC def overrides when ZEC_RAIL = custody. G must stay strictly below
+ * intents NATIVE_MAX_ORDER_USD_ZEC (ZEC_MAX_USD, under the 13,500 hard cap);
+ * intents stays the final gate. Was 3499.99 before 2026-12-07, 11699.99 from
  * 2026-11-18, 3199.99 from 2026-11-14, 3499.99 from 2026-10-23, $1100 before 2026-10-21.
  * No arrival estimate: block times vary and the checkout must not promise one,
  * so sourceMeta omits eta_seconds for this rail.
@@ -587,19 +606,59 @@ export function isNativeSymbol(chainId: string, tokenSymbol: string): boolean {
 /** Upper bound on callerPays for a native source: ORDER_CAP_USD incl. fee
  *  (intents NATIVE_MAX_ORDER_USD_merchant_openrouter under the
  *  MAX_NATIVE_PAYIN_USD 13,500 hard cap), unless the NATIVE_MAX_USD env var
- *  sets another value. Coins with their own lower maxUsd (POL, ZEC, BTC) keep
- *  it through nativeMaxUsdFor. Was $12,750 from 2026-11-18, $3,500 from
- *  2026-10-23, $3,200 from 2026-10-20, $2,000 before. */
+ *  sets another value. Coins with their own lower maxUsd (POL, BTC) keep
+ *  it through nativeMaxUsdFor; ZEC is governed by ZEC_MAX_USD alone. Was
+ *  $12,750 from 2026-11-18, $3,500 from 2026-10-23, $3,200 from 2026-10-20,
+ *  $2,000 before. */
 export function nativeMaxUsd(raw: string | undefined): number {
   const n = Number(raw)
   return Number.isFinite(n) && n > 0 ? n : ORDER_CAP_USD
 }
 
-/** Cap for one native coin: the lower of its own maxUsd and NATIVE_MAX_USD. */
+/**
+ * Cap for one native coin: the lower of its own maxUsd and NATIVE_MAX_USD.
+ * ZEC is the exception: its cap is its own maxUsd (ZEC_MAX_USD) on both
+ * rails, and NATIVE_MAX_USD neither raises nor lowers it.
+ */
 export function nativeMaxUsdFor(chainId: string, raw: string | undefined, zecRail: ZecRailMode = 'near'): number {
+  const def = nativeSourceDef(chainId, zecRail)
+  const own = def?.maxUsd
+  if (def?.symbol === 'ZEC' && typeof own === 'number' && own > 0) return own
   const global = nativeMaxUsd(raw)
-  const own = nativeSourceDef(chainId, zecRail)?.maxUsd
   return typeof own === 'number' && own > 0 ? Math.min(own, global) : global
+}
+
+/**
+ * Per-order cap in USD for a NON-native source, keyed "TOKEN@chainId"
+ * (stablecoins, "BTC@lightning"). Compared to the Coinbase invoice amount,
+ * the same quantity the funder ceiling has always used for these sources, so
+ * an order whose invoice is within the cap but whose callerPays is a fee
+ * above it stays accepted. Any source not listed here gets ORDER_CAP_USD.
+ * Empty today: every stablecoin, Stellar, Celo, Arc and Lightning source is
+ * at ORDER_CAP_USD.
+ */
+export const SOURCE_ORDER_CAP_USD: Readonly<Record<string, number>> = {}
+
+/**
+ * The customer-side per-order cap for ANY payment source, in USD.
+ *   - native coin (ETH, BNB, POL, SOL, ZEC, on-chain BTC): nativeMaxUsdFor, on
+ *     callerPays (fee included). On-chain BTC and shielded ZEC are further
+ *     lowered by their own bands in create-invoice (btcOnchainMaxUsd,
+ *     zecShieldedMaxUsd).
+ *   - anything else (stablecoins on every chain, Lightning, and TRON / TON
+ *     where a route asks): SOURCE_ORDER_CAP_USD, else ORDER_CAP_USD, on the
+ *     invoice amount.
+ * This is what keeps every source at its own limit now that the Coinbase
+ * funder ceiling (FUNDER_COINBASE_ORDER_CAP_USD) is above ORDER_CAP_USD.
+ */
+export function orderCapUsdFor(
+  chainId: string,
+  tokenSymbol: string,
+  rawNativeMax?: string,
+  zecRail: ZecRailMode = 'near',
+): number {
+  if (isNativeSymbol(chainId, tokenSymbol)) return nativeMaxUsdFor(chainId, rawNativeMax, zecRail)
+  return SOURCE_ORDER_CAP_USD[`${String(tokenSymbol).toUpperCase()}@${chainId}`] ?? ORDER_CAP_USD
 }
 
 /**

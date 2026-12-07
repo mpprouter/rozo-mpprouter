@@ -158,17 +158,38 @@ provider's 403 in `detail`, payment auto-refunded). Details in `/llms.txt`.
 
 ## How to change the order cap
 
-The single-order customer cap for native coins and ZEC on the checkout route
-is one constant: `ORDER_CAP_USD` in `src/routes/native-sources.ts` (native:
-amount <= cap; ZEC: `ZEC_MAX_USD` = cap - 0.01; POL keeps its own 3,500
-ceiling, so min(3500, cap)). quote-invoice returns the result per coin as
-`nativeMaxUsd`. The `NATIVE_MAX_USD` env var still overrides the native default.
+Every payment source has one customer-side cap, `orderCapUsdFor(chainId,
+tokenSymbol)` in `src/routes/native-sources.ts`:
+- native coins: `ORDER_CAP_USD` on callerPays (fee included; POL keeps its own
+  3,500 ceiling, so min(3500, cap); on-chain BTC and shielded ZEC have their
+  own lower bands). The `NATIVE_MAX_USD` env var still overrides this default.
+- transparent ZEC: its own constant `ZEC_MAX_USD` (4,999.99 since 2026-12-07,
+  a cent below intents `NATIVE_MAX_ORDER_USD_ZEC`); `NATIVE_MAX_USD` does not
+  change it.
+- every non-native source (stablecoins on every chain, Stellar, Celo, Arc,
+  Lightning): `SOURCE_ORDER_CAP_USD["TOKEN@chainId"]`, else `ORDER_CAP_USD`,
+  on the invoice amount. Over the cap, create-invoice answers 400
+  `FUNDER_TIER_REFUSED` / `over_order_cap`, the answer the checkout shows as
+  the over-the-limit message.
+
+quote-invoice returns the native caps per coin as `nativeMaxUsd`; there is no
+quote field for the stablecoin caps yet (the checkout reads its own
+`caps.js`).
+
+The funder ceiling sits above these: `FUNDER_COINBASE_ORDER_CAP_USD` (5,000,
+order-backed Coinbase invoices, the largest customer-side cap of any source)
+and `ORDER_CAP_USD` for every other funder kind. Raising a source's cap above
+the funder ceiling also needs `FUNDER_COINBASE_ORDER_CAP_USD`, the signer's
+`ORDER_CAP_USD` (rozo-signer secret and KMS tier signer Lambda) and the
+intents `merchant_destination_tiers` T3A band.
 
 All layers move together, backend first (a page must never promise more
 than the backend takes):
 1. rozo-intents-api `app_config`: `NATIVE_MAX_ORDER_USD_merchant_openrouter`
    (native) and `NATIVE_MAX_ORDER_USD_ZEC` (ZEC, refused at >= value).
-2. Here: `ORDER_CAP_USD`, tests, `CLOUDFLARE_ACCOUNT_ID=2d3f34ca0a1426b30a7d07cf79bdac90 npx wrangler deploy`.
+2. Here: `ORDER_CAP_USD` / `ZEC_MAX_USD` / `SOURCE_ORDER_CAP_USD` (and
+   `FUNDER_COINBASE_ORDER_CAP_USD` when a cap goes above it), tests,
+   `CLOUDFLARE_ACCOUNT_ID=2d3f34ca0a1426b30a7d07cf79bdac90 npx wrangler deploy`.
 3. rozo-checkout-mcp `src/coins.ts` `ORDER_CAP_USD` (fallback; it reads
    quote-invoice `nativeMaxUsd` live).
 4. rozo-rescue-landing `site/assets/js/caps.js` `ORDER_CAP_USD`, `npm run build`.

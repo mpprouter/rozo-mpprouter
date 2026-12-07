@@ -17,11 +17,13 @@ import {
   servedByLegacyFunder,
   t2MaxAtomicFromUsd,
 } from '../src/funder-tiers'
-import { ORDER_CAP_USD } from '../src/routes/native-sources'
+import { FUNDER_COINBASE_ORDER_CAP_USD, ORDER_CAP_USD } from '../src/routes/native-sources'
 import {
   coinbaseOrderKind,
   BASE_FUNDER_ADDRESS,
+  FUNDER_COINBASE_ORDER_CAP_ATOMIC,
   FUNDER_ORDER_CAP_ATOMIC,
+  funderOrderCapAtomic,
   RETIRED_FUNDER_ADDRESS_20261124,
   checksumFunderAddress,
   configuredFunderWallets,
@@ -66,21 +68,26 @@ const usdOfAtomic = (a: bigint) => {
 const t2Env = (v: { t2max?: string }): { FUNDER_T2_MAX_USD?: string } =>
   v.t2max === undefined ? {} : { FUNDER_T2_MAX_USD: usdOfAtomic(BigInt(v.t2max)) }
 /**
- * Rows checked through resolveFunder, whose cap is the live ORDER_CAP_USD
- * (FUNDER_ORDER_CAP_ATOMIC): rows whose cap equals it, plus rows whose
- * decision does not depend on which of the two caps applies (x402 ignores the
- * order cap; otherwise the amount is within both caps or above both). The
- * pure selector tests above keep covering every row with its own cap.
+ * Rows checked through resolveFunder, whose cap is the live cap for the
+ * row's kind (funderOrderCapAtomic: FUNDER_COINBASE_ORDER_CAP_ATOMIC for
+ * 'coinbase', FUNDER_ORDER_CAP_ATOMIC otherwise): rows whose cap equals it,
+ * plus rows whose decision does not depend on which of the two caps applies
+ * (x402 ignores the order cap; otherwise the amount is within both caps or
+ * above both). The pure selector tests above keep covering every row with
+ * its own cap.
  */
-const LIVE = FUNDER_ORDER_CAP_ATOMIC
+const liveCap = (v: Vec) => funderOrderCapAtomic(v.kind)
 const capIndependent = (v: Vec) => {
   const a = BigInt(v.amount)
   const c = capOf(v)
-  return v.kind === 'x402' || (a <= c && a <= LIVE) || (a > c && a > LIVE)
+  const live = liveCap(v)
+  return v.kind === 'x402' || (a <= c && a <= live) || (a > c && a > live)
 }
-const LIVE_CAP_VECS = VECS.filter((v) => capOf(v) === LIVE || capIndependent(v))
-/** The live order cap in USD, for boundary checks through the resolvers. */
+const LIVE_CAP_VECS = VECS.filter((v) => capOf(v) === liveCap(v) || capIndependent(v))
+/** The live order cap in USD for every kind but 'coinbase', for boundary checks through the resolvers. */
 const CAP = ORDER_CAP_USD
+/** The live order cap in USD for kind 'coinbase' (order-backed Coinbase invoices). */
+const COINBASE_CAP = FUNDER_COINBASE_ORDER_CAP_USD
 
 describe('mirrored selector vs shared vectors', () => {
   it('selectFunderTier (band only) and routeFunder (band + the row cap) match every vector', () => {
@@ -126,8 +133,14 @@ describe('mirrored selector vs shared vectors', () => {
     }
   })
 
-  it('order cap setting: one source (ORDER_CAP_USD), garbage fails closed to $1,200, bands never move', () => {
+  it('order cap setting: ORDER_CAP_USD, coinbase kind FUNDER_COINBASE_ORDER_CAP_USD, garbage fails closed to $1,200, bands never move', () => {
     expect(FUNDER_ORDER_CAP_ATOMIC).toBe(orderCapAtomicFromUsd(ORDER_CAP_USD))
+    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(5000)
+    expect(FUNDER_COINBASE_ORDER_CAP_ATOMIC).toBe(5_000_000_000n)
+    expect(funderOrderCapAtomic('coinbase')).toBe(FUNDER_COINBASE_ORDER_CAP_ATOMIC)
+    for (const k of ['tron_ton_alpha', 'stripe', 'bitrefill', 'other', 'x402', 'upi', '']) {
+      expect(funderOrderCapAtomic(k), k).toBe(FUNDER_ORDER_CAP_ATOMIC)
+    }
     for (const c of (vectors as any).capParse as Array<{ in: unknown; out: string }>) {
       expect(orderCapAtomicFromUsd(c.in).toString(), JSON.stringify(c.in)).toBe(c.out)
     }
@@ -200,9 +213,15 @@ describe('resolveFunder, flag on', () => {
   it('boundaries: $199.999999 -> T2, $200 -> T3A, the cap -> T3A, a micro-dollar above the cap refused', () => {
     expect(resolveFunder(TIER_ENV, 'coinbase', USD(199.999999))).toMatchObject({ ok: true, tier: 'T2', address: T2 })
     expect(resolveFunder(TIER_ENV, 'coinbase', USD(200))).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
-    expect(resolveFunder(TIER_ENV, 'coinbase', USD(CAP))).toMatchObject({ ok: true, tier: 'T3A' })
-    expect(resolveFunder(TIER_ENV, 'coinbase', USD(CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
-    expect(resolveFunder(TIER_ENV, 'stripe', USD(CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    // Coinbase kind: ceiling FUNDER_COINBASE_ORDER_CAP_USD (5,000).
+    expect(resolveFunder(TIER_ENV, 'coinbase', USD(CAP) + 1n)).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
+    expect(resolveFunder(TIER_ENV, 'coinbase', USD(COINBASE_CAP))).toMatchObject({ ok: true, tier: 'T3A' })
+    expect(resolveFunder(TIER_ENV, 'coinbase', USD(COINBASE_CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    // Every other kind keeps ORDER_CAP_USD.
+    expect(resolveFunder(TIER_ENV, 'tron_ton_alpha', USD(CAP))).toMatchObject({ ok: true, tier: 'T3A' })
+    for (const k of ['stripe', 'bitrefill', 'tron_ton_alpha', 'other']) {
+      expect(resolveFunder(TIER_ENV, k, USD(CAP) + 1n), k).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    }
     expect(resolveFunder(TIER_ENV, 'x402', USD(5) + 1n)).toEqual({ ok: false, reason: 'over_tier_cap', tier: null })
   })
 
@@ -446,8 +465,11 @@ describe('paying from the receiving wallet', () => {
         const pay = resolvePayingFunder(ALL_T2, kind, amt, T2)
         expect(pay, `${kind} ${amt}`).toMatchObject({ ok: true, tier: 'T2', address: T2, warning: null })
       }
-      expect(resolveFunder(ALL_T2, kind, USD(CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+      const kindCap = kind === 'coinbase' ? COINBASE_CAP : CAP
+      expect(resolveFunder(ALL_T2, kind, USD(kindCap) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
     }
+    // Coinbase between ORDER_CAP_USD and its own ceiling: at or above the boundary, so T3A (served by legacy here).
+    expect(resolveFunder(ALL_T2, 'coinbase', USD(4900))).toMatchObject({ ok: true, tier: 'legacy' })
     // Not order-backed Coinbase: unchanged (Bitrefill and Stripe on the legacy funder).
     expect(resolveFunder(ALL_T2, 'bitrefill', USD(50))).toMatchObject({ ok: true, tier: 'legacy' })
     expect(resolveFunder(ALL_T2, 'stripe', USD(50))).toMatchObject({ ok: true, tier: 'legacy' })
@@ -498,7 +520,8 @@ describe('paying from the receiving wallet', () => {
         expect(r.ok && (kind === 'stripe' ? r.warning === null : typeof r.warning === 'string'), `${kind} ${amt}`).toBe(true)
       }
     }
-    expect(resolvePayingFunder(ISO, 'coinbase', USD(CAP) + 1n, BASE_FUNDER_ADDRESS)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    expect(resolvePayingFunder(ISO, 'coinbase', USD(COINBASE_CAP) + 1n, BASE_FUNDER_ADDRESS)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    expect(resolvePayingFunder(ISO, 'stripe', USD(CAP) + 1n, BASE_FUNDER_ADDRESS)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
     // 2b never routes a NEW Coinbase / Bitrefill / alpha order to the legacy funder (Stripe: below).
     for (const kind of ['coinbase', 'bitrefill', 'tron_ton_alpha']) {
       for (const amt of [USD(50), USD(250), USD(CAP)]) {
@@ -519,7 +542,9 @@ describe('paying from the receiving wallet', () => {
     }
     expect(resolvePayingFunder(ISO, 'coinbase', USD(1), T1)).toEqual({ ok: false, reason: 'wrong_wallet_for_kind', tier: null })
     expect(resolvePayingFunder(ISO, 'x402', USD(1), T2)).toEqual({ ok: false, reason: 'wrong_wallet_for_kind', tier: null })
-    expect(resolvePayingFunder(ISO, 'coinbase', USD(CAP) + 1n, T3A)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    expect(resolvePayingFunder(ISO, 'coinbase', USD(CAP) + 1n, T3A)).toMatchObject({ ok: true, tier: 'T3A', address: T3A, warning: null })
+    expect(resolvePayingFunder(ISO, 'coinbase', USD(COINBASE_CAP) + 1n, T3A)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    expect(resolvePayingFunder(ISO, 'tron_ton_alpha', USD(CAP) + 1n, T3A)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
     expect(resolvePayingFunder({ ...ISO, FUNDER_T3A_ADDRESS: undefined }, 'coinbase', USD(300), T3A)).toEqual({ ok: false, reason: 'receiver_not_tier_wallet', tier: null })
   })
 })
@@ -575,7 +600,8 @@ describe('FUNDER_T2_MAX_USD (order-backed T2 boundary)', () => {
     expect(resolveFunder(LOW, 'coinbase', USD(1.99))).toEqual({ ok: true, tier: 'T2', address: T2, expectedFunder: T2 })
     expect(resolveFunder(LOW, 'tron_ton_alpha', USD(1.99))).toEqual({ ok: true, tier: 'T2', address: T2, expectedFunder: T2 })
     expect(resolveFunder(LOW, 'coinbase', USD(2))).toMatchObject({ ok: true, tier: 'T3A' })
-    expect(resolveFunder(LOW, 'coinbase', USD(CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    expect(resolveFunder(LOW, 'coinbase', USD(COINBASE_CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    expect(resolveFunder(LOW, 'tron_ton_alpha', USD(CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
     // Other kinds are not affected.
     expect(resolveFunder(LOW, 'x402', USD(1))).toMatchObject({ ok: true, tier: 'T1' })
     expect(resolveFunder(LOW, 'bitrefill', USD(1))).toMatchObject({ ok: true, tier: 'T3B' })
@@ -599,8 +625,9 @@ describe('FUNDER_T2_MAX_USD (order-backed T2 boundary)', () => {
 
   it('above the order cap: every order-backed Coinbase payment routes to T2', () => {
     const HIGH = { ...ISO, FUNDER_T2_MAX_USD: '100000' }
-    expect(resolveFunder(HIGH, 'coinbase', USD(CAP))).toMatchObject({ ok: true, tier: 'T2' })
-    expect(resolveFunder(HIGH, 'coinbase', USD(CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    expect(resolveFunder(HIGH, 'coinbase', USD(COINBASE_CAP))).toMatchObject({ ok: true, tier: 'T2' })
+    expect(resolveFunder(HIGH, 'coinbase', USD(COINBASE_CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+    expect(resolveFunder(HIGH, 'tron_ton_alpha', USD(CAP) + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
   })
 
   it('in-flight: lowered to 2, a $50 order recorded on T2 is still paid by T2 (warning only); a $10.50 on T3A has no warning', () => {
