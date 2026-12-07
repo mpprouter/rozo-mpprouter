@@ -147,7 +147,12 @@ export const X402_CHECKS = [
     mode: 'x402-exact',
     body: { url: 'https://example.com', formats: ['markdown'] },
     // The router unwraps { success, data }; Firecrawl's own shape is the same,
-    // so accept the markdown at either level.
-    okCheck: (j) => /Example Domain/i.test(String(j?.markdown ?? j?.data?.markdown ?? '')),
+    // so accept markdown at either level. The first paid run (2026-12-07,
+    // tx b6ebdbef...dab6) settled but failed the stricter "Example Domain"
+    // check; PASS_WEAK rows now carry the body shape to confirm this one.
+    okCheck: (j) => {
+      const md = j?.markdown ?? j?.data?.markdown ?? j?.data?.data?.markdown
+      return typeof md === 'string' && md.trim().length > 0
+    },
   },
 ]

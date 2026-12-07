@@ -365,6 +365,18 @@ export async function loadSignerFromEnv({
   }
 }
 
+/** Key names and value types only (no values), so a PASS_WEAK row says what came back. */
+export function describeShape(j, depth = 2) {
+  const walk = (v, d) => {
+    if (v === null) return 'null'
+    if (Array.isArray(v)) return `[${v.length ? walk(v[0], d - 1) : ''}]`
+    if (typeof v !== 'object') return typeof v
+    if (d <= 0) return '{..}'
+    return `{${Object.keys(v).slice(0, 12).map((k) => `${k}:${walk(v[k], d - 1)}`).join(',')}}`
+  }
+  return `shape=${walk(j, depth)}`.slice(0, 240)
+}
+
 function unwrapRouterBody(j) {
   return j && j.success === true && j.data !== undefined ? j.data : j
 }
@@ -499,7 +511,7 @@ export async function payX402Once({
     }
     if (!txHash) return { ...common, verdict: 'PASS_WEAK', blame: 'none', detail: '200 but no settlement tx in headers (manual check)' }
     if (out.json && okCheck(unwrapRouterBody(out.json))) return { ...common, verdict: 'PASS', blame: 'none', detail: 'x402 paid, settled, valid upstream body' }
-    return { ...common, verdict: 'PASS_WEAK', blame: 'none', detail: 'x402 paid and settled, body shape unexpected (manual check)' }
+    return { ...common, verdict: 'PASS_WEAK', blame: 'none', detail: `x402 paid and settled, body shape unexpected (manual check); ${describeShape(out.json)}` }
   }
   if (res.status === 402) return { ...common, verdict: 'FAIL', blame: 'us', detail: `router rejected payment (402, not settled): ${snippet}` }
   if (res.status >= 500) return { ...common, verdict: 'FAIL', blame: res.status === 502 ? 'merchant' : 'us', detail: `${res.status} (router does not settle on merchant failure): ${snippet}` }
