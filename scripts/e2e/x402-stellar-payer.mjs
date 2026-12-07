@@ -29,6 +29,10 @@
  *   - amount is a positive integer <= the per-call cap, and the run budget
  *     can absorb it (the reservation is never released once signing starts)
  *   - quote not older than its maxTimeoutSeconds (and that value is sane)
+ * While signing, the signing callback itself checks the exact auth preimage
+ * (network id, USDC.transfer(wallet, payTo, amount), no sub-invocations,
+ * expiration bounded by Horizon's latest ledger) and signs at most once, so a
+ * dishonest Soroban RPC cannot get anything else signed.
  * After signing and BEFORE sending, the signed XDR is decoded and its
  * invocation and auth entries must be exactly that one transfer.
  *
@@ -42,7 +46,7 @@
  */
 
 import { Buffer } from 'node:buffer'
-import { Address, Keypair, Networks, TransactionBuilder, scValToNative } from '@stellar/stellar-sdk'
+import { Address, Keypair, Networks, TransactionBuilder, hash, scValToNative, xdr } from '@stellar/stellar-sdk'
 
 export const STELLAR_PUBNET = 'stellar:pubnet'
 /** Circle USDC Stellar Asset Contract on pubnet (== @x402/stellar USDC_PUBNET_ADDRESS). */
@@ -247,6 +251,74 @@ export function verifySignedTransaction(xdrB64, { signer, payTo, amountUnits, ne
   return { ok: true }
 }
 
+/**
+ * Policy check run INSIDE the signing callback, on the exact preimage about to
+ * be signed. The simulation that produced the auth entry came from an RPC we
+ * do not control, so this is the check that actually bounds what the key
+ * authorizes; verifySignedTransaction afterwards is a second line.
+ * Requires: pubnet network id, a single USDC.transfer(signer, payTo, amount)
+ * with no sub-invocations, and an expiration ledger no later than maxLedger
+ * (derived from Horizon, an independent source).
+ */
+export function checkAuthPreimage(preimageB64, { signer, payTo, amountUnits, maxLedger, networkPassphrase = Networks.PUBLIC }) {
+  let pre
+  try {
+    pre = xdr.HashIdPreimage.fromXDR(preimageB64, 'base64')
+  } catch {
+    return 'auth preimage does not decode'
+  }
+  if (pre.switch().name !== 'envelopeTypeSorobanAuthorization') return `preimage type ${pre.switch().name}`
+  const a = pre.sorobanAuthorization()
+  if (!Buffer.from(a.networkId()).equals(hash(Buffer.from(networkPassphrase)))) return 'preimage is not for pubnet'
+  const exp = Number(a.signatureExpirationLedger())
+  if (!Number.isInteger(maxLedger) || exp > maxLedger) return `expiration ledger ${exp} beyond allowed ${maxLedger}`
+  const inv = a.invocation()
+  if (inv.subInvocations().length !== 0) return 'invocation has sub-invocations'
+  const fn = inv.function()
+  if (fn.switch().name !== 'sorobanAuthorizedFunctionTypeContractFn') return 'invocation is not a contract call'
+  const c = fn.contractFn()
+  return invocationMatches(
+    Address.fromScAddress(c.contractAddress()).toString(),
+    c.functionName().toString(),
+    c.args().map((x) => scValToNative(x)),
+    { signer, payTo, amountUnits },
+  )
+}
+
+/**
+ * A ClientStellarSigner that signs at most ONE auth entry, and only after
+ * checkAuthPreimage passes. Anything else throws before the key is used.
+ */
+export function createGuardedSigner(keypair, policy) {
+  const signer = keypair.publicKey()
+  let used = false
+  return {
+    address: signer,
+    signAuthEntry: async (preimageB64) => {
+      if (used) throw new Error('refusing a second auth signature for one payment')
+      const bad = checkAuthPreimage(preimageB64, { ...policy, signer })
+      if (bad) throw new Error(`refusing to sign: ${bad}`)
+      used = true
+      const signedAuthEntry = keypair.sign(hash(Buffer.from(preimageB64, 'base64'))).toString('base64')
+      return { signedAuthEntry, signerAddress: signer }
+    },
+  }
+}
+
+async function horizonLatestLedger(fetchImpl = globalThis.fetch) {
+  const r = await fetchImpl('https://horizon.stellar.org/', { signal: AbortSignal.timeout(15_000) })
+  if (!r.ok) throw new Error(`horizon ${r.status}`)
+  const j = await r.json()
+  const n = Number(j.core_latest_ledger ?? j.history_latest_ledger)
+  if (!Number.isInteger(n) || n <= 0) throw new Error('horizon returned no latest ledger')
+  return n
+}
+
+/** Upper bound on the auth expiration: the quote window at >= 4 s ledgers, plus slack. */
+export function maxExpirationLedger(latestLedger, maxTimeoutSeconds) {
+  return latestLedger + Math.ceil(maxTimeoutSeconds / 4) + 20
+}
+
 export function encodePaymentHeader(payload) {
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')
 }
@@ -264,20 +336,27 @@ export async function loadSignerFromEnv({
 } = {}) {
   const seed = (env.E2E_STELLAR_SECRET || '').trim()
   if (!seed) throw new Error('E2E_STELLAR_SECRET is not set')
-  let address
+  let keypair
   try {
-    address = Keypair.fromSecret(seed).publicKey()
+    keypair = Keypair.fromSecret(seed)
   } catch {
     throw new Error('E2E_STELLAR_SECRET is not a valid Stellar secret seed')
   }
+  const address = keypair.publicKey()
   if (BLOCKED_STELLAR_ADDRESSES.has(address)) throw new Error(`E2E_STELLAR_SECRET derives to blocked wallet ${mask(address)}; refusing`)
   if (address !== expectedAddress) throw new Error(`E2E_STELLAR_SECRET derives to ${mask(address)}, expected ${mask(expectedAddress)}; refusing`)
-  const { createEd25519Signer } = await import('@x402/stellar')
   const { ExactStellarScheme } = await import('@x402/stellar/exact/client')
-  const scheme = new ExactStellarScheme(createEd25519Signer(seed, STELLAR_PUBNET), { url: rpcUrl })
   return {
     address,
     async buildPayload(requirement) {
+      // Fresh guarded signer per payment: one signature, policy-checked.
+      const maxLedger = maxExpirationLedger(await horizonLatestLedger(), requirement.maxTimeoutSeconds)
+      const guarded = createGuardedSigner(keypair, {
+        payTo: requirement.payTo,
+        amountUnits: BigInt(requirement.amount),
+        maxLedger,
+      })
+      const scheme = new ExactStellarScheme(guarded, { url: rpcUrl })
       const out = await scheme.createPaymentPayload(2, requirement)
       return out.payload.transaction
     },

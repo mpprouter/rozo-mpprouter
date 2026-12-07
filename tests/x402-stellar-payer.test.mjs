@@ -4,9 +4,12 @@
  * network, no real key: every keypair here is generated on the spot.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { Account, Address, Keypair, Networks, Operation, TransactionBuilder, nativeToScVal, xdr } from '@stellar/stellar-sdk'
+import { Account, Address, Keypair, Networks, Operation, TransactionBuilder, hash, nativeToScVal, xdr } from '@stellar/stellar-sdk'
 import {
   BLOCKED_STELLAR_ADDRESSES,
+  checkAuthPreimage,
+  createGuardedSigner,
+  maxExpirationLedger,
   STELLAR_PUBNET,
   USDC_PUBNET_SAC,
   createRunBudget,
@@ -163,6 +166,56 @@ describe('verifySignedTransaction', () => {
   })
   it('rejects garbage', () => {
     expect(verifySignedTransaction('not-xdr', want).ok).toBe(false)
+  })
+})
+
+describe('guarded signer (checks the preimage before the key is used)', () => {
+  const preimage = ({ to = payTo, amount = 30000n, contract = USDC_PUBNET_SAC, fn = 'transfer', from = payer.publicKey(), exp = 1000, network = Networks.PUBLIC, sub = [] } = {}) =>
+    xdr.HashIdPreimage.envelopeTypeSorobanAuthorization(new xdr.HashIdPreimageSorobanAuthorization({
+      networkId: hash(Buffer.from(network)),
+      nonce: xdr.Int64.fromString('9'),
+      signatureExpirationLedger: exp,
+      invocation: new xdr.SorobanAuthorizedInvocation({
+        function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(new xdr.InvokeContractArgs({
+          contractAddress: new Address(contract).toScAddress(),
+          functionName: fn,
+          args: [nativeToScVal(from, { type: 'address' }), nativeToScVal(to, { type: 'address' }), nativeToScVal(amount, { type: 'i128' })],
+        })),
+        subInvocations: sub,
+      }),
+    })).toXDR('base64')
+  const policy = { signer: payer.publicKey(), payTo, amountUnits: 30_000n, maxLedger: 1000 }
+
+  it('accepts the exact transfer within the expiration bound', () => {
+    expect(checkAuthPreimage(preimage(), policy)).toBeNull()
+  })
+  it.each([
+    ['other recipient', { to: Keypair.random().publicKey() }, /to != payTo/],
+    ['other amount', { amount: 30_001n }, /amount/],
+    ['other contract', { contract: 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA' }, /not USDC/],
+    ['other function', { fn: 'approve' }, /not transfer/],
+    ['other payer', { from: Keypair.random().publicKey() }, /from != payer/],
+    ['testnet', { network: Networks.TESTNET }, /pubnet/],
+    ['far expiration', { exp: 1001 }, /expiration/],
+  ])('rejects %s', (_n, over, re) => {
+    expect(checkAuthPreimage(preimage(over), policy)).toMatch(re)
+  })
+  it('signs once with a valid signature, then refuses', async () => {
+    const g = createGuardedSigner(payer, { payTo, amountUnits: 30_000n, maxLedger: 1000 })
+    const p = preimage()
+    const { signedAuthEntry } = await g.signAuthEntry(p)
+    expect(payer.verify(hash(Buffer.from(p, 'base64')), Buffer.from(signedAuthEntry, 'base64'))).toBe(true)
+    await expect(g.signAuthEntry(p)).rejects.toThrow(/second/)
+  })
+  it('throws without signing a bad preimage', async () => {
+    const spy = vi.spyOn(payer, 'sign')
+    const g = createGuardedSigner(payer, { payTo, amountUnits: 30_000n, maxLedger: 1000 })
+    await expect(g.signAuthEntry(preimage({ amount: 10_000_000n }))).rejects.toThrow(/refusing to sign/)
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+  })
+  it('expiration bound tracks the quote window', () => {
+    expect(maxExpirationLedger(100, 300)).toBe(100 + 75 + 20)
   })
 })
 
