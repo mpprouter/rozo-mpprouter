@@ -70,6 +70,7 @@ import { FUNDER_TIER_REFUSED_CODE, resolvePayingFunder } from '../funder-address
 import { reportFunderRangeWarning } from '../utils/funder-range-warning'
 
 import { celoSettlementGate } from './celo-finality'
+import { giftManagedMarker, managedSettleVerdict, type GiftManagedMarker } from '../gift-cards/managed-invoice'
 
 export const BITREFILL_PAY_INVOICE_URL ='https://agentapi.rozo.ai/pay-invoice'
 export const BITREFILL_PAY_TIMEOUT_MS = 60_000
@@ -98,6 +99,30 @@ const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 function invoiceIdOf(plId: string): string {
   return plId.slice(BITREFILL_ORDER_PREFIX.length)
+}
+
+export type BitrefillSettlePermission =
+  | { ok: true }
+  | { ok: false; kind: 'not_allowlisted' | 'managed_not_attested' | 'ledger_unavailable'; reason?: string }
+
+/**
+ * Gift-ledger managed orders are recognised by the marker the ledger put on
+ * the Intents order itself (metadata.gift_managed, a sibling of the HMAC
+ * bound metadata.bitrefill block, set only by the in-process ledger create;
+ * see giftManagedMarker). Never by a flag or by asking the ledger first.
+ *  - Marker present: the ledger attestation for exactly that ledger order is
+ *    MANDATORY, whatever GIFT_PURCHASE_API_ENABLED or
+ *    BITREFILL_FUNDER_ALLOWED_INVOICES say. Ledger unreachable or not
+ *    attesting = not paid.
+ *  - Marker absent: the pre-existing rule, env allowlist only, zero ledger
+ *    calls.
+ */
+async function managedPermission(env: Env, invoiceId: string, rozoPaymentId: string | null, marker: GiftManagedMarker): Promise<BitrefillSettlePermission> {
+  const v = await managedSettleVerdict(env, invoiceId, rozoPaymentId, marker.order_id)
+  if (v.kind === 'permitted') return { ok: true }
+  if (v.kind === 'refused') return { ok: false, kind: 'managed_not_attested', reason: v.reason }
+  if (v.kind === 'not_managed') return { ok: false, kind: 'managed_not_attested', reason: 'NOT_IN_LEDGER' }
+  return { ok: false, kind: 'ledger_unavailable' }
 }
 
 function decimalAtomic(v: unknown): bigint | null {
@@ -374,6 +399,12 @@ export async function settleBitrefillFunderEvent(
     const alert = !rec.alertedStuck
     rec.alertedStuck = true
     rec.events.push({ kind: 'bitrefill_funder_send_disabled', at: nowIso(), event_id: eventId })
+    // Not classified yet (a gift-ledger marked order needs the order read,
+    // which this early return does not do). Keep a non-allowlisted payout
+    // re-drivable once sending is on: the re-drive runs the full settle path
+    // (marker read, attestation for marked orders, allowlist for unmarked;
+    // an unmarked one clears this flag and is refused as before). No call.
+    if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId))) rec.giftManagedUnknown = true
     await saveRecordGuarded(env, plId, rec)
     // Nothing was sent: a replay of this same event after the switch is
     // turned on must be processed.
@@ -392,20 +423,63 @@ export async function settleBitrefillFunderEvent(
   // the switch-off case (no reservation, no gate, no pay-invoice call). Adding
   // it to the list (or "*") later lets the sweep re-drive this payout while it
   // is younger than 2 hours.
-  if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId))) {
+  const current = (): FulfillmentRecord => rec!
+  // A gift-ledger managed order (marker on the Intents order, see
+  // managedPermission) needs the ledger attestation instead, whatever the
+  // allowlist or the purchase API flag say. Unmarked orders: allowlist only,
+  // no ledger call, exactly as before.
+  const refuse = async (permission: Extract<BitrefillSettlePermission, { ok: false }>) => {
+    const rec = current()
     const alert = !rec.alertedStuck
     rec.alertedStuck = true
-    rec.events.push({ kind: 'bitrefill_invoice_not_allowlisted', at: nowIso(), event_id: eventId })
+    const kind = permission.kind === 'not_allowlisted' ? 'bitrefill_invoice_not_allowlisted'
+      : permission.kind === 'managed_not_attested' ? 'bitrefill_managed_not_attested' : 'bitrefill_ledger_unavailable'
+    rec.events.push({ kind, at: nowIso(), event_id: eventId, ...(permission.reason ? { detail: { reason: permission.reason } } : {}) })
     await saveRecordGuarded(env, plId, rec)
     await forgetWebhookEvent(env, eventId)
     if (alert) {
-      await sendBitrefillAlert(env, [
-        '[MPP Router] 🚨 Bitrefill invoice NOT paid: invoice is not on BITREFILL_FUNDER_ALLOWED_INVOICES',
-        `Invoice: ${plId}, Rozo payment ${(rozoPaymentId ?? '?').slice(0, 8)}`,
-        'The payer paid and the funder holds the money. Adding the invoice to the list (or "*") within 2 hours of the payout lets the sweep pay it automatically; otherwise refund by hand.',
-      ])
+      await sendBitrefillAlert(env, permission.kind === 'not_allowlisted'
+        ? [
+            '[MPP Router] 🚨 Bitrefill invoice NOT paid: invoice is not on BITREFILL_FUNDER_ALLOWED_INVOICES',
+            `Invoice: ${plId}, Rozo payment ${(rozoPaymentId ?? '?').slice(0, 8)}`,
+            'The payer paid and the funder holds the money. Adding the invoice to the list (or "*") within 2 hours of the payout lets the sweep pay it automatically; otherwise refund by hand.',
+          ]
+        : permission.kind === 'managed_not_attested'
+          ? [
+              '[MPP Router] 🚨 Bitrefill gift order NOT paid: the gift ledger did not attest this managed invoice',
+              `Invoice: ${plId}, Rozo payment ${(rozoPaymentId ?? '?').slice(0, 8)}, ledger reason ${permission.reason ?? 'NOT_ATTESTED'}`,
+              'The order is frozen for review (late, underpaid, unverified or mismatched payin). Nothing was sent to Bitrefill; the allowlist does not apply to managed invoices. Resolve the gift order with the operator tool; refunds are manual.',
+            ]
+          : [
+              '[MPP Router] 🚨 Bitrefill invoice NOT paid: the gift ledger could not be asked whether this invoice is managed',
+              `Invoice: ${plId}, Rozo payment ${(rozoPaymentId ?? '?').slice(0, 8)}`,
+              'Nothing was sent. The sweep re-drives the payout within 2 hours once the ledger answers again; otherwise check the order by hand.',
+            ])
     }
-    return { ok: true, deferred: 'invoice_not_allowlisted', plId }
+    return {
+      ok: true, plId,
+      deferred: permission.kind === 'not_allowlisted' ? 'invoice_not_allowlisted' : permission.kind === 'managed_not_attested' ? 'managed_not_attested' : 'ledger_unavailable',
+      ...(permission.reason ? { reason: permission.reason } : {}),
+    }
+  }
+  const invoiceId = invoiceIdOf(plId)
+  // Marker seen (and attested) before verification, if any.
+  let attestedMarker: GiftManagedMarker | null = null
+  if (!bitrefillInvoiceAllowed(env, invoiceId)) {
+    // Not on the allowlist: only a marked order can still be paid, so the
+    // order is read to find out (the one extra read on this refusal path;
+    // the decision for an unmarked order is unchanged and needs no ledger).
+    const early = rozoPaymentId ? await fetchRozoPaymentById(env, rozoPaymentId) : null
+    // Unreadable: refused as before, but kept re-drivable by the sweep so a
+    // possibly managed order is decided once the order can be read.
+    if (!early || typeof early !== 'object') rec.giftManagedUnknown = true
+    else delete rec.giftManagedUnknown
+    const marker = early && typeof early === 'object' && early.orderId === plId ? giftManagedMarker(early) : null
+    if (!marker) return refuse({ ok: false, kind: 'not_allowlisted' })
+    rec.giftManaged = true
+    const p = await managedPermission(env, invoiceId, rozoPaymentId, marker)
+    if (!p.ok) return refuse(p)
+    attestedMarker = marker
   }
 
   if (await checkoutDeliveryPaused(env)) {
@@ -413,6 +487,19 @@ export async function settleBitrefillFunderEvent(
   }
 
   const check = await verifyBitrefillOrder(env, plId, rozoPaymentId)
+  if (check.ok) {
+    // The verified order decides: marker present = attestation mandatory
+    // (allowlisted or not); it must be the same marker as any seen earlier.
+    const marker = giftManagedMarker(check.order)
+    if (attestedMarker && marker?.order_id !== attestedMarker.order_id) {
+      return refuse({ ok: false, kind: 'managed_not_attested', reason: 'MARKER_CHANGED' })
+    }
+    if (marker && !attestedMarker) {
+      rec.giftManaged = true
+      const p = await managedPermission(env, invoiceId, rozoPaymentId, marker)
+      if (!p.ok) return refuse(p)
+    }
+  }
   if (!check.ok) {
     if (check.terminal) {
       rec.status = 'order_binding_failed'
@@ -1122,7 +1209,12 @@ function classify(env: Env, plId: string, rec: FulfillmentRecord, now: number): 
     if (String(env.BITREFILL_FUNDER_SEND_ENABLED ?? '').toLowerCase() !== 'true') return null
     // Not on the invoice allowlist: not re-driven (same as switch off). Adding
     // the invoice (or "*") later re-drives payouts younger than 2 hours.
-    if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId))) return null
+    // A payout whose order settle saw carrying the gift-ledger marker
+    // (rec.giftManaged), or whose order settle could not read to check
+    // (rec.giftManagedUnknown), is re-driven too: the re-drive runs the full
+    // settle path, which reads the marker from the order and, if present,
+    // requires the ledger attestation. No ledger or order call here.
+    if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId)) && !rec.giftManaged && !rec.giftManagedUnknown) return null
     const seen = payoutSeenAtMs(rec)
     if (seen === null) return null
     // Window over or attempts used up: stop, but alert once.

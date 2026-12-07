@@ -17,11 +17,23 @@ const SKU=/^[a-z0-9][a-z0-9_-]{0,127}$/
 const FACE_CURRENCY=/^[A-Z]{3}$/
 const FACE_VALUE=/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/
 const MAX_RESPONSE=256*1024
+export type ApprovedBrand='NETFLIX'|'STEAM'
 export interface ApprovedProduct {
-  brand:'NETFLIX'
+  brand:ApprovedBrand
   billing_country:string
   face_currency:string
   product_id:string
+}
+/**
+ * Per-brand admission: the (billing_country, face_currency) pairs a brand may
+ * be configured for and the word its upstream product name must contain.
+ * Netflix keeps the legacy REGIONS table. Products are admitted only by
+ * config (GIFT_BITREFILL_PRODUCTS_JSON); this table only bounds what config
+ * may say.
+ */
+export const BRAND_RULES:Record<ApprovedBrand,{name:RegExp,regions:readonly (readonly [string,string])[]}>={
+  NETFLIX:{name:/\bnetflix\b/i,regions:REGIONS.filter(([,,p])=>!!p).map(([c,cur])=>[c,cur] as const)},
+  STEAM:{name:/\bsteam\b/i,regions:[['US','USD']]},
 }
 export interface FaceRange {min:string,max:string,step:string}
 export interface ProductInventory {
@@ -34,7 +46,12 @@ export interface ProductInventory {
   // No provider GET in the known contract locks actual settlement price.
   price_locked:false
 }
-export function approvedProducts(raw?:string):ApprovedProduct[]|null{
+/**
+ * Every configured product, any approved brand. One entry per
+ * (brand, billing_country); a product_id may appear once per brand. Any
+ * malformed row invalidates the whole list (fail closed).
+ */
+export function approvedCatalogProducts(raw?:string):ApprovedProduct[]|null{
   try{
     if(!raw||raw.length>8192)return null
     const rows=JSON.parse(raw)
@@ -42,16 +59,26 @@ export function approvedProducts(raw?:string):ApprovedProduct[]|null{
     const seen=new Set<string>()
     const result:ApprovedProduct[]=[]
     for(const r of rows){
-      if(!r||typeof r!=='object'||Array.isArray(r)||Object.keys(r).length!==4||
-        r.brand!=='NETFLIX'||typeof r.billing_country!=='string'||!/^[A-Z]{2}$/.test(r.billing_country)||
+      const rule=r&&typeof r==='object'&&!Array.isArray(r)&&Object.prototype.hasOwnProperty.call(BRAND_RULES,r.brand)?BRAND_RULES[r.brand as ApprovedBrand]:undefined
+      if(!rule||Object.keys(r).length!==4||typeof r.billing_country!=='string'||!/^[A-Z]{2}$/.test(r.billing_country)||
         typeof r.face_currency!=='string'||!FACE_CURRENCY.test(r.face_currency)||
-        typeof r.product_id!=='string'||!SKU.test(r.product_id)||seen.has(r.billing_country)||
-        !REGIONS.some(([country,currency,candidate])=>!!candidate&&country===r.billing_country&&currency===r.face_currency))return null
-      seen.add(r.billing_country)
-      result.push({brand:'NETFLIX',billing_country:r.billing_country,face_currency:r.face_currency,product_id:r.product_id})
+        typeof r.product_id!=='string'||!SKU.test(r.product_id)||seen.has(r.brand+':'+r.billing_country)||
+        !rule.regions.some(([country,currency])=>country===r.billing_country&&currency===r.face_currency))return null
+      seen.add(r.brand+':'+r.billing_country)
+      result.push({brand:r.brand,billing_country:r.billing_country,face_currency:r.face_currency,product_id:r.product_id})
     }
-    return result.sort((a,b)=>a.billing_country.localeCompare(b.billing_country))
+    return result.sort((a,b)=>a.brand.localeCompare(b.brand)||a.billing_country.localeCompare(b.billing_country))
   }catch{return null}
+}
+/**
+ * Legacy Netflix pilot view (/v1/gift-cards/*): only NETFLIX entries, keyed
+ * by billing_country exactly as before. null when the list is invalid or has
+ * no Netflix entry (the legacy rule refused an empty list).
+ */
+export function approvedProducts(raw?:string):ApprovedProduct[]|null{
+  const all=approvedCatalogProducts(raw)
+  const netflix=all?.filter(p=>p.brand==='NETFLIX')
+  return netflix?.length?netflix:null
 }
 const fields=(v:unknown):Record<string,unknown>=>{
   if(!v||typeof v!=='object'||Array.isArray(v))throw Error('provider catalog unavailable')
@@ -74,7 +101,7 @@ export function parseProductInventory(response:unknown,approved:ApprovedProduct)
   if(product.id!==approved.product_id||country!==approved.billing_country||product.currency!==approved.face_currency||
     typeof product.in_stock!=='boolean'||product.recipient_type!=='none'||
     (product.type!==undefined&&product.type!=='gift_card')||
-    (product.name!==undefined&&(typeof product.name!=='string'||!/\bnetflix\b/i.test(product.name))))throw Error('provider catalog unavailable')
+    (product.name!==undefined&&(typeof product.name!=='string'||!BRAND_RULES[approved.brand].name.test(product.name))))throw Error('provider catalog unavailable')
   const base:ProductInventory={billing_country:approved.billing_country,face_currency:approved.face_currency,face_amounts:[],status:'sold_out',price_locked:false}
   if(!product.in_stock)return base
   const values=new Set<bigint>()
@@ -102,6 +129,50 @@ export function parseProductInventory(response:unknown,approved:ApprovedProduct)
   if(!sawDenomination)throw Error('provider catalog unavailable')
   const amounts=[...values].sort((a,b)=>a<b?-1:a>b?1:0).map(formatUsdcAtomic)
   return {...base,face_amounts:amounts,...face_range&&{face_range},...amounts.length&&{lowest_face_amount:amounts[0]},status:amounts.length?'available':'sold_out'}
+}
+export interface ProductPackage {package_id:string,face_amount:string}
+export interface ProductDetail {
+  status:'available'|'sold_out'
+  packages:ProductPackage[]
+}
+/**
+ * Live product detail for the purchase API: the same identity checks as
+ * parseProductInventory (id, country, currency, gift_card, recipient none,
+ * brand name), plus the exact package_id of every in-stock fixed package.
+ * Ranges are not offered (no package_id to freeze).
+ */
+export function parseProductPackages(response:unknown,approved:ApprovedProduct):ProductDetail{
+  const inventory=parseProductInventory(response,approved)
+  if(inventory.status!=='available')return {status:'sold_out',packages:[]}
+  const product=fields(fields(response).data)
+  const out=new Map<string,ProductPackage>()
+  for(const raw of Array.isArray(product.packages)?product.packages:[]){
+    const p=fields(raw)
+    if(p.in_stock===false)continue
+    const packageId=p.package_id??p.id
+    if(typeof packageId!=='string'||!packageId||packageId.length>256||/[\u0000-\u001f]/.test(packageId))continue
+    const face=formatUsdcAtomic(atomic(p.value))
+    if(!out.has(packageId))out.set(packageId,{package_id:packageId,face_amount:face})
+  }
+  const packages=[...out.values()].sort((a,b)=>{const x=parseUsdcAtomic(a.face_amount),y=parseUsdcAtomic(b.face_amount);return x<y?-1:x>y?1:0})
+  return {status:packages.length?'available':'sold_out',packages}
+}
+/** Read-only GET of one product's JSON (bounded, no redirect, fixed errors). */
+export async function readBitrefillProductJson(apiKey:string,productId:string,fetcher:typeof fetch=fetch):Promise<unknown>{
+  try{
+    if(!apiKey||/[\r\n]/.test(apiKey)||!SKU.test(productId))throw Error('provider catalog unavailable')
+    const response=await fetcher(ORIGIN+'/v2/products/'+productId,{
+      method:'GET',headers:{Authorization:'Bearer '+apiKey,Accept:'application/json'},redirect:'error',
+      signal:AbortSignal.timeout(15_000),
+    })
+    if(!response.ok){
+      await response.body?.cancel().catch(()=>{})
+      throw Error('provider catalog unavailable')
+    }
+    const text=await response.text()
+    if(text.length>MAX_RESPONSE)throw Error('provider catalog unavailable')
+    return JSON.parse(text)
+  }catch{throw Error('provider catalog unavailable')}
 }
 export async function readBitrefillInventory(apiKey:string,approved:ApprovedProduct,fetcher:typeof fetch=fetch):Promise<ProductInventory>{
   try{
