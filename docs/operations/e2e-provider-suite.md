@@ -31,18 +31,18 @@ DeepSeek / Groq / CoinGecko / QuickNode 的简洁 publicPath 由 `OPERATOR_OVERL
 
 ## 2. 需要什么（前置）
 
-1. **测试钱包**：`rozoskilltest/.env` 的 `STELLAR_PRIVATE_KEY`（公钥 `GAN3YS...4UYY`）。Stellar 主网需有 USDC 余额（≥ $1）+ XLM reserve。查余额（地址 mask）：
+1. **测试钱包**：当前 E2E 钱包 `GATR4H...3TQL`（2026-12-07 核实）。密钥只经环境变量 `E2E_STELLAR_SECRET` 传入，脚本会校验它推导出的公钥就是这个钱包，否则拒跑。旧钱包 `GAN3YS...4UYY` 与 `GD5R4H...BB4U` 已泄露并退役，永远不要再用或打钱。Stellar 主网需有 USDC 余额（≥ $2，`MIN_USDC`）。查余额：
    ```bash
-   ADDR=$(grep '^STELLAR_ADDRESS=' .../rozoskilltest/.env | cut -d= -f2-)
-   curl -s "https://horizon.stellar.org/accounts/$ADDR" | jq '.balances[] | select(.asset_code=="USDC")'
+   curl -s "https://horizon.stellar.org/accounts/GATR4HD5YKWKR7TMXG6CTRXGFB54EB7SKVXOKJ355HBTDURSIN4X3TQL" | jq '.balances[] | select(.asset_code=="USDC")'
    ```
-2. **pay-per-call skill**：`stellar-agent-wallet` 插件（自动从 `~/.claude/plugins/cache/mpprouter/stellar-agent-wallet/<ver>/` 解析最新版）。它处理 402→签名→重试。
+2. **付款方式**：x402 两条（`x402:fal_flux_schnell`、`x402:firecrawl_scrape`）由 `scripts/e2e/x402-stellar-payer.mjs` 进程内签名（锁文件里的 `@x402/stellar`）。MPP 各家仍经 `stellar-agent-wallet` 的 pay-per-call skill（从 `PAY_PER_CALL_DIR` 或 `~/.claude/plugins/cache/mpprouter/stellar-agent-wallet/<ver>/` 解析），该 skill 未过自动执行的安全审查，定时任务建议先带 `--x402-only`。`--dry-run` 只取未付款报价，不需要密钥。
 3. **Router base**：`https://apiserver.mpprouter.dev`（公开）。
 4. **Node ≥ 18**（用了 `node:fs` 的 `globSync`，建议 22）。
 
 ### 🔒 密钥纪律
 
-- 测试脚本从 `.env` 提取 S-key 到 `0600` 临时文件，**用完 `finally` 删除**，全程不打印 key。
+- 脚本只从环境变量 `E2E_STELLAR_SECRET` 读 S-key，不读文件、不收命令行参数。x402 路径在进程内签名；MPP 路径为 pay-per-call 写 `0600` 临时文件，**用完 `finally` 删除**。全程不打印 key。
+- 上限：单次 `MAX_AUTO_USD`（默认且最高 0.10），每轮 `MAX_RUN_USD`（默认且最高 1.00），只能调低。发出付款后超时记 `OUTCOME_UNKNOWN`，不重签不重付。
 - 对话/日志里地址一律 mask（前6+后4）。
 - **绝不** `source .env`。
 

@@ -1,71 +1,91 @@
 /**
- * Scheduled wrapper around charge-e2e.mjs for the Railway cron service
- * `mpprouter-charge-eval` (Mon + Thu 01:00 UTC).
+ * Scheduled wrapper around charge-e2e.mjs, for a local scheduler (macOS
+ * launchd) or any cron. It does not notify anyone: it writes one JSON result
+ * file and exits with a code; the caller decides whom to tell.
  *
- *   1. balance guard — skip the paid run if the test wallet holds less
- *      USDC than MIN_USDC (default 2.0 ≈ 4 runs) and alert instead
- *   2. run charge-e2e.mjs (real money, ≤ MAX_AUTO_USD per call)
- *   3. persist one row per provider to Supabase when SUPABASE_URL +
- *      SUPABASE_KEY are set (table analytics_app_mpprouter_charge_evals);
- *      silently skipped otherwise
- *   4. Feishu: one compact summary every run, failures listed first
+ *   1. balance guard: skip the paid run if the test wallet holds less Circle
+ *      USDC than MIN_USDC (default 2.0)
+ *   2. run charge-e2e.mjs (real money, <= MAX_AUTO_USD per call, <= MAX_RUN_USD
+ *      per run; both may only be lowered from 0.10 / 1.00)
+ *   3. persist one row per check to Supabase table
+ *      analytics_app_mpprouter_charge_evals through the restricted RPC
+ *      mpprouter_charge_eval_insert, when SUPABASE_URL + SUPABASE_ANON_KEY +
+ *      CHARGE_EVAL_RPC_SECRET are set (never in --dry-run or --no-persist)
+ *   4. write the result JSON (--json-out <path>, also printed to stdout)
  *
- * Env: E2E_STELLAR_SECRET (required), E2E_STELLAR_ADDRESS (required, for
- * the read-only balance check), FEISHU_APP_ID/FEISHU_APP_SECRET/FEISHU_CHAT_ID
- * (or FEISHU_WEBHOOK), SUPABASE_URL + SUPABASE_ANON_KEY + CHARGE_EVAL_RPC_SECRET,
- * MIN_USDC, PAY_PER_CALL_DIR, MAX_AUTO_USD.
- * Never prints secrets; charge-e2e already redacts child output.
+ * Usage:
+ *   node scripts/e2e/scheduled-run.mjs --json-out <path> [--dry-run] [--no-persist]
+ *        [--x402-only | --no-x402] [check ids...]
+ *
+ * Env: E2E_STELLAR_SECRET (required unless --dry-run; environment only),
+ * E2E_STELLAR_ADDRESS (optional; must match the seed), MIN_USDC, MAX_AUTO_USD,
+ * MAX_RUN_USD, SUPABASE_URL, SUPABASE_ANON_KEY, CHARGE_EVAL_RPC_SECRET,
+ * PAY_PER_CALL_DIR (MPP checks only), STELLAR_RPC_URL.
+ *
+ * Exit codes (the result JSON's `outcome` says the same thing):
+ *   0 PASS            every tested check passed (dry run: every quote valid)
+ *   1 FAIL            ran; at least one check failed, is OUTCOME_UNKNOWN, or
+ *                     nothing was testable (NOTHING_TESTED)
+ *   2 NOT_RUN         config error, refused wallet, or router unhealthy;
+ *                     nothing was paid
+ *   3 LOW_BALANCE     skipped by the balance guard; nothing was paid
+ *   4 CRASH           the eval died without a report; payments may have
+ *                     happened, check the wallet on Horizon
+ *   5 PERSIST_FAILED  the eval passed but writing to Supabase failed
+ * A scheduler must not restart the job on a non-zero exit: every rerun pays.
+ * Never prints secrets; charge-e2e redacts child output.
  */
 import { spawnSync } from 'node:child_process'
-import { readFileSync, existsSync, unlinkSync } from 'node:fs'
+import { readFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Keypair } from '@stellar/stellar-sdk'
+
+import { BLOCKED_STELLAR_ADDRESSES, CURRENT_E2E_WALLET, mask } from './x402-stellar-payer.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const ADDR = process.env.E2E_STELLAR_ADDRESS
 const MIN_USDC = Number(process.env.MIN_USDC || '2')
-const OUT = join(process.env.TMPDIR || '/tmp', `charge-eval-${Date.now()}.json`)
+const CIRCLE_USDC_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'
 
-for (const k of ['E2E_STELLAR_SECRET', 'E2E_STELLAR_ADDRESS']) {
-  if (!process.env[k]) { console.error(`${k} is required`); process.exit(2) }
-}
+const EXIT = { PASS: 0, FAIL: 1, NOTHING_TESTED: 1, NOT_RUN: 2, LOW_BALANCE: 3, CRASH: 4, PERSIST_FAILED: 5 }
 
-// Feishu: bot identity (FEISHU_APP_ID + FEISHU_APP_SECRET + FEISHU_CHAT_ID,
-// same bot as ainative notify_feishu.py) or a plain FEISHU_WEBHOOK. Neither
-// set → print to stderr only.
-async function feishu(text) {
-  const { FEISHU_WEBHOOK: url, FEISHU_APP_ID: appId, FEISHU_APP_SECRET: appSecret, FEISHU_CHAT_ID: chatId } = process.env
-  const base = (process.env.FEISHU_API_BASE || 'https://open.feishu.cn').replace(/\/$/, '')
-  try {
-    if (appId && appSecret && chatId) {
-      const tok = await fetch(`${base}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-      }).then((r) => r.json())
-      if (!tok.tenant_access_token) throw new Error(`tenant token code=${tok.code}`)
-      const r = await fetch(`${base}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
-        method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tok.tenant_access_token}` },
-        body: JSON.stringify({ receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text }) }),
-      }).then((r) => r.json())
-      if (r.code !== 0) throw new Error(`im send code=${r.code} ${r.msg}`)
-      return
-    }
-    if (url) {
-      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ msg_type: 'text', content: { text } }) })
-      if (!r.ok) throw new Error(`webhook ${r.status}`)
-      return
-    }
-    console.error('[feishu skipped]\n' + text)
-  } catch (e) {
-    console.error('feishu send failed:', e.message, '\n' + text)
+function parseArgs(argv) {
+  const o = { jsonOut: null, dryRun: false, persist: true, pass: [] }
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a === '--json-out') o.jsonOut = argv[++i]
+    else if (a.startsWith('--json-out=')) o.jsonOut = a.slice('--json-out='.length)
+    else if (a === '--no-persist') o.persist = false
+    else if (a === '--dry-run') { o.dryRun = true; o.pass.push(a) }
+    else o.pass.push(a)
   }
+  if (o.jsonOut === undefined || o.jsonOut === '') throw new Error('--json-out needs a path')
+  return o
 }
 
-async function usdcBalance() {
-  const r = await fetch(`https://horizon.stellar.org/accounts/${ADDR}`)
+/** The wallet the run uses. With a seed, it is derived from it and must match. */
+function resolveWallet(dryRun) {
+  const expected = process.env.E2E_STELLAR_ADDRESS || CURRENT_E2E_WALLET
+  if (BLOCKED_STELLAR_ADDRESSES.has(expected)) throw new Error(`E2E_STELLAR_ADDRESS ${mask(expected)} is a blocked wallet`)
+  const seed = (process.env.E2E_STELLAR_SECRET || '').trim()
+  if (!seed) {
+    if (dryRun) return expected
+    throw new Error('E2E_STELLAR_SECRET is not set')
+  }
+  let derived
+  try { derived = Keypair.fromSecret(seed).publicKey() } catch { throw new Error('E2E_STELLAR_SECRET is not a valid Stellar secret seed') }
+  if (derived !== expected || BLOCKED_STELLAR_ADDRESSES.has(derived)) {
+    throw new Error(`E2E_STELLAR_SECRET derives to ${mask(derived)}, expected ${mask(expected)}`)
+  }
+  return derived
+}
+
+async function usdcBalance(addr) {
+  const r = await fetch(`https://horizon.stellar.org/accounts/${addr}`, { signal: AbortSignal.timeout(20_000) })
   if (!r.ok) throw new Error(`horizon ${r.status}`)
   const j = await r.json()
-  const b = (j.balances || []).find((x) => x.asset_code === 'USDC')
+  const b = (j.balances || []).find((x) => x.asset_code === 'USDC' && x.asset_issuer === CIRCLE_USDC_ISSUER)
   return b ? Number(b.balance) : 0
 }
 
@@ -73,67 +93,110 @@ async function usdcBalance() {
 // never holds a service-role key. Table: analytics_app_mpprouter_charge_evals.
 async function persist(report, usdSpent) {
   const { SUPABASE_URL: url, SUPABASE_ANON_KEY: key, CHARGE_EVAL_RPC_SECRET: secret } = process.env
-  if (!url || !key || !secret) return 'not configured'
+  if (!url || !key || !secret) return { ok: null, detail: 'not configured' }
   const rows = report.results.map((r) => ({
     run_ts: report.ts, router_base: report.base, provider: r.id, family: r.family,
-    mode: r.mode, verdict: r.verdict, blame: r.blame, detail: r.detail,
+    mode: r.mode, verdict: r.verdict, blame: r.blame,
+    detail: r.http_status != null ? `${r.detail} | http=${r.http_status}` : r.detail,
     usd_spent: usdSpent == null ? null : usdSpent.toFixed(6),
   }))
   const res = await fetch(`${url}/rest/v1/rpc/mpprouter_charge_eval_insert`, {
     method: 'POST',
     headers: { apikey: key, authorization: `Bearer ${key}`, 'content-type': 'application/json' },
     body: JSON.stringify({ p_secret: secret, p_rows: rows }),
+    signal: AbortSignal.timeout(20_000),
   })
-  if (!res.ok) return `HTTP ${res.status} ${(await res.text()).slice(0, 120)}`
-  return `${await res.text()} rows`
+  const text = (await res.text()).slice(0, 160)
+  if (!res.ok) return { ok: false, detail: `HTTP ${res.status} ${text}` }
+  return { ok: true, detail: `${text} rows` }
 }
 
-const stamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ') + 'Z'
+function finish(result, jsonOut) {
+  result.exit_code = EXIT[result.outcome]
+  const text = JSON.stringify(result, null, 2)
+  console.log(text)
+  if (jsonOut) writeFileSync(jsonOut, text)
+  console.error(`outcome: ${result.outcome} (exit ${result.exit_code})`)
+  process.exit(result.exit_code)
+}
 
 async function main() {
-  const bal = await usdcBalance().catch((e) => { console.error('balance check failed:', e.message); return null })
-  if (bal !== null && bal < MIN_USDC) {
-    await feishu(`【MPP Router 付费巡检 · ${stamp()}】\n⏸ 本轮跳过：测试钱包 USDC 仅 ${bal.toFixed(3)}，低于 ${MIN_USDC}。\n🟡 请老板补 Stellar USDC 到 ${ADDR.slice(0, 6)}...${ADDR.slice(-4)}（约 $10 够一个月）。`)
-    process.exit(0) // see note at end of main: never non-zero on Railway
+  const started = new Date().toISOString()
+  let opts
+  try {
+    opts = parseArgs(process.argv.slice(2))
+  } catch (e) {
+    console.error(`config error: ${e.message}`)
+    process.exit(EXIT.NOT_RUN)
+  }
+  const base = { schema: 'mpprouter-charge-eval-run/1', started, dry_run: opts.dryRun, min_usdc: MIN_USDC }
+
+  let wallet
+  try {
+    wallet = resolveWallet(opts.dryRun)
+  } catch (e) {
+    return finish({ ...base, outcome: 'NOT_RUN', reason: e.message }, opts.jsonOut)
+  }
+  base.wallet = mask(wallet)
+
+  const bal = await usdcBalance(wallet).catch((e) => { console.error('balance check failed:', e.message); return null })
+  base.usdc_before = bal
+  if (!opts.dryRun && bal !== null && bal < MIN_USDC) {
+    // No full address in the output: a funding request must take the address
+    // from a pinned source (CURRENT_E2E_WALLET), never from a log.
+    return finish({ ...base, outcome: 'LOW_BALANCE', reason: `wallet USDC ${bal} < MIN_USDC ${MIN_USDC}` }, opts.jsonOut)
   }
 
+  const tmp = mkdtempSync(join(tmpdir(), 'charge-eval-'))
+  const out = join(tmp, 'report.json')
   const t0 = Date.now()
-  const run = spawnSync(process.execPath, [join(HERE, 'charge-e2e.mjs'), ...process.argv.slice(2)], {
-    env: { ...process.env, JSON_OUT: OUT }, stdio: ['ignore', 'ignore', 'inherit'], timeout: 20 * 60 * 1000,
+  // The seed reaches the child through the environment only, never argv.
+  const run = spawnSync(process.execPath, [join(HERE, 'charge-e2e.mjs'), ...opts.pass], {
+    env: { ...process.env, JSON_OUT: out }, stdio: ['ignore', 'ignore', 'inherit'], timeout: 20 * 60 * 1000,
   })
   const secs = Math.round((Date.now() - t0) / 1000)
+  base.duration_s = secs
+  base.eval_exit = run.status
 
-  if (!existsSync(OUT)) {
-    await feishu(`【MPP Router 付费巡检 · ${stamp()}】\n🔴 巡检脚本本身没跑完（exit ${run.status}, ${secs}s），没有结果。看 Railway 服务 mpprouter-charge-eval 的日志。`)
-    process.exit(0)
+  if (!existsSync(out)) {
+    rmSync(tmp, { recursive: true, force: true })
+    const outcome = run.status === 2 ? 'NOT_RUN' : 'CRASH'
+    return finish({ ...base, outcome, reason: `charge-e2e exited ${run.status}${run.signal ? ` (${run.signal})` : ''} without a report` }, opts.jsonOut)
   }
-  const report = JSON.parse(readFileSync(OUT, 'utf8'))
-  unlinkSync(OUT)
-  const after = await usdcBalance().catch(() => null)
-  const usdSpent = bal !== null && after !== null ? bal - after : null
-  const persisted = await persist(report, usdSpent).catch((e) => `error ${e.message}`)
+  const report = JSON.parse(readFileSync(out, 'utf8'))
+  rmSync(tmp, { recursive: true, force: true })
 
+  const after = opts.dryRun ? bal : await usdcBalance(wallet).catch(() => null)
+  const usdSpent = !opts.dryRun && bal !== null && after !== null ? bal - after : null
+  let persisted = { ok: null, detail: opts.dryRun ? 'dry run, not persisted' : 'disabled (--no-persist)' }
+  if (!opts.dryRun && opts.persist) {
+    persisted = await persist(report, usdSpent).catch((e) => ({ ok: false, detail: `error ${e.message}` }))
+  }
+
+  const green = opts.dryRun ? 'DRY_RUN_OK' : 'PASS'
   const skipped = report.results.filter((r) => r.verdict === 'SKIP')
-  const fails = report.results.filter((r) => r.verdict !== 'PASS' && r.verdict !== 'SKIP')
+  const fails = report.results.filter((r) => r.verdict !== green && r.verdict !== 'SKIP')
   const tested = report.results.length - skipped.length
-  const pass = tested - fails.length
-  const nothingTested = tested === 0
-  const lines = [`【MPP Router 付费巡检 · ${stamp()}】`,
-    nothingTested
-      ? `🟡 0 个 provider 被测试（全部被目录标为不可付款），本轮没有真实付款，不算通过`
-      : `${fails.length ? '🔴' : '🟢'} ${pass}/${tested} provider 全链路付款成功，用时 ${secs}s`]
-  for (const s of skipped) lines.push(`⚪ ${s.id} 已下架未测: ${s.detail.replace(/^catalog: payment_enabled=false — /, '')}`)
-  for (const r of report.results.filter((x) => x.modelSwitched)) lines.push(`🔁 ${r.id}: 默认模型 ${r.modelSwitched.from} 已被商家下线，自动切到 ${r.modelSwitched.to} 通过 → 需更新巡检默认模型 + 目录 facade`)
-  for (const f of fails) lines.push(`· ${f.id} ${f.verdict} [${f.blame === 'us' ? '我们的问题' : f.blame === 'merchant' ? '商家问题' : '待判'}] ${f.detail}`)
-  if (fails.length) lines.push(`→ 责任在「我们的问题」的项先修；排查 SOP: docs/operations/SOP-provider-e2e-test.md`)
-  if (bal !== null && after !== null) lines.push(`💰 钱包 USDC ${bal.toFixed(3)} → ${after.toFixed(3)}（本轮花 $${(bal - after).toFixed(3)}）`)
-  lines.push(`📎 落库: ${persisted}`)
-  await feishu(lines.join('\n'))
-  // Always exit 0: Railway restarts a cron container on non-zero exit (the
-  // restart policy is not reliably applied from railway.json), which would
-  // re-run the paid suite in a loop. Outcome is carried by the Feishu message.
-  console.error(`outcome: ${nothingTested ? 'NOTHING_TESTED' : fails.length ? 'FAIL' : 'PASS'}`)
-  process.exit(0)
+  let outcome = tested === 0 ? 'NOTHING_TESTED' : fails.length ? 'FAIL' : 'PASS'
+  if (outcome === 'PASS' && persisted.ok === false) outcome = 'PERSIST_FAILED'
+
+  return finish({
+    ...base,
+    outcome,
+    usdc_after: after,
+    usd_spent: usdSpent,
+    budget_reserved_usd: report.budget_reserved_usd,
+    caps: report.caps,
+    tested,
+    passed: tested - fails.length,
+    failures: fails.map((r) => ({ id: r.id, verdict: r.verdict, blame: r.blame, detail: r.detail })),
+    skipped: skipped.map((r) => ({ id: r.id, detail: r.detail })),
+    persisted,
+    report,
+  }, opts.jsonOut)
 }
 
-main().catch(async (e) => { console.error(e); await feishu(`【MPP Router 付费巡检】🔴 wrapper crashed: ${String(e.message || e).slice(0, 200)}`); process.exit(0) })
+main().catch((e) => {
+  console.error(e?.message || String(e))
+  process.exit(EXIT.CRASH)
+})
