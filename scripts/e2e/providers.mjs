@@ -122,3 +122,32 @@ export const PROVIDERS = [
     okCheck: (j) => typeof j?.result === 'string' && j.result.startsWith('0x'),
   },
 ]
+
+/**
+ * Routes paid through x402 "exact" on Stellar (scripts/e2e/x402-stellar-payer.mjs)
+ * instead of the MPP charge path above. `id` is the provider value written to
+ * analytics_app_mpprouter_charge_evals, so keep it stable. Quotes on
+ * 2026-12-07: flux_schnell 0.003 USDC, firecrawl scrape 0.002 USDC.
+ */
+export const X402_CHECKS = [
+  {
+    id: 'x402:fal_flux_schnell',
+    family: 'x402',
+    publicPath: '/v1/services/fal/flux_schnell',
+    method: 'POST',
+    mode: 'x402-exact',
+    body: { prompt: 'a red square on a white background', image_size: 'square', num_inference_steps: 1, num_images: 1 },
+    okCheck: (j) => typeof j?.images?.[0]?.url === 'string',
+  },
+  {
+    id: 'x402:firecrawl_scrape',
+    family: 'x402',
+    publicPath: '/v1/services/firecrawl/scrape',
+    method: 'POST',
+    mode: 'x402-exact',
+    body: { url: 'https://example.com', formats: ['markdown'] },
+    // The router unwraps { success, data }; Firecrawl's own shape is the same,
+    // so accept the markdown at either level.
+    okCheck: (j) => /Example Domain/i.test(String(j?.markdown ?? j?.data?.markdown ?? '')),
+  },
+]

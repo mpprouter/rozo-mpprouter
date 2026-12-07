@@ -1,58 +1,90 @@
 /**
  * Real-money charge E2E for the MPP Router provider suite.
  *
- * For each target provider this drives the production charge path:
- *   client pays Stellar USDC  →  Router pool  →  Router pays merchant
- *   via Tempo  →  merchant returns result.
+ * Two payment paths, each proving the whole chain with a 200 and a sane body:
+ *   - MPP charge/session (PROVIDERS): client pays Stellar USDC -> Router pool
+ *     -> Router pays merchant via Tempo -> merchant returns result. Paid by
+ *     shelling out to the stellar-agent-wallet `pay-per-call` skill.
+ *   - x402 exact on Stellar (X402_CHECKS): paid in-process by
+ *     ./x402-stellar-payer.mjs (built on @x402/stellar from the lockfile).
+ * Failures are classified per the SOP responsibility table (us / merchant /
+ * unknown).
  *
- * A 200 with a sane body proves the WHOLE chain (the only thing that
- * does — a 402 probe can't reach downstream settlement). Failures are
- * classified per the SOP responsibility table (us vs merchant vs
- * client).
- *
- * This SPENDS REAL USDC. Each call is the lightest body for that
- * provider; per-call cost ranges $0.001 (quicknode) to $0.06
- * (coingecko). The whole suite is well under $1.
- *
- * It shells out to the stellar-agent-wallet `pay-per-call` skill, which
- * owns the 402 → sign → retry loop. We never touch the private key
- * directly here beyond extracting it to a 0600 temp file that is
- * deleted on exit.
+ * This SPENDS REAL USDC. Caps: MAX_AUTO_USD per call (default and ceiling
+ * 0.10) and MAX_RUN_USD per run (default and ceiling 1.00). The run budget
+ * is reserved before every payment and never released: x402 reserves the
+ * exact quote, an MPP call reserves the full per-call cap because the
+ * wallet tool does not report the amount it signed.
  *
  * Usage:
- *   node scripts/e2e/charge-e2e.mjs                  # all providers
- *   node scripts/e2e/charge-e2e.mjs openai deepseek  # subset
- *   MAX_AUTO_USD=0.10 node scripts/e2e/charge-e2e.mjs
+ *   node scripts/e2e/charge-e2e.mjs                       # all checks
+ *   node scripts/e2e/charge-e2e.mjs openai deepseek       # subset by id
+ *   node scripts/e2e/charge-e2e.mjs --x402-only           # only the x402 checks
+ *   node scripts/e2e/charge-e2e.mjs --no-x402             # only the MPP checks
+ *   node scripts/e2e/charge-e2e.mjs --dry-run             # unpaid quotes only, no key needed
+ *   node scripts/e2e/charge-e2e.mjs --json-out <path>     # also write the report there
  *
  * Env:
- *   E2E_STELLAR_SECRET  Stellar S-key of the dedicated test wallet
- *                       (preferred; used by the Railway cron service)
- *   STELLAR_ENV_FILE    fallback: .env holding E2E_STELLAR_SECRET
- *                       (default: ~/workspace/rozoai/rozoskilltest/.env.e2e-20260703)
- *   JSON_OUT            also write the machine-readable report to this path
- *   PAY_PER_CALL_DIR  path to the pay-per-call skill dir
- *                     (default: latest mpprouter plugin cache)
- *   MAX_AUTO_USD      per-call auto-pay ceiling (default 0.10)
+ *   E2E_STELLAR_SECRET    Stellar seed of the E2E test wallet. Environment
+ *                         only; there is no file fallback and no argv form.
+ *                         Must derive to E2E_STELLAR_ADDRESS (default: the
+ *                         current E2E wallet GATR4H...3TQL).
+ *   E2E_STELLAR_ADDRESS   optional, expected public address of that seed
+ *   JSON_OUT              same as --json-out
+ *   PAY_PER_CALL_DIR      pay-per-call skill dir, MPP path only
+ *                         (default: latest mpprouter plugin cache)
+ *   MAX_AUTO_USD          per-call cap (default 0.10, may only be lowered)
+ *   MAX_RUN_USD           per-run cap (default 1.00, may only be lowered)
+ *   STELLAR_RPC_URL       Soroban RPC used to build x402 payloads
  *   ROUTER_BASE_OVERRIDE  test against a non-prod router
+ *
+ * Exit codes: 0 every tested check PASS (or DRY_RUN_OK in --dry-run),
+ *             1 at least one tested check is not PASS,
+ *             2 not run (bad config, refused wallet, router unhealthy),
+ *             4 crashed mid-run (payments may have happened, no report).
  */
 
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync, chmodSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, rmSync, chmodSync, globSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { globSync } from 'node:fs'
+import { Keypair } from '@stellar/stellar-sdk'
 
-import { ROUTER_BASE, PROVIDERS } from './providers.mjs'
+import { ROUTER_BASE, PROVIDERS, X402_CHECKS } from './providers.mjs'
+import {
+  BLOCKED_STELLAR_ADDRESSES,
+  CURRENT_E2E_WALLET,
+  createRunBudget,
+  loadSignerFromEnv,
+  lookupLedgerByTx,
+  mask,
+  payX402Once,
+  redactSecrets,
+  resolveCaps,
+  units7ToUsd,
+} from './x402-stellar-payer.mjs'
 
 const BASE = process.env.ROUTER_BASE_OVERRIDE || ROUTER_BASE
 const MAX_AUTO_USD = process.env.MAX_AUTO_USD || '0.10'
-// The pre-2026-07-03 default (rozocontracts/rozoskilltest/.env, key
-// STELLAR_PRIVATE_KEY) pointed at a wallet the founder declared leaked.
-// Never resurrect it: only E2E_STELLAR_SECRET is accepted.
-const ENV_FILE =
-  process.env.STELLAR_ENV_FILE ||
-  `${process.env.HOME}/workspace/rozoai/rozoskilltest/.env.e2e-20260703`
+const MAX_RUN_USD = process.env.MAX_RUN_USD || '1.00'
 const SECRET_VAR = 'E2E_STELLAR_SECRET'
+
+function parseArgs(argv) {
+  const opts = { dryRun: false, x402: true, mpp: true, jsonOut: process.env.JSON_OUT || null, only: [] }
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a === '--dry-run') opts.dryRun = true
+    else if (a === '--x402-only') opts.mpp = false
+    else if (a === '--no-x402') opts.x402 = false
+    else if (a === '--json-out') opts.jsonOut = argv[++i]
+    else if (a.startsWith('--json-out=')) opts.jsonOut = a.slice('--json-out='.length)
+    else if (a.startsWith('--')) throw new Error(`unknown flag ${a}`)
+    else opts.only.push(a)
+  }
+  if (!opts.x402 && !opts.mpp) throw new Error('--x402-only and --no-x402 together select nothing')
+  if (opts.jsonOut === undefined || opts.jsonOut === '') throw new Error('--json-out needs a path')
+  return opts
+}
 
 function resolvePayPerCallDir() {
   if (process.env.PAY_PER_CALL_DIR) return process.env.PAY_PER_CALL_DIR
@@ -71,22 +103,24 @@ function resolvePayPerCallDir() {
 }
 
 /**
- * Extract the Stellar secret key from the .env into a 0600 temp file.
- * We NEVER print the key. The file is deleted by the caller's finally.
+ * MPP path only: the wallet tool reads the seed from a file, so write it to a
+ * 0600 temp file that the caller deletes in a finally. The seed comes from the
+ * environment only and must derive to the expected E2E wallet.
  */
-function extractSecretFile() {
-  let secret = (process.env[SECRET_VAR] || '').trim()
-  if (!secret) {
-    if (!existsSync(ENV_FILE)) throw new Error(`${SECRET_VAR} unset and STELLAR_ENV_FILE not found: ${ENV_FILE}`)
-    for (const l of readFileSync(ENV_FILE, 'utf8').split('\n')) {
-      if (l.startsWith(`${SECRET_VAR}=`)) {
-        secret = l.slice(SECRET_VAR.length + 1).trim().replace(/^["']|["']$/g, '')
-        break
-      }
-    }
+function checkedSeed() {
+  const secret = (process.env[SECRET_VAR] || '').trim()
+  if (!secret) throw new Error(`${SECRET_VAR} is not set`)
+  let address
+  try { address = Keypair.fromSecret(secret).publicKey() } catch { throw new Error(`${SECRET_VAR} is not a valid Stellar secret seed`) }
+  const expected = process.env.E2E_STELLAR_ADDRESS || CURRENT_E2E_WALLET
+  if (BLOCKED_STELLAR_ADDRESSES.has(address) || address !== expected) {
+    throw new Error(`${SECRET_VAR} derives to ${mask(address)}, expected ${mask(expected)}; refusing`)
   }
-  if (!secret) throw new Error(`${SECRET_VAR} not found in env or env file`)
-  if (!secret.startsWith('S')) throw new Error('extracted value is not a Stellar secret key')
+  return { secret, address }
+}
+
+function extractSecretFile() {
+  const { secret } = checkedSeed()
   const dir = mkdtempSync(join(tmpdir(), 'mpp-e2e-'))
   // Self-clean: if ANY step after the dir exists throws (writeFile, chmod),
   // delete the dir before re-throwing so a partially-written key file can
@@ -100,17 +134,6 @@ function extractSecretFile() {
     rmSync(dir, { recursive: true, force: true })
     throw e
   }
-}
-
-/**
- * Defense in depth: scrub anything that looks like a Stellar secret key
- * (S + 55 base32 chars) from any text before it can reach stdout/stderr/
- * logs. We never print the key ourselves, but the child wallet tool's
- * error paths are not under our control — redact its output too.
- */
-function redactSecrets(text) {
-  if (!text) return text
-  return String(text).replace(/S[A-Z2-7]{55}/g, 'S<redacted-stellar-secret>')
 }
 
 /**
@@ -204,21 +227,64 @@ function payOne(p, secretFile, payDir) {
   }
 }
 
+/** Dry run for an MPP route: one unpaid request, expect a 402 with a quote. */
+async function probeMppUnpaid(p) {
+  try {
+    const r = await fetch(`${BASE}${p.publicPath}`, {
+      method: p.method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(p.body),
+      signal: AbortSignal.timeout(30_000),
+    })
+    await r.text().catch(() => '')
+    const www = r.headers.get('www-authenticate') || ''
+    if (r.status === 402 && /^Payment\s/i.test(www)) {
+      return { verdict: 'DRY_RUN_OK', blame: 'none', detail: 'dry run: MPP 402 challenge received, not paid' }
+    }
+    return { verdict: 'FAIL', blame: 'us', detail: `dry run: expected MPP 402, got ${r.status}` }
+  } catch (e) {
+    return { verdict: 'FAIL', blame: 'unknown', detail: `dry run: request failed: ${redactSecrets(e?.message || e)}` }
+  }
+}
+
+function emit(report, jsonOut) {
+  const text = JSON.stringify(report, null, 2)
+  console.log(text)
+  if (jsonOut) writeFileSync(jsonOut, text)
+}
+
 async function main() {
-  const only = process.argv.slice(2)
-  const targets = only.length ? PROVIDERS.filter((p) => only.includes(p.id)) : PROVIDERS
+  let opts, caps
+  try {
+    opts = parseArgs(process.argv.slice(2))
+    caps = resolveCaps({ maxAutoUsd: MAX_AUTO_USD, maxRunUsd: MAX_RUN_USD })
+  } catch (e) {
+    console.error(`config error: ${e.message}`)
+    process.exit(2)
+  }
+  const pick = (list) => (opts.only.length ? list.filter((p) => opts.only.includes(p.id)) : list)
+  const x402Targets = opts.x402 ? pick(X402_CHECKS) : []
+  const mppTargets = opts.mpp ? pick(PROVIDERS) : []
+  if (!x402Targets.length && !mppTargets.length) {
+    console.error('config error: no checks selected')
+    process.exit(2)
+  }
 
   // Health gate.
   const h = await fetch(`${BASE}/health`).then((r) => r.json()).catch((e) => ({ error: String(e) }))
   if (h?.status !== 'ok') {
-    console.error('ROUTER UNHEALTHY, aborting real-money run:', JSON.stringify(h))
+    console.error('ROUTER UNHEALTHY, aborting real-money run:', JSON.stringify(h).slice(0, 300))
     process.exit(2)
   }
-  console.error(`router OK  base=${BASE}  max-auto=$${MAX_AUTO_USD}/call\n`)
+  // The x402 quotes on snapshot routes pay the router pool; pin payTo to the
+  // pool the router itself reports.
+  const routerPool = h?.stellar?.router_pool
+  if (x402Targets.length && !/^G[A-Z2-7]{55}$/.test(String(routerPool || ''))) {
+    console.error('config error: /health did not report stellar.router_pool')
+    process.exit(2)
+  }
+  console.error(`router OK  base=${BASE}  max-auto=$${units7ToUsd(caps.perCallUnits)}/call  max-run=$${units7ToUsd(caps.perRunUnits)}${opts.dryRun ? '  DRY RUN (no signing, no payment)' : ''}\n`)
 
-  // Resolve everything that can throw BEFORE extracting the secret, so the
-  // 0600 temp key file is created only inside the try/finally that deletes
-  // it. (If resolvePayPerCallDir threw after extraction, the key would leak.)
   // Catalog gate: a route the router itself lists as not payable is a
   // catalog decision, not a payment-chain failure. Report it as SKIP so the
   // scheduled run does not page anyone for it (403 would otherwise).
@@ -227,68 +293,164 @@ async function main() {
   const skipNote = new Map()
   const list = Array.isArray(catalog) ? catalog : (catalog?.services ?? catalog?.items ?? catalog?.routes ?? [])
   for (const x of list) if (x?.public_path && typeof x.payment_enabled === 'boolean') { payable.set(x.public_path, x.payment_enabled); if (x.payment_status_note) skipNote.set(x.public_path, String(x.payment_status_note)) }
+  const catalogSkip = (p) => (payable.size && payable.get(p.publicPath) === false)
+    ? { verdict: 'SKIP', blame: 'none', detail: `catalog: payment_enabled=false — ${(skipNote.get(p.publicPath) || 'no reason recorded').slice(0, 160)}` }
+    : null
 
-  const payDir = resolvePayPerCallDir()
-  const { file: secretFile, dir: secretDir } = extractSecretFile()
+  const budget = createRunBudget(caps.perRunUnits)
   const results = []
-  try {
-    for (const p of targets) {
+  let wallet = null
+
+  // Preflight everything that can refuse the run BEFORE the first payment,
+  // so a config error can never strand a half-paid run without a report.
+  let signer = null
+  let payDir = null
+  if (!opts.dryRun) {
+    try {
+      if (x402Targets.length) {
+        signer = await loadSignerFromEnv()
+        wallet = signer.address
+      }
+      if (mppTargets.length) {
+        payDir = resolvePayPerCallDir()
+        wallet = checkedSeed().address
+      }
+    } catch (e) {
+      console.error(`config error: ${redactSecrets(e.message)}`)
+      process.exit(2)
+    }
+  }
+
+  // ---- x402 checks first: exact reservations, cheapest ----
+  if (x402Targets.length) {
+    for (const p of x402Targets) {
       process.stderr.write(`→ ${p.id} (${p.family}/${p.mode}) ${p.publicPath} ... `)
-      if (payable.size && payable.get(p.publicPath) === false) {
-        const c = { verdict: 'SKIP', blame: 'none', detail: `catalog: payment_enabled=false — ${(skipNote.get(p.publicPath) || 'no reason recorded').slice(0, 160)}` }
-        results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, ...c })
-        process.stderr.write(`${c.verdict} ${c.detail}\n`)
+      const skip = catalogSkip(p)
+      if (skip) {
+        results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, ...skip })
+        process.stderr.write(`${skip.verdict} ${skip.detail}\n`)
         continue
       }
-      let raw = payOne(p, secretFile, payDir)
-      let c = classify(p, raw)
-      // Self-heal: a retired model is a config drift, not a broken payment
-      // chain. Walk the provider's fallbackModels; the first one that
-      // completes counts as PASS and the switch is reported so the default
-      // (and the public catalog facade) can be updated.
-      let switched = null
-      if (c.verdict === 'FAIL' && /model_not_found/.test(c.detail) && Array.isArray(p.fallbackModels)) {
-        const original = p.body?.model
-        for (const m of p.fallbackModels.filter((x) => x !== original)) {
-          process.stderr.write(`\n   ↻ ${p.id}: ${original} retired, retrying with ${m} ... `)
-          const q = { ...p, body: { ...p.body, model: m } }
-          raw = payOne(q, secretFile, payDir)
-          c = classify(q, raw)
-          if (c.verdict === 'PASS') { switched = { from: original, to: m }; break }
-          if (!/model_not_found/.test(c.detail)) break
-        }
+      const r = await payX402Once({
+        url: `${BASE}${p.publicPath}`,
+        method: p.method,
+        body: p.body,
+        okCheck: p.okCheck,
+        signer,
+        budget,
+        perCallUnits: caps.perCallUnits,
+        expectedPayTo: routerPool,
+        dryRun: opts.dryRun,
+      })
+      let ledger = null
+      if (r.settlement_tx) {
+        ledger = await lookupLedgerByTx(BASE, r.settlement_tx)
       }
-      if (switched) c = { ...c, detail: `PASS after model switch ${switched.from} → ${switched.to} (${switched.from} retired by merchant; update default + catalog facade)` }
-      results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, ...c, ...(switched ? { modelSwitched: switched } : {}) })
+      const extra = [
+        r.amount_usd ? `amount=${r.amount_usd}` : null,
+        r.settlement_tx ? `tx=${r.settlement_tx}` : null,
+        r.latency_ms != null ? `latency=${r.latency_ms}ms` : null,
+        ledger?.order_id ? `order=${ledger.order_id}` : null,
+        ledger?.protocol ? `protocol=${ledger.protocol}` : (r.settlement_tx ? 'protocol=n/a' : null),
+      ].filter(Boolean).join(' ')
+      const detail = extra ? `${r.detail} | ${extra}` : r.detail
+      results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, ...r, detail, payer: r.payer ? mask(r.payer) : null, ledger })
+      process.stderr.write(`${r.verdict} [${r.blame}] ${detail}\n`)
+    }
+  }
+
+  // ---- MPP checks (pay-per-call wallet tool) ----
+  if (mppTargets.length && opts.dryRun) {
+    for (const p of mppTargets) {
+      process.stderr.write(`→ ${p.id} (${p.family}/${p.mode}) ${p.publicPath} ... `)
+      const c = catalogSkip(p) || await probeMppUnpaid(p)
+      results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, ...c })
       process.stderr.write(`${c.verdict} [${c.blame}] ${c.detail}\n`)
     }
-  } finally {
-    rmSync(secretDir, { recursive: true, force: true })
+  } else if (mppTargets.length) {
+    // payDir and the seed were checked in preflight. The 0600 temp key file is
+    // created only inside the try/finally that deletes it.
+    let secretFile = null
+    let secretDir = null
+    try {
+      ;({ file: secretFile, dir: secretDir } = extractSecretFile())
+    } catch (e) {
+      for (const p of mppTargets) {
+        results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, verdict: 'FAIL', blame: 'us', detail: `not run: key file setup failed: ${redactSecrets(e.message)}` })
+      }
+    }
+    if (secretDir) try {
+      for (const p of mppTargets) {
+        process.stderr.write(`→ ${p.id} (${p.family}/${p.mode}) ${p.publicPath} ... `)
+        const skip = catalogSkip(p)
+        if (skip) {
+          results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, ...skip })
+          process.stderr.write(`${skip.verdict} ${skip.detail}\n`)
+          continue
+        }
+        // The wallet tool does not report what it signed: reserve the full cap.
+        const budgetSkip = { verdict: 'SKIP', blame: 'none', detail: `run budget exhausted (${units7ToUsd(budget.reservedUnits)} of ${units7ToUsd(budget.capUnits)} reserved)` }
+        if (!budget.reserve(caps.perCallUnits)) {
+          results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, ...budgetSkip })
+          process.stderr.write(`${budgetSkip.verdict} ${budgetSkip.detail}\n`)
+          continue
+        }
+        let raw = payOne(p, secretFile, payDir)
+        let c = classify(p, raw)
+        // Self-heal: a retired model is a config drift, not a broken payment
+        // chain. Walk the provider's fallbackModels; the first one that
+        // completes counts as PASS and the switch is reported so the default
+        // (and the public catalog facade) can be updated.
+        let switched = null
+        if (c.verdict === 'FAIL' && /model_not_found/.test(c.detail) && Array.isArray(p.fallbackModels)) {
+          const original = p.body?.model
+          for (const m of p.fallbackModels.filter((x) => x !== original)) {
+            if (!budget.reserve(caps.perCallUnits)) break
+            process.stderr.write(`\n   ↻ ${p.id}: ${original} retired, retrying with ${m} ... `)
+            const q = { ...p, body: { ...p.body, model: m } }
+            raw = payOne(q, secretFile, payDir)
+            c = classify(q, raw)
+            if (c.verdict === 'PASS') { switched = { from: original, to: m }; break }
+            if (!/model_not_found/.test(c.detail)) break
+          }
+        }
+        if (switched) c = { ...c, detail: `PASS after model switch ${switched.from} → ${switched.to} (${switched.from} retired by merchant; update default + catalog facade)` }
+        results.push({ id: p.id, family: p.family, mode: p.mode, path: p.publicPath, ...c, ...(switched ? { modelSwitched: switched } : {}) })
+        process.stderr.write(`${c.verdict} [${c.blame}] ${c.detail}\n`)
+      }
+    } finally {
+      rmSync(secretDir, { recursive: true, force: true })
+    }
   }
 
   console.error('\n=== E2E SUMMARY ===')
-  // Only a strict PASS (200 + okCheck passed) is green. PASS_WEAK (200 but
-  // body shape unexpected — unwrap/okCheck failed) is NOT success: it needs
-  // a human look and must not let the suite exit 0.
+  // Only a strict PASS (200 + okCheck passed) is green; in a dry run only
+  // DRY_RUN_OK. PASS_WEAK and OUTCOME_UNKNOWN need a human look.
+  const green = opts.dryRun ? 'DRY_RUN_OK' : 'PASS'
   const skipped = results.filter((r) => r.verdict === 'SKIP')
-  const pass = results.filter((r) => r.verdict === 'PASS')
-  const weak = results.filter((r) => r.verdict === 'PASS_WEAK')
-  const ourFault = results.filter((r) => r.blame === 'us')
-  const merchantFault = results.filter((r) => r.blame === 'merchant')
-  if (skipped.length) console.error(`SKIP (not payable per catalog): ${skipped.map((r) => r.id).join(', ')}`)
-  console.error(`PASS: ${pass.length}/${results.length - skipped.length}  (${pass.map((r) => r.id).join(', ') || 'none'})`)
-  if (weak.length) console.error(`PASS_WEAK (200, body unexpected — verify): ${weak.map((r) => r.id).join(', ')}`)
-  if (ourFault.length) console.error(`OUR BUG: ${ourFault.map((r) => `${r.id}(${r.detail})`).join('; ')}`)
-  if (merchantFault.length) console.error(`MERCHANT: ${merchantFault.map((r) => r.id).join(', ')}`)
+  const pass = results.filter((r) => r.verdict === green)
+  const tested = results.length - skipped.length
+  const notGreen = results.filter((r) => r.verdict !== green && r.verdict !== 'SKIP')
+  if (skipped.length) console.error(`SKIP: ${skipped.map((r) => r.id).join(', ')}`)
+  console.error(`${green}: ${pass.length}/${tested}  (${pass.map((r) => r.id).join(', ') || 'none'})`)
+  for (const r of notGreen) console.error(`${r.verdict} [${r.blame}] ${r.id}: ${r.detail}`)
+  console.error(`budget reserved: $${units7ToUsd(budget.reservedUnits)} of $${units7ToUsd(budget.capUnits)}`)
 
-  // Machine-readable report to stdout.
-  const report = JSON.stringify({ base: BASE, ts: new Date().toISOString(), results }, null, 2)
-  console.log(report)
-  if (process.env.JSON_OUT) writeFileSync(process.env.JSON_OUT, report)
-  process.exit(pass.length === results.length - skipped.length ? 0 : 1)
+  emit({
+    schema: 'mpprouter-charge-eval/2',
+    base: BASE,
+    ts: new Date().toISOString(),
+    dry_run: opts.dryRun,
+    wallet: wallet ? mask(wallet) : null,
+    caps: { per_call_usd: units7ToUsd(caps.perCallUnits), per_run_usd: units7ToUsd(caps.perRunUnits) },
+    budget_reserved_usd: units7ToUsd(budget.reservedUnits),
+    results,
+  }, opts.jsonOut)
+  process.exit(tested > 0 && notGreen.length === 0 ? 0 : 1)
 }
 
 main().catch((e) => {
-  console.error(e)
-  process.exit(1)
+  console.error(redactSecrets(e?.stack || String(e)))
+  // 4 = crashed mid-run: payments may have happened, there is no report.
+  process.exit(4)
 })
