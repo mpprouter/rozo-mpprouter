@@ -223,9 +223,75 @@ function traceSigner(signer: FacilitatorSigner): FacilitatorSigner {
 }
 
 /**
+ * Extra ledgers allowed past the library's own signature-expiration ceiling.
+ *
+ * Both the client and the library's verify derive the ceiling from a live
+ * estimate: `ledger + ceil(maxTimeoutSeconds / estimate)`, where the estimate
+ * is `Math.ceil` of the mean close time of the last 20 Horizon ledgers. On
+ * mainnet that mean sits at about 5.0 s, so the estimate flips between 5 and 6
+ * from one read to the next, which moves the ceiling between +60 and +50
+ * ledgers for our 300 s. A client that signed under 5 (+60) can pass verify
+ * under 5 and then fail settle's re-verify under 6 (+50, plus the library's 2
+ * ledgers of tolerance), after the upstream has already served the call. Seen
+ * on 2026-12-07 14:05 UTC as `invalid_exact_stellar_signature_expiration_too_far`.
+ *
+ * 15 covers the largest gap between two adjacent estimates at or above 4 s
+ * (ceil(300/4) - ceil(300/5) = 15, then 10 for 5 versus 6), with the 2-ledger
+ * library tolerance left as margin for ledgers that close between the client's
+ * read and ours. The ceiling stays a hard number: at the current estimate of 5
+ * a client may set expiration at most `currentLedger + 60 + 2 + 15` = 77
+ * ledgers, about 6.4 minutes. The signed auth entry is still single-use (its
+ * nonce is consumed on chain), and the router's replay key lives 3600 s, far
+ * longer than this window.
+ */
+export const SIGNATURE_EXPIRATION_HEADROOM_LEDGERS = 15
+
+/**
+ * Widen only the expiration ceiling that the library passes to
+ * `validateAuthEntries`. In @x402/stellar 2.28.0 that `maxLedger` argument is
+ * used for that one comparison and nothing else; every other auth check in the
+ * method (credential type, facilitator not in auth, no sub-invocations, payer
+ * signed, nothing pending) runs unchanged, and amount, recipient, asset, fee
+ * and simulation checks happen before it. The settlement transaction's own
+ * time bound comes from `requirements.maxTimeoutSeconds` and is untouched, so
+ * services/x402-settlement.ts keeps its 300 s expiry assumption.
+ *
+ * If the library changes the method's name or arity we leave it alone and log:
+ * the result is the stricter, unpatched behavior, never a looser one.
+ */
+export function allowLedgerEstimateDrift(scheme: ExactStellarScheme): boolean {
+  const target = scheme as unknown as {
+    validateAuthEntries?: (...args: unknown[]) => unknown
+  }
+  const original = target.validateAuthEntries
+  if (typeof original !== 'function' || original.length !== 6) {
+    console.error('[stellar-x402] validateAuthEntries signature changed; expiration headroom not applied')
+    return false
+  }
+  target.validateAuthEntries = function (
+    this: unknown,
+    invokeOp: unknown,
+    facilitatorAddresses: unknown,
+    fromAddress: unknown,
+    maxLedger: unknown,
+    transaction: unknown,
+    simResponse: unknown,
+  ) {
+    const ceiling =
+      typeof maxLedger === 'number' && Number.isSafeInteger(maxLedger)
+        ? maxLedger + SIGNATURE_EXPIRATION_HEADROOM_LEDGERS
+        : maxLedger
+    return original.call(this, invokeOp, facilitatorAddresses, fromAddress, ceiling, transaction, simResponse)
+  }
+  return true
+}
+
+/**
  * The library polls `maxTimeoutSeconds` times, one per second. That value is
- * 300 and cannot change: verify() compares it with what the client signed. So
- * replace only the wait, which ends at this settlement's deadline.
+ * 300 and stays 300: in 2.28.0 verify() derives the signature-expiration
+ * ceiling from it (see allowLedgerEstimateDrift) and settle() uses it as the
+ * settlement transaction's time bound, which x402-settlement.ts relies on.
+ * So replace only the wait, which ends at this settlement's deadline.
  */
 function boundSettlementPolling(scheme: ExactStellarScheme): void {
   const target = scheme as unknown as {
@@ -328,6 +394,7 @@ function getFacilitator(env: Env): x402Facilitator {
     inclusionFeeStroops: inclusionBid,
   })
   boundSettlementPolling(scheme)
+  allowLedgerEstimateDrift(scheme)
 
   const facilitator = new x402Facilitator()
   facilitator.register(network, scheme)
