@@ -399,6 +399,12 @@ export async function settleBitrefillFunderEvent(
     const alert = !rec.alertedStuck
     rec.alertedStuck = true
     rec.events.push({ kind: 'bitrefill_funder_send_disabled', at: nowIso(), event_id: eventId })
+    // Not classified yet (a gift-ledger marked order needs the order read,
+    // which this early return does not do). Keep a non-allowlisted payout
+    // re-drivable once sending is on: the re-drive runs the full settle path
+    // (marker read, attestation for marked orders, allowlist for unmarked;
+    // an unmarked one clears this flag and is refused as before). No call.
+    if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId))) rec.giftManagedUnknown = true
     await saveRecordGuarded(env, plId, rec)
     // Nothing was sent: a replay of this same event after the switch is
     // turned on must be processed.

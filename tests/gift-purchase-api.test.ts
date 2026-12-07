@@ -961,6 +961,31 @@ describe('managed marker on the Intents order (re-review)', () => {
     expect(created.metadata.bitrefill.invoiceId).toBe(id)
   })
 
+  it('send switch off at payout time: once on, the sweep re-drives a managed order through the attestation and pays once; an unmarked non-allowlisted one stays refused', async () => {
+    const f = await fixture()
+    await f.bind()
+    const { o } = await buy(f, BRANDS[0])
+    const row = f.rowOf(o.order_id)
+    payin(row); payoutCompleted(row)
+    f.env.BITREFILL_FUNDER_SEND_ENABLED = 'false'
+    const plain = await unmanagedRow(f)
+    for (const r of [row, plain]) expect((await f.webhook(r)).deferred).toBe('funder_send_disabled')
+    await sweepBitrefillFulfillments(f.env, Date.now())
+    expect(f.calls.pay ?? 0).toBe(0)
+    const rec = (r: any) => JSON.parse(f.kv._store.get('invoice-fulfillment:' + r.orderId)!)
+    expect(rec(row).giftManagedUnknown).toBe(true)
+    f.env.BITREFILL_FUNDER_SEND_ENABLED = 'true'
+    expect(f.env.BITREFILL_FUNDER_ALLOWED_INVOICES).toBeUndefined()
+    for (let i = 0; i < 3; i++) { at(clock + 3 * 60_000); await sweepBitrefillFulfillments(f.env, Date.now()) }
+    expect(f.calls.pay).toBe(1)
+    expect(rec(row)).toMatchObject({ status: 'paid', giftManaged: true })
+    // The unmarked, non-allowlisted invoice: re-run once through the normal decision, refused, flag cleared, no more re-drives.
+    expect(rec(plain).status).not.toBe('paid')
+    expect(rec(plain).giftManagedUnknown).toBeUndefined()
+    expect(rec(plain).bitrefillRedrives).toBe(1)
+    expect(rec(plain).events.some((e: any) => e.kind === 'bitrefill_invoice_not_allowlisted')).toBe(true)
+  })
+
   it('(4) recovery read with a marker naming another ledger order -> review, no payment instructions', async () => {
     const f = await fixture()
     await f.bind()
