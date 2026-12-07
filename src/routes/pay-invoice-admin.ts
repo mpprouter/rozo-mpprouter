@@ -41,7 +41,12 @@ import {
 import { listLinkOrderRows, listOrderRows, readPaymentStatus } from './existing-order'
 import { celoSettlementGate, hasChain, isCeloChain, orderSourceChain } from './celo-finality'
 import { lookupStripeSession } from './stripe-session-index'
-import { loadStripeRecordForStatus } from './stripe-fulfillment'
+import {
+  checkStripeDailyHeadroom,
+  loadStripeRecordForStatus,
+  STRIPE_DAILY_LIMIT_MESSAGE,
+  STRIPE_DAILY_LIMIT_REACHED,
+} from './stripe-fulfillment'
 
 // Rozo statuses that end an order with no money kept; a Celo order in one of
 // these with no payin tx does not block a manual pay of a sibling order.
@@ -1158,6 +1163,25 @@ const STRIPE_QUOTE_ERROR_STATUS: Record<string, number> = {
   upstream: 502,
 }
 
+/**
+ * 422 STRIPE_DAILY_LIMIT_REACHED, shared by quote-invoice and create-invoice.
+ * 422 (not 409/410) so the checkout page shows its "could not create an
+ * invoice right now" copy instead of "link already used" or "order already
+ * exists". Never carries the cap or today's spend (logged server side).
+ */
+export function stripeDailyLimitResponse(): Response {
+  return json(422, {
+    ok: false,
+    provider: 'stripe_crypto',
+    code: STRIPE_DAILY_LIMIT_REACHED,
+    message: STRIPE_DAILY_LIMIT_MESSAGE,
+    error: STRIPE_DAILY_LIMIT_MESSAGE,
+    reason: 'daily_limit',
+    hint: 'Try again after 00:00 UTC, or pay an invoice with a smaller amount.',
+    link_id_detected: null,
+  })
+}
+
 async function quoteStripeInvoice(request: Request, env: Env, url: string): Promise<Response> {
   // Never echo the /pay/<blob> URL back in error payloads: the blob can be
   // replayed to resume the session. The caller already holds it.
@@ -1223,6 +1247,24 @@ async function quoteStripeInvoice(request: Request, env: Env, url: string): Prom
       message: 'Invoice amount must be positive.',
       link_id_detected: null,
     })
+  }
+
+  // Daily cap pre-check (advisory, no reservation): an invoice that would not
+  // fit today's remaining Stripe allowance is refused here, before any quote
+  // receipt, so the customer never reaches a deposit address for it.
+  // Skipped when we already hold a fulfillment record for this invoice (an
+  // order exists, possibly paid and already counted in today's spend):
+  // create-invoice answers that order's state first and re-checks the cap
+  // only before handing an unpaid order back.
+  let knownOrder = false
+  try {
+    knownOrder = (await loadStripeRecordForStatus(env, invoice.invoiceKey)) !== null
+  } catch {
+    knownOrder = false
+  }
+  if (!knownOrder) {
+    const headroom = await checkStripeDailyHeadroom(env, new Date(), originalAtomic)
+    if (!headroom.ok) return stripeDailyLimitResponse()
   }
 
   // Same channel key as invoice-details so both quote surfaces price alike.
