@@ -151,6 +151,7 @@ import { handleUsageActivity, handleUsageLogs } from './routes/usage-dashboard'
 import { handleMeLedger, handleMeSessions, handleMeUsage } from './routes/me'
 import { handleUsageDashboard } from './routes/usage-dashboard-ui'
 import { vanityHostRedirect } from './utils/brand'
+import { expandEnv } from './utils/expand-env'
 
 export interface Env extends GiftEnv {
   MPP_STORE: KVNamespace
@@ -293,15 +294,16 @@ export interface Env extends GiftEnv {
 
   // Config
   //
-  // OPTIMISTIC_THRESHOLD (UNUSED, 2026-04-10): this env var is declared
-  // here and in wrangler.toml but no code path reads it. It was intended
-  // to skip on-chain Soroban simulation for small-value payments (below
-  // $0.05) so the agent doesn't wait for RPC round-trips on trivial
-  // charges. Never implemented. See notes.md → "OPTIMISTIC_THRESHOLD is
-  // declared but unused". Do not rely on it; either wire it up in
-  // createStellarPayment() or delete it before assuming any behavior.
-  OPTIMISTIC_THRESHOLD: string
-  RATE_LIMIT_MAX: string
+  // OPTIMISTIC_THRESHOLD and RATE_LIMIT_MAX were removed on 2026-12-07: no
+  // code path ever read them and each held a text binding slot (the Worker
+  // is capped at 128). See notes.md for the OPTIMISTIC_THRESHOLD history.
+  //
+  // ROUTER_CONFIG_JSON: one plain var holding a JSON object of string values
+  // that expandEnv() (src/utils/expand-env.ts) exposes as individual env keys
+  // at every entry point. An individually bound var or secret of the same
+  // name always wins. Holds only low-risk config (no secrets, money caps,
+  // fees or payout addresses outside the playground/gift groups).
+  ROUTER_CONFIG_JSON?: string
 
   // create-invoice coarse abuse backstop (src/routes/create-invoice-gate.ts).
   // Optional; code defaults 200 per IP and 1500 global per UTC clock hour. The
@@ -814,6 +816,7 @@ export interface Env extends GiftEnv {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    env = expandEnv(env) // ROUTER_CONFIG_JSON keys; individual bindings win.
     // mpprouter.rozo.ai only redirects to www.mpprouter.dev; nothing else runs.
     const vanity = vanityHostRedirect(request)
     if (vanity) return vanity
@@ -823,6 +826,7 @@ export default {
     return withCors(request, response)
   },
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    env = expandEnv(env) // ROUTER_CONFIG_JSON keys; individual bindings win.
     stellarRpcUrl(env) // Registers the key for scrubbing before any code can log it.
     // Two crons (wrangler.toml). The 1-minute one runs ONLY the intents
     // warm-up trial; every job below stays on the 2-minute cron and must not

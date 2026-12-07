@@ -9,6 +9,7 @@ import {
   PASSKEY_CHANNEL_WINDOW_MS, PASSKEY_PROVEN_ORDER_LIMIT, PASSKEY_SOURCE_LIMIT, PASSKEY_SOURCE_WINDOW_MS, PASSKEY_UNPROVEN_GLOBAL_LIMIT, PASSKEY_UNPROVEN_ORDER_LIMIT,
   claimKeyDigest, claimKeyId, issueClaimChallenge, openClaimChallenge, parseClaimAssertion, passkeyClaimConfig, passkeyNewOrdersEnabled, validClaimKey, verifyClaimSignature, type ClaimKey,
 } from './passkey-claim'
+import { expandEnv } from '../utils/expand-env'
 
 const PREFIX = '/v1/gift-cards'
 type GiftMode='simulation'|'readonly-catalog'|'pilot'
@@ -194,7 +195,10 @@ export async function scheduleGiftCards(env:GiftEnv){
 export class GiftCardLedger {
   private store:DurableObjectStorage
   private readonlyInflight=new Map<string,Promise<Region>>()
-  constructor(ctx:DurableObjectState,private env:GiftEnv){this.store=ctx.storage}
+  private env:GiftEnv
+  // The DO gets its own env from the runtime, not the Worker's expanded one:
+  // expand ROUTER_CONFIG_JSON here too, or giftMode() would see no pilot flag.
+  constructor(ctx:DurableObjectState,env:GiftEnv){this.store=ctx.storage;this.env=expandEnv(env)}
   /** A DO is permanently pinned to its initial mode. An old or uninitialized
    * alarm must never initialize itself from changed runtime configuration. */
   private async checkMode(mode:GiftMode,initialize=false){

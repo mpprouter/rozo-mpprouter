@@ -166,6 +166,40 @@ migrations_dir = "migrations-metrics"
 
 # Public keys (not secrets, safe to commit)
 [vars]
+# ---- ROUTER_CONFIG_JSON: many plain config values in ONE text binding ----
+# Cloudflare caps this Worker at 128 text bindings (these [vars] + secrets
+# together); on 2026-12-07 it was exactly full and a deploy adding one var
+# failed with error 10055. src/utils/expand-env.ts exposes every key below as
+# env[KEY] at every entry point (fetch, scheduled, GiftCardLedger DO), exactly
+# as if it were its own [vars] entry. An individually bound var, secret or
+# dashboard value with the same name always wins, so an emergency override is
+# still one `wrangler secret put KEY` away.
+# Rules: JSON object, string values only (others are ignored); malformed JSON
+# drops ALL keys below (each feature then fails closed: playground 404s, gift
+# pilot off). Never put secrets, money caps, fee values, FUNDER_* or other
+# payout addresses here; keep those as their own [vars] lines. Cloudflare
+# limits one var to 5 KB; this is about 2.7 KB. The comments that used to sit
+# on each moved key stay at the key's old place below.
+# New low-risk config: add a line here instead of a new [vars] entry.
+ROUTER_CONFIG_JSON = '''
+{
+  "GIFT_PILOT_LIVE_ENABLED": "true",
+  "GIFT_CLAIM_ORIGIN": "https://gift.rozo.ai",
+  "GIFT_PILOT_AUTHORITY_ORIGIN": "https://rozo.ai",
+  "GIFT_PILOT_PAYMENT_ORIGIN": "https://apiserver.mpprouter.dev",
+  "GIFT_PILOT_PASSKEY_CLAIM_ENABLED": "true",
+  "GIFT_PILOT_PASSKEY_NEW_ORDERS": "true",
+  "GIFT_BITREFILL_PRODUCTS_JSON": "[{\"brand\":\"NETFLIX\",\"billing_country\":\"CO\",\"face_currency\":\"COP\",\"product_id\":\"netflix-colombia\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"BR\",\"face_currency\":\"BRL\",\"product_id\":\"netflix-brazil\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"AU\",\"face_currency\":\"AUD\",\"product_id\":\"netflix-australia\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"ZA\",\"face_currency\":\"ZAR\",\"product_id\":\"netflix-south-africa\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"MX\",\"face_currency\":\"MXN\",\"product_id\":\"netflix-mexico\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"PL\",\"face_currency\":\"PLN\",\"product_id\":\"netflix-poland\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"SA\",\"face_currency\":\"SAR\",\"product_id\":\"netflix-saudi-arabia\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"AE\",\"face_currency\":\"AED\",\"product_id\":\"netflix-united-arab-emirates\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"US\",\"face_currency\":\"USD\",\"product_id\":\"netflix-usa\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"CH\",\"face_currency\":\"CHF\",\"product_id\":\"netflix-switzerland\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"GB\",\"face_currency\":\"GBP\",\"product_id\":\"netflix-united-kingdom\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"FR\",\"face_currency\":\"EUR\",\"product_id\":\"netflix-eu\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"DE\",\"face_currency\":\"EUR\",\"product_id\":\"netflix-eu\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"ES\",\"face_currency\":\"EUR\",\"product_id\":\"netflix-eu\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"HK\",\"face_currency\":\"HKD\",\"product_id\":\"netflix-hong-kong\"},{\"brand\":\"NETFLIX\",\"billing_country\":\"TR\",\"face_currency\":\"TRY\",\"product_id\":\"netflix-turkey\"}]",
+  "PLAYGROUND_ENABLED": "true",
+  "PLAYGROUND_TURNSTILE_SITE_KEY": "0x4AAAAAAEOlP1MJ1iX6PnZl",
+  "PLAYGROUND_TURNSTILE_DISABLED": "true",
+  "PLAYGROUND_CHANNEL_ENABLED": "true",
+  "PLAYGROUND_CHAT_MODELS_DISABLED": "anthropic,openai,gemini",
+  "PLAYGROUND_CHANNEL_FACTORY": "CCR2HE6CAMBYNUQG4N27CH5EAYELGYTQIONTYJ72K63XQZSL23OV7RTX",
+  "PLAYGROUND_CHANNEL_TO": "GBD64XFGJHG42CEVQKH4TYCIAMEHVBMW7A24KS22TKOSSA73IVW3CYIK",
+  "PLAYGROUND_CHANNEL_WASM_HASH": "d6717aa80e0a1e6f5e6e6b5a8a4c00219ecbd1d3c5be61a44134324dd56e7df2"
+}'''
+
 # Agent Checkout request creation fails closed when this ordinary runtime limit is absent.
 # Per owner (or bound agent), fixed one-hour window. No payment or balance limit changes.
 AC_CREATE_LIMIT_PER_HOUR = "60"
@@ -176,19 +210,17 @@ BITREFILL_ENABLED = "true"
 # since 2026-12-03 for allowlisted wallets only (GIFT_PILOT_WALLETS is a
 # secret: an empty list keeps existing orders working and blocks new ones).
 # Kill switch for new orders: GIFT_NEW_ORDERS_PAUSED = "true".
-# Rollback: set GIFT_PILOT_LIVE_ENABLED = "false" and deploy.
-GIFT_PILOT_LIVE_ENABLED = "true"
-GIFT_PILOT_MAX_FACE_USD = "30"
-GIFT_PILOT_MAX_ORDERS = "3"
-GIFT_CLAIM_ORIGIN = "https://gift.rozo.ai"
-GIFT_PILOT_AUTHORITY_ORIGIN = "https://rozo.ai"
-GIFT_BITREFILL_PRODUCTS_JSON = '[{"brand":"NETFLIX","billing_country":"CO","face_currency":"COP","product_id":"netflix-colombia"},{"brand":"NETFLIX","billing_country":"BR","face_currency":"BRL","product_id":"netflix-brazil"},{"brand":"NETFLIX","billing_country":"AU","face_currency":"AUD","product_id":"netflix-australia"},{"brand":"NETFLIX","billing_country":"ZA","face_currency":"ZAR","product_id":"netflix-south-africa"},{"brand":"NETFLIX","billing_country":"MX","face_currency":"MXN","product_id":"netflix-mexico"},{"brand":"NETFLIX","billing_country":"PL","face_currency":"PLN","product_id":"netflix-poland"},{"brand":"NETFLIX","billing_country":"SA","face_currency":"SAR","product_id":"netflix-saudi-arabia"},{"brand":"NETFLIX","billing_country":"AE","face_currency":"AED","product_id":"netflix-united-arab-emirates"},{"brand":"NETFLIX","billing_country":"US","face_currency":"USD","product_id":"netflix-usa"},{"brand":"NETFLIX","billing_country":"CH","face_currency":"CHF","product_id":"netflix-switzerland"},{"brand":"NETFLIX","billing_country":"GB","face_currency":"GBP","product_id":"netflix-united-kingdom"},{"brand":"NETFLIX","billing_country":"FR","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"DE","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"ES","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"HK","face_currency":"HKD","product_id":"netflix-hong-kong"},{"brand":"NETFLIX","billing_country":"TR","face_currency":"TRY","product_id":"netflix-turkey"}]'
-GIFT_PILOT_FEE_BPS = "0"
-GIFT_PILOT_PAYMENT_ORIGIN = "https://apiserver.mpprouter.dev"
+# Rollback: set "GIFT_PILOT_LIVE_ENABLED": "false" in ROUTER_CONFIG_JSON
+# (top of [vars]) and deploy.
+# Moved into ROUTER_CONFIG_JSON on 2026-12-07: GIFT_PILOT_LIVE_ENABLED,
+# GIFT_CLAIM_ORIGIN, GIFT_PILOT_AUTHORITY_ORIGIN, GIFT_BITREFILL_PRODUCTS_JSON,
+# GIFT_PILOT_PAYMENT_ORIGIN, GIFT_PILOT_PASSKEY_CLAIM_ENABLED,
+# GIFT_PILOT_PASSKEY_NEW_ORDERS. Money caps and the fee stay here.
 # Passkey claim mode for the founder-only pilot. Rollback: set NEW_ORDERS to
 # "false" first; CLAIM_ENABLED only after no open Passkey order remains.
-GIFT_PILOT_PASSKEY_CLAIM_ENABLED = "true"
-GIFT_PILOT_PASSKEY_NEW_ORDERS = "true"
+GIFT_PILOT_MAX_FACE_USD = "30"
+GIFT_PILOT_MAX_ORDERS = "3"
+GIFT_PILOT_FEE_BPS = "0"
 # Tiered Base USDC funder wallets (src/funder-address.ts, rules in
 # src/funder-tiers.ts, docs/operations/funder-tiers.md). Documentation only:
 # NOT set, so the single legacy funder is used. Only the exact string "true"
@@ -329,11 +361,11 @@ STELLAR_RPC_URL = "https://soroban-rpc.mainnet.stellar.gateway.fm"
 #      reusing this name would silently discard the key.
 # Set with: wrangler secret put TEMPO_RPC_URL_PRIMARY
 TEMPO_RPC_URL = "https://1rpc.io/tempo,https://tempo-rpc.publicnode.com,https://rpc.tempo.xyz,https://tempo.drpc.org"
-# UNUSED as of 2026-04-10. No code path reads this. See src/index.ts and
-# notes.md for context. Intended to skip Soroban simulation for sub-$0.05
-# charges; never implemented.
-OPTIMISTIC_THRESHOLD = "0.05"
-RATE_LIMIT_MAX = "10"
+# OPTIMISTIC_THRESHOLD was meant to skip Soroban simulation for sub-$0.05
+# charges and was never implemented (notes.md).
+# OPTIMISTIC_THRESHOLD ("0.05") and RATE_LIMIT_MAX ("10") were removed on
+# 2026-12-07: no code read them and each held one of the 128 text binding
+# slots. If either is ever wired up, add it to ROUTER_CONFIG_JSON.
 
 # 2026-04-11 fixed XLM/USD rate, operator-updated. Sets the conversion
 # ratio for XLM-denominated Stellar channels so the router stays solvent
@@ -454,7 +486,7 @@ PARTNER_POSTHOG_KEY = "phc_DkNJZ4ftgYSRHjWdcMdV6ufkraEUz5neXSXZLdw5YYmn"
 # this is exactly "true". Ships OFF: the feature needs
 # PLAYGROUND_SESSION_SECRET set and a founder-approved deploy before it can
 # take a single real deposit. See docs/playground.md.
-PLAYGROUND_ENABLED = "true"
+# PLAYGROUND_ENABLED ("true") lives in ROUTER_CONFIG_JSON since 2026-12-07.
 
 # Global outstanding-credit ceiling in USD for the playground. Deposit
 # intents are refused once (Σ balances + Σ open holds) + the new deposit
@@ -492,18 +524,21 @@ LEDGER_UNRESOLVED_PAYERS = "GDOOBI5HMUAXYF3QWGAPPY5MK3IPMHRA6LAXWAUZGA6H4FTZQUJN
 
 # Public Cloudflare Turnstile SITE key for the deposit-intent widget. Echoed by
 # GET /v1/playground/config so the frontend renders the widget; not a secret.
-PLAYGROUND_TURNSTILE_SITE_KEY = "0x4AAAAAAEOlP1MJ1iX6PnZl"
+# PLAYGROUND_TURNSTILE_SITE_KEY lives in ROUTER_CONFIG_JSON since 2026-12-07.
 
 # Explicit off switch for the intent Turnstile gate, for staged rollout before
 # the frontend widget ships. ONLY the exact string "true" disables it — a
 # missing/typo'd secret still fails closed. Leave unset in production.
-PLAYGROUND_TURNSTILE_DISABLED = "true"
+# PLAYGROUND_TURNSTILE_DISABLED ("true") lives in ROUTER_CONFIG_JSON since
+# 2026-12-07; if that JSON is malformed the gate turns back ON (fail closed).
 
 # ---- Non-custodial channel playground (built alongside the custodial one) ----
 # Kill switch for every /v1/playground/channel/* route. Ships OFF; flip to
 # "true" only after the channel WASM + factory are deployed on mainnet and the
 # path is verified. See src/routes/playground-channel.ts.
-PLAYGROUND_CHANNEL_ENABLED = "true"
+# The channel keys below (PLAYGROUND_CHANNEL_ENABLED, _CHAT_MODELS_DISABLED,
+# _CHANNEL_FACTORY, _CHANNEL_TO, _CHANNEL_WASM_HASH) live in
+# ROUTER_CONFIG_JSON since 2026-12-07; their notes stay here.
 # Emergency stop for PAID chat models (tx-decode stays up). Value: "true"
 # (all providers), "false"/empty (none), or a CSV of provider names.
 # 2026-08-13: scoped to the broken Tempo merchants — anthropic 403s after
@@ -512,20 +547,16 @@ PLAYGROUND_CHANNEL_ENABLED = "true"
 # scripts/admin/probe-merchant-direct.ts. groq + deepseek (paywithlocus)
 # re-verified the same day with real paid calls and are live. Remove a
 # provider from the list + redeploy once its real paid probe succeeds.
-PLAYGROUND_CHAT_MODELS_DISABLED = "anthropic,openai,gemini"
 # Channel-factory contract address (C...) the frontend calls `open` against.
 # Empty until the founder deploys the factory on mainnet (L3). Advertised (as
 # null when unset) by GET /v1/playground/config.
-PLAYGROUND_CHANNEL_FACTORY = "CCR2HE6CAMBYNUQG4N27CH5EAYELGYTQIONTYJ72K63XQZSL23OV7RTX"
 # Dedicated hot COLLECTOR account every playground channel pays TO (Option A).
 # DISTINCT from STELLAR_ROUTER_PUBLIC (treasury); holds only spent playground
 # cents. Its secret is the Worker secret PLAYGROUND_CHANNEL_SIGNER_SECRET, used
 # only to sign settle/close. XLM-funded on mainnet by the founder before go-live.
-PLAYGROUND_CHANNEL_TO = "GBD64XFGJHG42CEVQKH4TYCIAMEHVBMW7A24KS22TKOSSA73IVW3CYIK"
 # Known channel-contract WASM hash (lowercase hex) — provenance anchor. register
 # REJECTS any contract whose on-chain WASM hash differs. Empty until the founder
 # uploads the channel WASM on mainnet; register fails closed while empty.
-PLAYGROUND_CHANNEL_WASM_HASH = "d6717aa80e0a1e6f5e6e6b5a8a4c00219ecbd1d3c5be61a44134324dd56e7df2"
 #
 # Secret (set via: wrangler secret put PLAYGROUND_CHANNEL_SIGNER_SECRET):
 #   PLAYGROUND_CHANNEL_SIGNER_SECRET — S... key of the collector account above.
