@@ -396,7 +396,8 @@ MERCURYDATA_X402_ADDRESS = "GC5KJLF3UOKRWWWQCRGNXP4A3CFBNUD6ZQFVSJNBA4UVNICZXPBL
 UPI_PROVIDERS_ENABLED = "coinbase_v1,coinbase_v3,stripe_crypto"
 # STRIPE_FULFILLMENT_DAILY_CAP_USD is intentionally NOT set here: the Worker is
 # at Cloudflare's limit of 128 text bindings (vars + secrets), and adding it
-# makes every deploy fail with code 10055. Unset = code default (200 USD).
+# makes every deploy fail with code 10055. Unset = code default (120 USD,
+# equal to the signer cap; see DEFAULT_DAILY_CAP_ATOMIC in stripe-fulfillment.ts).
 # Seconds of validity an invoice must still have at resolve time (default 900).
 UPI_MIN_VALIDITY_S = "900"
 

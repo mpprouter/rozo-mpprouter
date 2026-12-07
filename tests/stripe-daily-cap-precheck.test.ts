@@ -8,7 +8,7 @@
  * with 422 STRIPE_DAILY_LIMIT_REACHED, and create makes no intents order.
  *
  * The check reads the same 'stripe' ledger and cap that reserveDailySpend
- * uses (STRIPE_FULFILLMENT_DAILY_CAP_USD, code default $200). Coinbase and
+ * uses (STRIPE_FULFILLMENT_DAILY_CAP_USD, code default $120). Coinbase and
  * other providers never read it.
  */
 
@@ -166,12 +166,18 @@ describe('Stripe daily cap pre-check: quote-invoice', () => {
     expectRefusal(await quote(env, { url: STRIPE_URL }))
   })
 
-  it('uses the $200 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
+  it('uses the $120 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
     const env = makeEnv()
+    await setSpentToday(env, 110_000_000n)
+    expect((await quote(env, { url: STRIPE_URL })).status).toBe(200)
+    await setSpentToday(env, 110_000_001n)
+    expectRefusal(await quote(env, { url: STRIPE_URL }))
+  })
+
+  it('an explicit STRIPE_FULFILLMENT_DAILY_CAP_USD still overrides the default', async () => {
+    const env = makeEnv('200')
     await setSpentToday(env, 190_000_000n)
     expect((await quote(env, { url: STRIPE_URL })).status).toBe(200)
-    await setSpentToday(env, 190_000_001n)
-    expectRefusal(await quote(env, { url: STRIPE_URL }))
   })
 
   it('does not refuse the quote for an invoice we already hold an order for (may be paid and counted)', async () => {
@@ -241,9 +247,9 @@ describe('Stripe daily cap pre-check: create-invoice', () => {
     expect(orderCreated()).toBe(false)
   })
 
-  it('uses the $200 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
+  it('uses the $120 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
     const env = makeEnv()
-    await setSpentToday(env, 190_000_001n)
+    await setSpentToday(env, 110_000_001n)
     expectRefusal(await create(env, STRIPE_CREATE))
     expect(orderCreated()).toBe(false)
   })
