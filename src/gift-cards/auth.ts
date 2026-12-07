@@ -45,16 +45,29 @@ export interface GiftEnv {
   GIFT_PASSKEY_CLAIM_PUBLIC_KEY?: string
   GIFT_PASSKEY_CHALLENGE_KEY?: string
   GIFT_PILOT_CLAIM_VERIFY_KEY?: string
+  // Purchase API (purchase-config.ts). Read from ROUTER_CONFIG_JSON keys;
+  // every name is default off. See docs/gift-purchase-api.md.
+  GIFT_PURCHASE_API_ENABLED?: string
+  GIFT_PURCHASE_PRODUCTS?: string
+  GIFT_CATALOG_PUBLIC?: string
 }
 export type GiftAuthMode='simulation'|'readonly-catalog'|'pilot'
 const enc = new TextEncoder()
 export const hash = async (s: string) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(s))), n => n.toString(16).padStart(2, '0')).join('')
 const decode = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
 const parse = (s: string) => JSON.parse(new TextDecoder().decode(decode(s)))
-export async function authenticate(request: Request, body: string, env: GiftEnv, mode:GiftAuthMode='simulation'): Promise<Buyer | null> {
+/**
+ * `bearer`: only the purchase API (/v1 catalog, quotes, orders, buyer
+ * delegations, claim aliases) passes the token it read from
+ * `Authorization: Bearer`. The verification is otherwise identical. Without
+ * it (every legacy /v1/gift-cards/* call) an Authorization header is refused
+ * exactly as before.
+ */
+export async function authenticate(request: Request, body: string, env: GiftEnv, mode:GiftAuthMode='simulation', bearer?: string): Promise<Buyer | null> {
   try {
-    if (!env.GIFT_BUYER_PUBLIC_KEY || !env.GIFT_OWNER_SALT || env.GIFT_OWNER_SALT.length < 32 || request.headers.has('authorization') || request.headers.has('cookie')) return null
-    const token = request.headers.get('X-Gift-Buyer') ?? ''
+    if (!env.GIFT_BUYER_PUBLIC_KEY || !env.GIFT_OWNER_SALT || env.GIFT_OWNER_SALT.length < 32 || (bearer === undefined && request.headers.has('authorization')) || request.headers.has('cookie')) return null
+    if (bearer !== undefined && request.headers.has('x-gift-buyer')) return null
+    const token = bearer ?? request.headers.get('X-Gift-Buyer') ?? ''
     if (token.length > 4096) return null
     const parts = token.split('.')
     if (parts.length !== 3 || parts.some(p => !/^[A-Za-z0-9_-]+$/.test(p))) return null
