@@ -31,7 +31,11 @@ const MOVED: Record<string, string> = {
   GIFT_PILOT_PAYMENT_ORIGIN: 'https://apiserver.mpprouter.dev',
   GIFT_PILOT_PASSKEY_CLAIM_ENABLED: 'true',
   GIFT_PILOT_PASSKEY_NEW_ORDERS: 'true',
-  GIFT_BITREFILL_PRODUCTS_JSON: '[{"brand":"NETFLIX","billing_country":"CO","face_currency":"COP","product_id":"netflix-colombia"},{"brand":"NETFLIX","billing_country":"BR","face_currency":"BRL","product_id":"netflix-brazil"},{"brand":"NETFLIX","billing_country":"AU","face_currency":"AUD","product_id":"netflix-australia"},{"brand":"NETFLIX","billing_country":"ZA","face_currency":"ZAR","product_id":"netflix-south-africa"},{"brand":"NETFLIX","billing_country":"MX","face_currency":"MXN","product_id":"netflix-mexico"},{"brand":"NETFLIX","billing_country":"PL","face_currency":"PLN","product_id":"netflix-poland"},{"brand":"NETFLIX","billing_country":"SA","face_currency":"SAR","product_id":"netflix-saudi-arabia"},{"brand":"NETFLIX","billing_country":"AE","face_currency":"AED","product_id":"netflix-united-arab-emirates"},{"brand":"NETFLIX","billing_country":"US","face_currency":"USD","product_id":"netflix-usa"},{"brand":"NETFLIX","billing_country":"CH","face_currency":"CHF","product_id":"netflix-switzerland"},{"brand":"NETFLIX","billing_country":"GB","face_currency":"GBP","product_id":"netflix-united-kingdom"},{"brand":"NETFLIX","billing_country":"FR","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"DE","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"ES","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"HK","face_currency":"HKD","product_id":"netflix-hong-kong"},{"brand":"NETFLIX","billing_country":"TR","face_currency":"TRY","product_id":"netflix-turkey"}]',
+  GIFT_BITREFILL_PRODUCTS_JSON: '[{"brand":"NETFLIX","billing_country":"CO","face_currency":"COP","product_id":"netflix-colombia"},{"brand":"NETFLIX","billing_country":"BR","face_currency":"BRL","product_id":"netflix-brazil"},{"brand":"NETFLIX","billing_country":"AU","face_currency":"AUD","product_id":"netflix-australia"},{"brand":"NETFLIX","billing_country":"ZA","face_currency":"ZAR","product_id":"netflix-south-africa"},{"brand":"NETFLIX","billing_country":"MX","face_currency":"MXN","product_id":"netflix-mexico"},{"brand":"NETFLIX","billing_country":"PL","face_currency":"PLN","product_id":"netflix-poland"},{"brand":"NETFLIX","billing_country":"SA","face_currency":"SAR","product_id":"netflix-saudi-arabia"},{"brand":"NETFLIX","billing_country":"AE","face_currency":"AED","product_id":"netflix-united-arab-emirates"},{"brand":"NETFLIX","billing_country":"US","face_currency":"USD","product_id":"netflix-usa"},{"brand":"NETFLIX","billing_country":"CH","face_currency":"CHF","product_id":"netflix-switzerland"},{"brand":"NETFLIX","billing_country":"GB","face_currency":"GBP","product_id":"netflix-united-kingdom"},{"brand":"NETFLIX","billing_country":"FR","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"DE","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"ES","face_currency":"EUR","product_id":"netflix-eu"},{"brand":"NETFLIX","billing_country":"HK","face_currency":"HKD","product_id":"netflix-hong-kong"},{"brand":"NETFLIX","billing_country":"TR","face_currency":"TRY","product_id":"netflix-turkey"},{"brand":"STEAM","billing_country":"US","face_currency":"USD","product_id":"steam-usa"}]',
+  // Added 2026-12-08: gift purchase API internal beta (founder).
+  GIFT_PURCHASE_API_ENABLED: 'true',
+  GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa',
+  BITREFILL_FUNDER_SEND_ENABLED: 'true',
   PLAYGROUND_ENABLED: 'true',
   PLAYGROUND_TURNSTILE_SITE_KEY: '0x4AAAAAAEOlP1MJ1iX6PnZl',
   PLAYGROUND_TURNSTILE_DISABLED: 'true',
@@ -44,8 +48,8 @@ const MOVED: Record<string, string> = {
 
 // Money caps and the fee in these groups stay individual [vars] on purpose.
 const KEPT_INDIVIDUAL: Record<string, string> = {
-  GIFT_PILOT_MAX_FACE_USD: '30',
-  GIFT_PILOT_MAX_ORDERS: '3',
+  GIFT_PILOT_MAX_FACE_USD: '120',
+  GIFT_PILOT_MAX_ORDERS: '10',
   GIFT_PILOT_FEE_BPS: '0',
   PLAYGROUND_GLOBAL_CAP_USD: '200',
 }
