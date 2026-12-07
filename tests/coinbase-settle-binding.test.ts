@@ -20,7 +20,7 @@ import { casRead } from '../src/routes/stripe-atomic'
 import { sweepCeloRetries } from '../src/routes/celo-retry-run'
 import { timingSafeEqualStr } from '../src/utils/timing-safe'
 import type { Env } from '../src/index'
-import { ORDER_CAP_USD } from '../src/routes/native-sources'
+import { FUNDER_COINBASE_ORDER_CAP_USD, ORDER_CAP_USD } from '../src/routes/native-sources'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 import { boundCoinbaseLink, boundRozoOrder } from './helpers/coinbase-binding'
 
@@ -715,11 +715,22 @@ describe('Coinbase settle: tiered funders', () => {
     expect(rec(kv).status).toBe('paid')
   })
 
+  it('receiving wallet pays: a T3A order above ORDER_CAP_USD but within the Coinbase ceiling (ZEC-sized 4,900) is paid by T3A', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const amount = '4900.00'
+    expect(Number(amount)).toBeGreaterThan(ORDER_CAP_USD)
+    const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { destination: { amount, chainId: '8453', receiverAddress: T3A } }), amount)
+    const { env, kv } = makeEnv(TIERS)
+    await handleRozoWebhook(await signed(ev(amount)), env)
+    expect(seen.payBodies).toEqual([{ payment_id: PL, expected_funder: T3A, rozo_payment_id: ROZO_ID }])
+    expect(rec(kv).status).toBe('paid')
+  })
+
   it('receiving wallet pays: a destination that is not a tier wallet, T1, or above the cap is refused', async () => {
     for (const [dest, amount] of [
       ['0x9999999999999999999999999999999999999999', '50.00'],
       [T1, '1.00'],
-      [T3A, (ORDER_CAP_USD + 0.01).toFixed(2)],
+      [T3A, (FUNDER_COINBASE_ORDER_CAP_USD + 0.01).toFixed(2)],
     ] as const) {
       const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { destination: { amount, chainId: '8453', receiverAddress: dest } }), amount)
       const { env, kv } = makeEnv(TIERS)

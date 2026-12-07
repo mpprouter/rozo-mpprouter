@@ -410,8 +410,9 @@ export interface Env extends GiftEnv {
   ROZO_INTENTS_READ_BASE?: string
   // Native coin checkout (ETH/BNB/POL/SOL). NATIVE_SOURCES = open coins, e.g.
   // "ETH@8453,ETH@1,BNB@56,SOL@900" (unset = none). NATIVE_MAX_USD caps
-  // callerPays (default ORDER_CAP_USD in native-sources.ts; POL and ZEC via
-  // their own maxUsd there). ROZO_TEST_LINK_SECRET signs internal
+  // callerPays (default ORDER_CAP_USD in native-sources.ts; POL via its own
+  // maxUsd there; ZEC is ZEC_MAX_USD only, this var does not change it).
+  // ROZO_TEST_LINK_SECRET signs internal
   // rozotest_ invoices (unset = test invoices rejected).
   NATIVE_SOURCES?: string
   // Beta native coins ("ZEC@9133"), opened only for requests with ?beta=<symbol>.
