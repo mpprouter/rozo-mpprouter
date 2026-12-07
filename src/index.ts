@@ -1,4 +1,5 @@
 import { giftRoute, scheduleGiftCards } from './gift-cards/ledger'
+import { purchaseRoute } from './gift-cards/purchase-route'
 import type { GiftEnv } from './gift-cards/auth'
 export { GiftCardLedger } from './gift-cards/ledger'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -1560,6 +1561,11 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
       if (url.pathname.startsWith('/v1/services/')) {
         return handleProxy(request, env, ctx)
       }
+
+      // Gift purchase API (src/gift-cards/purchase-route.ts). null unless
+      // GIFT_PURCHASE_API_ENABLED is "true": then the 404 below, as before.
+      const purchase = await purchaseRoute(request, env)
+      if (purchase) return purchase
 
       // Unknown path — return a real 404 (not a soft-404 with status 200) so
       // search engines do not treat stray URLs like /sitemap.xml as valid

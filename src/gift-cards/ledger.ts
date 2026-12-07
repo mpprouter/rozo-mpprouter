@@ -10,6 +10,11 @@ import {
   claimKeyDigest, claimKeyId, issueClaimChallenge, openClaimChallenge, parseClaimAssertion, passkeyClaimConfig, passkeyNewOrdersEnabled, validClaimKey, verifyClaimSignature, type ClaimKey,
 } from './passkey-claim'
 import { expandEnv } from '../utils/expand-env'
+import { PurchaseLedger } from './purchase-api'
+import { MANAGED_INTERNAL_HEADER } from './managed-invoice'
+
+/** True when the purchase API may run on this Worker (live pilot ledger only). */
+export const purchaseLedgerAvailable=(env:GiftEnv)=>giftMode(env)==='pilot'&&!!env.GIFT_CARDS
 
 const PREFIX = '/v1/gift-cards'
 type GiftMode='simulation'|'readonly-catalog'|'pilot'
@@ -90,7 +95,9 @@ type Invoice={invoice_id:string,line_id:string,chain_id:string,token_address:str
 type WalletInstructions={network:string,asset_id:string,beneficiary:string,memo:string,amount_atoms:string,network_fee:string,network_fee_asset:string}
 type Payment={wallet_instructions?:WalletInstructions,payment_id:string,payment_url:string,expires_at:string,chain_id:string,token_symbol:string,total:string,deposit?:PilotDeposit}
 type Pricing={supplier_price:string,fee:string,total:string}
-type Order={pilot?:true,created?:number,pricing?:Pricing,selection?:BitrefillProductSelection,supplier_ref?:string,payout_tx?:string,payout_time?:{at:number,upper_bound:boolean},supplier_window_uncertain?:boolean,paymentAttempted?:boolean,paymentAttemptedAt?:number,polled?:number,paidReceipt?:{amount:string,currency:string},invoiceAttempted?:boolean,case_reason?:string,reconcile_stage?:'settling'|'delivery'|'payout'|'payment_open',claim_receipt_hash?:string,claim_acknowledged?:boolean,claim_mode?:'passkey',claim_keys?:ClaimKey[],passkey_ack_hash?:string,funding_verified?:boolean,settlementAttempted?:boolean,fundingSubmission?:'public'|'wallet',pay_token?:string,order_id:string,owner:string,q:Quote,method:Method,pair:Pair,state:string,invoice?:Invoice,payment?:Payment,delivery?:{iv:number[],cipher:number[]},claim_until?:number,changed:number}
+// settlement:'funder' marks a purchase API order (purchase-api.ts). Legacy
+// orders never carry it; the legacy handlers below refuse or skip such orders.
+type Order={settlement?:'funder',pilot?:true,created?:number,pricing?:Pricing,selection?:BitrefillProductSelection,supplier_ref?:string,payout_tx?:string,payout_time?:{at:number,upper_bound:boolean},supplier_window_uncertain?:boolean,paymentAttempted?:boolean,paymentAttemptedAt?:number,polled?:number,paidReceipt?:{amount:string,currency:string},invoiceAttempted?:boolean,case_reason?:string,reconcile_stage?:'settling'|'delivery'|'payout'|'payment_open',claim_receipt_hash?:string,claim_acknowledged?:boolean,claim_mode?:'passkey',claim_keys?:ClaimKey[],passkey_ack_hash?:string,funding_verified?:boolean,settlementAttempted?:boolean,fundingSubmission?:'public'|'wallet',pay_token?:string,order_id:string,owner:string,q:Quote,method:Method,pair:Pair,state:string,invoice?:Invoice,payment?:Payment,delivery?:{iv:number[],cipher:number[]},claim_until?:number,changed:number}
 type WalletSnapshot={network:string,brand:string,billing_country:string,face_currency:string,face_amount:string,network_fee:string,network_fee_asset:string,amount_atoms:string,asset_id:string,snapshot_id:string,simulation:boolean,chain_id:string,token_symbol:string,amount:string,fee:string,total:string,beneficiary:string,memo:string,expires_at:string,payment_id:string}
 type WalletRequest={request_id:string,owner:string,wallet:string,generation:string,order_id:string,snapshot:WalletSnapshot,used:boolean}
 type AdapterRegion={country:string,currency:string,product:string,in_stock:boolean,face_amounts:string[],lowest_price:string}
@@ -936,9 +943,12 @@ export class GiftCardLedger {
     const ch=await openClaimChallenge(cfg.challengeKey,a.challenge,oid,now())
     if(!ch)return fail()
     const o=await this.store.get<Order>('o:'+oid)
-    if(!o||o.claim_mode!=='passkey'||!o.claim_keys?.length)return fail()
+    // Purchase API orders have no claim key (their API takes none): every
+    // reveal is the unproven channel, i.e. Landing claim-verify plus the
+    // owner-wallet binding below, under the unproven rate limits.
+    if(!o||o.claim_mode!=='passkey'||(!o.claim_keys?.length&&o.settlement!=='funder'))return fail()
     const keyId=await claimKeyId(a.credentialId)
-    const claimKey=o.claim_keys.find(k=>k.key_id===keyId)
+    const claimKey=(o.claim_keys??[]).find(k=>k.key_id===keyId)
     // Proven: the order's own claim key signed this exact challenge. A key
     // listed on the order that fails the local check never reaches Landing.
     if(claimKey&&!await verifyClaimSignature(claimKey.public_key,a))return fail()
@@ -1498,13 +1508,37 @@ export class GiftCardLedger {
           }catch{/* One order's failure does not stop the others. */}
         }
       }
+      // Purchase API orders (settlement 'funder'): their own bounded batch.
+      if(mode==='pilot')await this.purchase().alarm().catch(()=>{})
     }catch{/* Reconcile later without disclosing upstream data. */}
     finally{await this.store.setAlarm(mode==='readonly-catalog'?Math.max(now()+1000,await this.store.get<number>('refresh')??now()+WEEK):now()+60000)}
   }
+  private purchaseInstance?:PurchaseLedger
+  /** Purchase API (purchase-api.ts) on this same order ledger. */
+  private purchase():PurchaseLedger{
+    return this.purchaseInstance??=new PurchaseLedger({
+      store:this.store,env:this.env,
+      authorizedBinding:o=>this.authorizedBinding(o),
+      slotFull:tx=>this.slotFull(tx),
+      releaseSlot:(tx,id)=>this.releaseSlot(tx,id),
+      supplier:()=>this.supplier(),
+      contentKey:()=>this.contentKey(),
+    })
+  }
   async fetch(req:Request){
     try{
+      // Managed-invoice check / attest for the public create-invoice and the
+      // funder settle path: a header no HTTP route forwards, answered from
+      // this ledger whatever the current mode, so paid orders keep settling.
+      if(req.headers.has(MANAGED_INTERNAL_HEADER))return await this.purchase().internal(req)
       const mode=giftMode(this.env)
       if(!mode||!await this.checkMode(mode,true))return err('NOT_FOUND',404)
+      const ppath=new URL(req.url).pathname
+      if(ppath.startsWith('/__purchase/')){
+        // Only purchase-route.ts sets this header (giftRoute builds its own headers).
+        if(mode!=='pilot'||req.headers.get('x-purchase-api')!=='1')return err('NOT_FOUND',404)
+        return await this.purchase().handle(req,ppath.slice('/__purchase'.length))
+      }
       const url=new URL(req.url),path=url.pathname,session=req.headers.get('x-owner')??'',origin=req.headers.get('x-origin')??'',claim=req.headers.get('x-claim')==='true',walletActor=req.headers.get('x-wallet-actor')==='true',wallet=req.headers.get('x-wallet')??''
       let owner=session
       if(path==='/refresh'&&req.method==='POST'&&req.headers.get('x-internal-schedule')==='1'){if((await this.store.getAlarm())===null||(liveCatalog(mode)&&await this.store.get('snapshot-version')!==this.catalogVersion()))await this.store.setAlarm(now()+1000);return json({scheduled:true})}
@@ -1739,14 +1773,15 @@ export class GiftCardLedger {
       const walletReq=path.match(/^\/orders\/([^/]+)\/wallet\/request$/)
       if(walletReq&&req.method==='POST'&&!claim){
         const o=await this.store.get<Order>('o:'+walletReq[1])
-        if(!o||o.owner!==owner)return err('NOT_FOUND',404)
+        if(!o||o.owner!==owner||o.settlement==='funder')return err('NOT_FOUND',404)
         return this.requestWallet(o)
       }
       const match=path.match(/^\/orders\/([^/]+)(?:\/(reveal|ack|retry))?$/)
       if(match){
         let o=await this.store.get<Order>('o:'+match[1])
         // The legacy claim identity never reads, reveals or ACKs a Passkey-mode order.
-        if(!o||o.owner!==owner||(claim&&(o.pair.claim_session!==session||o.claim_mode==='passkey')))return err('NOT_FOUND',404)
+        // Purchase API orders are served only by the /v1 purchase routes.
+        if(!o||o.owner!==owner||o.settlement==='funder'||(claim&&(o.pair.claim_session!==session||o.claim_mode==='passkey')))return err('NOT_FOUND',404)
         // Pilot: authenticated owner reads also drive a bounded, idempotent poll.
         if(!match[2]&&req.method==='GET'&&mode==='pilot')o=await this.pollPilot(o)
         if((match[2]==='reveal'||match[2]==='ack')&&req.method==='POST'&&claim&&o.pair.claim_session===session)return this.reveal(o,b,origin,match[2]==='ack')
