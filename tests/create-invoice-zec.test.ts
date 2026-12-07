@@ -819,9 +819,9 @@ describe('shielded ZEC pay-in (source.shielded, ?beta=zec_shielded)', () => {
     expect(zecShieldedAvailable(open, 'near', 'https://x/?beta=zec,zec_shielded')).toBe(false)
     expect(zecShieldedAvailable(open, 'custody', 'https://x/?beta=zec')).toBe(false)
     expect(zecShieldedAvailable(parseNativeSources(PROD_NATIVE), 'custody', 'https://x/?beta=zec,zec_shielded')).toBe(false)
-    expect(zecShieldedMaxUsd(undefined)).toBe(1200)
+    expect(zecShieldedMaxUsd(undefined)).toBe(3500)
     expect(zecShieldedMaxUsd('50')).toBe(50)
-    expect(zecShieldedMaxUsd('-1')).toBe(1200)
+    expect(zecShieldedMaxUsd('-1')).toBe(3500)
   })
 
   it('sourceMeta marks shieldedAvailable only on custody with the flag', () => {
@@ -916,13 +916,14 @@ describe('shielded ZEC pay-in (source.shielded, ?beta=zec_shielded)', () => {
     expect(eth.json.warnings.join(' ')).toContain('source.shielded was ignored')
   })
 
-  // Shielded: its own $1,200 (ZEC_SHIELD_CAPS), but never above the transparent
-  // ZEC cap (ZEC_MAX_USD, a cent below ORDER_CAP_USD); the shielded message only
-  // when the shielded cap is the lower one.
+  // Shielded: its own $3,500 (ZEC_SHIELD_CAPS, $1,200 before 2026-12-07), but
+  // never above the transparent ZEC cap (ZEC_MAX_USD); the shielded message
+  // only when the shielded cap is the lower one.
   it.each([
-    [String(Math.min(1200, ZEC_MAX_USD)), undefined, 200, ''],
-    [(Math.min(1200, ZEC_MAX_USD) + 0.01).toFixed(2), undefined, 400, ''],
-    ['3200', undefined, 400, ''],
+    ['1200.01', undefined, 200, ''],
+    [String(Math.min(3500, ZEC_MAX_USD)), undefined, 200, ''],
+    [(Math.min(3500, ZEC_MAX_USD) + 0.01).toFixed(2), undefined, 400, ''],
+    ['4000', undefined, 400, ''],
     ['50', '50', 200, ''],
     ['50.01', '50', 400, 'Shielded ZEC'],
   ] as const)('shielded cap: callerPays %s with ZEC_SHIELDED_MAX_USD=%s -> %i', async (amount, cap, expected, msg) => {

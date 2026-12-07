@@ -166,13 +166,14 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
   // keeps its own switch (BTC_CUSTODY_MODE=test_only + app allowlist). Never
   // the Lightning path (chainId 'lightning'). Per-invoice band comes from
   // btcOnchainLimits (BTC_ONCHAIN_LIMITS): test_only $0.50 to $1.00 gross by
-  // default, beta $10 to $1,200. maxUsd here is only the code ceiling; the
-  // create path always applies the lower btcOnchainMaxUsd for the mode.
+  // default, beta $10 to $3,500 ($1,200 before 2026-12-07). maxUsd here is
+  // only the code ceiling; the create path always applies the lower
+  // btcOnchainMaxUsd for the mode.
   '9000': {
     symbol: 'BTC',
     tokenAddress: '',
     provider: 'rozo',
-    maxUsd: 1200,
+    maxUsd: 3500,
     refundAddressRequired: false,
     beta: true,
   },
@@ -189,9 +190,12 @@ export const BTC_ONCHAIN_MAX_USD = 1
  * Beta band per invoice, gross USD (rozo-intents-api #1117, magic-numbers
  * BETA-BTC-MIN and BETA-ORDER-CAP). Used only when BTC_ONCHAIN_LIMITS is
  * exactly "beta"; the BTC_ONCHAIN_MAX_USD var may only lower the ceiling.
+ * Max: 3500 from 2026-12-07 (founder-approved per-order caps), 1200 before.
+ * rozo-intents-api (BTC code cap, exposure and daily caps) and the
+ * withdraw-loop BTC payout cap must be raised before this ships.
  */
 export const BTC_ONCHAIN_BETA_MIN_USD = 10
-export const BTC_ONCHAIN_BETA_MAX_USD = 1200
+export const BTC_ONCHAIN_BETA_MAX_USD = 3500
 /** Confirmations rozo-intents-api waits for before a test_only order counts as paid. */
 export const BTC_ONCHAIN_REQUIRED_CONFIRMATIONS = 1
 /**
@@ -243,7 +247,7 @@ export function btcOnchainSwitchOn(betaRaw: string | undefined): boolean {
 
 /**
  * Per-invoice cap for on-chain BTC. The code constant for the mode is the
- * ceiling ($1 test_only, $1,200 beta); the BTC_ONCHAIN_MAX_USD var may only
+ * ceiling ($1 test_only, $3,500 beta); the BTC_ONCHAIN_MAX_USD var may only
  * lower it (a higher, zero, negative or unparseable value is ignored).
  */
 export function btcOnchainMaxUsd(raw: string | undefined, mode: BtcOnchainLimitsMode = 'test_only'): number {
@@ -429,8 +433,13 @@ export function zecShieldedAvailable(
   return zecRail === 'custody' && nativeAllowed.has('ZEC@9133') && zecShieldedRequested(requestUrl)
 }
 
-/** Per-invoice cap for a shielded ZEC order (ZEC_SHIELDED_MAX_USD, default $1,200: founder 2026-11-02, = intents ZEC_SHIELD_CAPS.max_order_usd). */
-export const ZEC_SHIELDED_MAX_USD_DEFAULT = 1200
+/**
+ * Per-invoice cap for a shielded ZEC order (ZEC_SHIELDED_MAX_USD, default
+ * $3,500 from 2026-12-07, $1,200 before: founder 2026-11-02; keep equal to
+ * intents app_config ZEC_SHIELD_CAPS.max_order_usd). The effective cap is
+ * still the lower of this and the transparent ZEC cap (create-invoice).
+ */
+export const ZEC_SHIELDED_MAX_USD_DEFAULT = 3500
 export function zecShieldedMaxUsd(raw: string | undefined): number {
   const n = Number(raw)
   return Number.isFinite(n) && n > 0 ? n : ZEC_SHIELDED_MAX_USD_DEFAULT
