@@ -17,6 +17,7 @@ import {
   normalizePayInvoiceBody,
   type PayInvoiceErrorCode,
   type PayInvoiceError,
+  stripeDailyLimitResponse,
   UPSTREAM_OUR_FAULT_4XX,
 } from './pay-invoice-admin'
 import {
@@ -26,7 +27,7 @@ import {
   StripeResolveError,
   type NormalizedInvoice,
 } from './invoice-provider'
-import { stripeOrderId, seedStripeRecord } from './stripe-fulfillment'
+import { checkStripeDailyHeadroom, stripeOrderId, seedStripeRecord } from './stripe-fulfillment'
 import { saveOriginalPaymentLink, coinbaseLinkFromId } from './payment-link-store'
 import { indexStripeSession } from './stripe-session-index'
 import { checkCreateInvoiceGate } from './create-invoice-gate'
@@ -3697,16 +3698,29 @@ export async function handleStripeCreateInvoice(
     else ended = { kind, row: found }
   }
 
+  // Creating again under the same orderId would just 409 orderIdConflict
+  // upstream, so answer from the existing order instead. (`ended` and
+  // `existing` are mutually exclusive, so answering this before the pricing
+  // mismatch below changes nothing for either.)
+  if (ended) return stripeEndedOrderResponse(invoice.invoiceKey, ended)
+
+  // 5b. Daily cap pre-check (founder 2026-12-07). Runs after the ended-order
+  // answer, so a customer who already paid still sees "paid / in progress",
+  // and before any order is created or an unpaid one is handed back (reused,
+  // or offered as the open order in the pricing-mismatch 409): an invoice
+  // that settlement would refuse today must not get a deposit address.
+  // Advisory only, no reservation: two concurrent orders can both pass and the
+  // settlement-time reserveDailySpend plus the signer cap stay the real gates.
+  const headroom = await checkStripeDailyHeadroom(env, new Date(), invoiceAtomic)
+  timer?.mark('stripe_daily_cap')
+  if (!headroom.ok) return stripeDailyLimitResponse()
+
   if (existing && !pendingPricingMatches(existing, pricing, stripeTierReceiver)) {
     return pricingMismatchResponse(
       { provider: 'stripe_crypto', invoiceKey: invoice.invoiceKey },
       existing,
     )
   }
-
-  // Creating again under the same orderId would just 409 orderIdConflict
-  // upstream, so answer from the existing order instead.
-  if (ended) return stripeEndedOrderResponse(invoice.invoiceKey, ended)
 
   // 6. Locked metadata (design §6). NO url / session hash / secrets.
   const lockedMetadata = {

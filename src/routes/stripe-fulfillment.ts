@@ -392,6 +392,61 @@ function dailyCapAtomic(env: Env): bigint {
   return BigInt(Math.floor(n * 1_000_000))
 }
 
+/** Machine code for a Stripe invoice refused at quote/create time by the daily cap pre-check. */
+export const STRIPE_DAILY_LIMIT_REACHED = 'STRIPE_DAILY_LIMIT_REACHED'
+export const STRIPE_DAILY_LIMIT_MESSAGE =
+  'This invoice cannot be paid right now: the daily limit for this payment type has been reached. ' +
+  'Nothing was charged. Please try again tomorrow (after 00:00 UTC), or use an invoice with a smaller amount.'
+
+/**
+ * Advisory pre-check (founder 2026-12-07): would a Stripe invoice of
+ * `invoiceAtomic` still fit under today's Stripe daily cap? Used by
+ * quote-invoice and create-invoice so an invoice that settlement would refuse
+ * is refused BEFORE the customer gets a deposit address and pays.
+ *
+ * Same ledger, key and cap as reserveDailySpend ('stripe' ledger, shared with
+ * the webhook, UPI and coupon paths), same comparison (spent + invoice <= cap,
+ * so exactly reaching the cap passes).
+ *
+ * This does NOT reserve capacity: two concurrent orders can both pass here and
+ * only one may fit at settlement. The settlement-time reservation and the
+ * signer's own cap remain the real gates. Reserving at create time is future
+ * work. Unpaid open orders are not counted.
+ *
+ * A ledger read failure returns `ok: true` (fail open, logged): the check is
+ * advisory, and settlement still reserves against the same ledger before signing.
+ */
+export async function checkStripeDailyHeadroom(
+  env: Env,
+  now: Date,
+  invoiceAtomic: bigint,
+): Promise<{ ok: boolean; capAtomic: bigint; spentAtomic: bigint | null; remainingAtomic: bigint | null }> {
+  const capAtomic = dailyCapAtomic(env)
+  let spentAtomic: bigint
+  try {
+    spentAtomic = await readDailySpentAtomic(env, now, 'stripe')
+  } catch (err) {
+    console.warn('[stripe-daily-precheck] ledger read failed; not refusing', {
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return { ok: true, capAtomic, spentAtomic: null, remainingAtomic: null }
+  }
+  const remaining = capAtomic - spentAtomic
+  const remainingAtomic = remaining < 0n ? 0n : remaining
+  const ok = invoiceAtomic <= remainingAtomic
+  if (!ok) {
+    // Server-side only; the customer never sees the cap or spent figures.
+    console.warn('[stripe-daily-precheck] refused: invoice exceeds remaining daily allowance', {
+      day: dailySpentKey(now, 'stripe'),
+      invoiceAtomic: invoiceAtomic.toString(),
+      capAtomic: capAtomic.toString(),
+      spentAtomic: spentAtomic.toString(),
+      remainingAtomic: remainingAtomic.toString(),
+    })
+  }
+  return { ok, capAtomic, spentAtomic, remainingAtomic }
+}
+
 /**
  * Cap for the 'coinbase' ledger, from COINBASE_SETTLE_DAILY_CAP_USD.
  *

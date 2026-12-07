@@ -394,6 +394,14 @@ MERCURYDATA_X402_ADDRESS = "GC5KJLF3UOKRWWWQCRGNXP4A3CFBNUD6ZQFVSJNBA4UVNICZXPBL
 # UPI payment for a Stripe invoice would end in the refund path.
 # See src/routes/upi-invoice.ts.
 UPI_PROVIDERS_ENABLED = "coinbase_v1,coinbase_v3,stripe_crypto"
+
+# Router-side daily cap (USD, per UTC day) for Stripe Crypto payments, shared
+# by the Stripe webhook, UPI and coupon paths ('stripe' daily-spend ledger).
+# Kept equal to the signer's STRIPE_DAILY_CAP_ATOMIC on pay-invoice (raised
+# to 120 USD by the founder 2026-12-07) so the quote/create pre-check refuses
+# exactly what the signer would refuse. Change both together. Code default
+# when unset: 200. See checkStripeDailyHeadroom in src/routes/stripe-fulfillment.ts.
+STRIPE_FULFILLMENT_DAILY_CAP_USD = "120"
 # Seconds of validity an invoice must still have at resolve time (default 900).
 UPI_MIN_VALIDITY_S = "900"
 

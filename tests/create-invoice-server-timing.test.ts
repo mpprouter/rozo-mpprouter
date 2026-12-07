@@ -153,7 +153,7 @@ describe('create-invoice Server-Timing', () => {
     const res = await handleCreateInvoice(createReq(body), makeEnv())
     expect(res.status).toBe(200)
     const header = res.headers.get('Server-Timing')
-    expect(stageNames(header)).toEqual(['gate', 'stripe_resolve', 'stripe_lookup', 'upstream', 'post', 'total'])
+    expect(stageNames(header)).toEqual(['gate', 'stripe_resolve', 'stripe_lookup', 'stripe_daily_cap', 'upstream', 'post', 'total'])
     const d = stageDurations(header)
     expect(d.stripe_resolve).toBeGreaterThanOrEqual(100)
     expect(d.upstream).toBeGreaterThanOrEqual(15)
