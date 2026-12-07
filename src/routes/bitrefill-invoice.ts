@@ -591,9 +591,10 @@ function funderPricingFields(row: any): Record<string, unknown> {
  * nothing else.
  */
 const MANAGED_BRAND: unique symbol = Symbol('gift-ledger-managed-invoice')
-export interface ManagedInvoiceAuthorization { readonly [MANAGED_BRAND]: true; readonly invoiceId: string }
-export function managedInvoiceAuthorization(invoiceId: string): ManagedInvoiceAuthorization {
-  return Object.freeze({ [MANAGED_BRAND]: true as const, invoiceId: invoiceId.trim().toLowerCase() })
+export interface ManagedInvoiceAuthorization { readonly [MANAGED_BRAND]: true; readonly invoiceId: string; readonly orderId: string }
+export function managedInvoiceAuthorization(invoiceId: string, ledgerOrderId: string): ManagedInvoiceAuthorization {
+  if (!/^[a-f0-9-]{36}$/.test(ledgerOrderId)) throw Error('invalid ledger order id')
+  return Object.freeze({ [MANAGED_BRAND]: true as const, invoiceId: invoiceId.trim().toLowerCase(), orderId: ledgerOrderId })
 }
 function managedFor(m: ManagedInvoiceAuthorization | undefined, invoiceId: string): boolean {
   return !!m && m[MANAGED_BRAND] === true && m.invoiceId === invoiceId
@@ -817,6 +818,11 @@ export async function handleBitrefillFunderCreate(
       feeBps: BITREFILL_FEE_BPS,
       pricingVersion: CHECKOUT_PRICING_VERSION,
       bitrefill: bitrefillBlock,
+      // Gift ledger orders only: the marker settle reads (managed-invoice.ts
+      // giftManagedMarker). A sibling of `bitrefill`, outside its HMAC block,
+      // which is unchanged. Only a ManagedInvoiceAuthorization (in process,
+      // never from a request) adds it; caller input never reaches metadata.
+      ...(managedFor(opts.managed, invoiceId) ? { gift_managed: { v: 1, order_id: opts.managed!.orderId } } : {}),
       ...(client ? { client } : {}),
     },
   }

@@ -83,13 +83,32 @@ Failure: quotes are `indicative` (`reason: purchase_paused`, no invoice),
 - The ledger calls the funder create in process with a branded
   authorization object for exactly that invoice (not an HTTP parameter), so
   `BITREFILL_FUNDER_ALLOWED_INVOICES` stays the public allowlist only.
-- Settle first asks the ledger whether the invoice is managed. A managed
-  invoice is paid ONLY when the ledger attests an on-time verified payin that
-  is not frozen for review; the env allowlist is irrelevant for it (even
-  `"*"`). A non-managed invoice keeps the allowlist rule exactly. Ledger
-  unreachable: refuse while the flag is on; with the flag off the allowlist
-  alone decides. The sweep re-drive uses the same rule; refusals alert with
-  the ledger reason (`managed_not_attested`) or `ledger_unavailable`.
+- "Managed" is a property of the Intents order itself: the ledger create
+  adds `metadata.gift_managed = {v: 1, order_id}` as a SIBLING of the HMAC
+  bound `metadata.bitrefill` block (that block and its binding are
+  unchanged). Only the in-process ledger create can add it; the public
+  create-invoice builds metadata server-side from fixed fields (tested with
+  injection attempts). The ledger's own recovery reads require the marker to
+  name its order (else review, no payment instructions).
+- Settle reads the marker from the Intents order it fetches. Marker present:
+  the ledger attestation for that ledger order is mandatory whatever
+  `GIFT_PURCHASE_API_ENABLED` or `BITREFILL_FUNDER_ALLOWED_INVOICES` say
+  (even `"*"`); ledger unreachable or not attesting = not paid
+  (`deferred: managed_not_attested` with the ledger reason, or
+  `ledger_unavailable`, alert sent). Marker absent: the allowlist only, zero
+  ledger calls, whatever the flag. Call sites:
+  - webhook settle, invoice NOT on the allowlist: reads the order (one extra
+    Intents read compared with before, on this refusal path only); no marker
+    = refused exactly as before; marker = attestation. Order unreadable =
+    refused as before and flagged re-drivable.
+  - webhook settle, invoice on the allowlist: no extra call; after the
+    existing order verification, a marker found on the verified order
+    requires the attestation.
+  - sweep re-drive: re-drives an allowlisted payout as before, plus payouts
+    whose order settle saw marked or could not read; the re-drive runs the
+    full settle path above (no ledger or order call in the sweep itself).
+  - sweep resolve / recheck / delivered report: never send a payment;
+    unchanged.
 - Cross-app duplicates: the existing funder create claims the invoice account
   and reads both `merchant_openrouter` and `wallet_bitrefillpay` before
   creating; any read error = no create. After the create, the response must
@@ -175,12 +194,16 @@ orders already paid:
    (not yet claimed, closed or resolved by an operator). The master flag off:
    - hides `/v1/orders*` and the claim aliases (the legacy Passkey route
      `/v1/gift-cards/claim-passkey/<id>/...` still serves the reveal);
-   - removes the managed-invoice isolation of the public create-invoice
-     (no ledger lookup): the cross-app duplicate guard on
-     `bitrefill_<invoiceId>` (account claim + reads of both apps) is then the
-     only protection against paying a managed invoice through the public path;
-   - makes settle fall back to the env allowlist when the ledger cannot be
-     reached (a reachable ledger still enforces the attestation).
+   - removes the managed-invoice lookup of the public create-invoice (no
+     ledger call): the cross-app duplicate guard on `bitrefill_<invoiceId>`
+     (account claim + reads of both apps) is then the only protection
+     against opening a second order for a managed invoice through the
+     public path;
+   - does NOT weaken settlement: already-created managed orders carry the
+     marker on their Intents order, so settle still requires the ledger
+     attestation for them (never the allowlist), and refuses when the ledger
+     is unreachable;
+   - does NOT stop the ledger alarm from advancing open orders (pilot mode).
    Keep the flag on until every open managed order is closed.
 3. Do not turn the live pilot off while purchase orders are unfinished: the
    ledger alarm that advances them runs only in pilot mode.

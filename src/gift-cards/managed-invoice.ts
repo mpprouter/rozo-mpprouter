@@ -18,6 +18,26 @@ export const MANAGED_INTERNAL_HEADER = 'x-purchase-internal'
 
 type Namespace = { idFromName(name: string): unknown; get(id: unknown): { fetch(r: Request): Promise<Response> } }
 
+/**
+ * Marker the ledger puts on the Intents order it creates for a managed
+ * purchase: metadata.gift_managed = { v: 1, order_id }. A SIBLING of the HMAC
+ * bound metadata.bitrefill block (never inside it). Only the in-process
+ * ledger create sets it (bitrefill-invoice.ts handleBitrefillFunderCreate with
+ * a ManagedInvoiceAuthorization); the public create-invoice builds metadata
+ * server-side from fixed fields and cannot carry it.
+ */
+export type GiftManagedMarker = { v: 1; order_id: string }
+export const GIFT_MANAGED_METADATA_KEY = 'gift_managed'
+/** The marker of an Intents order row, or null when absent. Malformed = treated as present but unusable (order_id ''), so it can never be paid without an attestation. */
+export function giftManagedMarker(order: unknown): GiftManagedMarker | null {
+  let meta = (order as { metadata?: unknown } | null)?.metadata
+  if (typeof meta === 'string') { try { meta = JSON.parse(meta) } catch { return null } }
+  if (!meta || typeof meta !== 'object' || !(GIFT_MANAGED_METADATA_KEY in meta)) return null
+  const m = (meta as Record<string, unknown>)[GIFT_MANAGED_METADATA_KEY] as Record<string, unknown> | null
+  return m && typeof m === 'object' && m.v === 1 && typeof m.order_id === 'string' && /^[a-f0-9-]{36}$/.test(m.order_id)
+    ? { v: 1, order_id: m.order_id } : { v: 1, order_id: '' }
+}
+
 /** True when the purchase API master flag is on (GIFT_PURCHASE_API_ENABLED). */
 export function purchaseFlagOn(env: { GIFT_PURCHASE_API_ENABLED?: string }): boolean {
   return env.GIFT_PURCHASE_API_ENABLED === 'true'
@@ -35,14 +55,16 @@ export type SettleVerdict =
  * managed invoice this verdict is MANDATORY whatever the env allowlist says.
  * 'error' = the ledger could not answer.
  */
-export async function managedSettleVerdict(env: { GIFT_CARDS?: unknown }, invoiceId: string, rozoPaymentId?: string | null): Promise<SettleVerdict> {
+export async function managedSettleVerdict(env: { GIFT_CARDS?: unknown }, invoiceId: string, rozoPaymentId: string | null | undefined, ledgerOrderId: string): Promise<SettleVerdict> {
+  // A marked order without a reachable ledger is never paid.
   const ns = env.GIFT_CARDS as Namespace | undefined
-  if (!ns) return { kind: 'not_managed' }
+  if (!ns) return { kind: 'error' }
   const id = invoiceId.trim().toLowerCase()
-  if (!/^[a-z0-9_-]{1,128}$/.test(id)) return { kind: 'error' }
+  if (!/^[a-z0-9_-]{1,128}$/.test(id) || !/^[a-f0-9-]{36}$/.test(ledgerOrderId)) return { kind: 'refused', reason: 'MARKER_INVALID' }
   try {
     const stub = ns.get(ns.idFromName(PURCHASE_LEDGER_NAME))
-    const r = await stub.fetch(new Request('https://gift.internal/__purchase-internal/attest/' + id + (rozoPaymentId ? '?rozo=' + encodeURIComponent(rozoPaymentId) : ''), {
+    const q = new URLSearchParams({ order: ledgerOrderId, ...(rozoPaymentId ? { rozo: rozoPaymentId } : {}) })
+    const r = await stub.fetch(new Request('https://gift.internal/__purchase-internal/attest/' + id + '?' + q.toString(), {
       method: 'POST', headers: { [MANAGED_INTERNAL_HEADER]: 'attest' },
     }))
     if (!r.ok) return { kind: 'error' }

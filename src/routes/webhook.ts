@@ -200,6 +200,11 @@ export interface FulfillmentRecord {
   // send used and the authorization identity the sweep resolves by.
   // Sweep re-drives of a Bitrefill payout whose pre-send check was deferred.
   bitrefillRedrives?: number
+  // Gift purchase API (bitrefill-settle.ts): the order carried the gift-ledger
+  // marker (metadata.gift_managed), or could not be read to check it. Both
+  // keep a deferred payout re-drivable; the re-drive re-reads the order.
+  giftManaged?: boolean
+  giftManagedUnknown?: boolean
   // Set when a Bitrefill record moved to manual_review FROM pay_invoice_unknown
   // or paying (a signature may exist). The sweep keeps re-reading the nonce
   // for such records; if it later reads used, the record becomes paid

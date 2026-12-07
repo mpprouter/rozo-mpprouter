@@ -874,3 +874,103 @@ describe('openapi', () => {
     for (const s of ['CatalogItem', 'CatalogDetail', 'Quote', 'Order', 'NextAction', 'PurchaseError']) expect((spec.components as any).schemas[s]).toBeTruthy()
   })
 })
+
+describe('managed marker on the Intents order (re-review)', () => {
+  const counting = (answer?: unknown) => {
+    const s = { calls: 0 }
+    const stub = { idFromName: () => { s.calls++; return {} }, get: () => ({ fetch: async () => { s.calls++; if (answer === undefined) throw Error('ledger down'); return Response.json(answer) } }) }
+    return { s, stub }
+  }
+  const unmanagedRow = async (f: F) => {
+    const invoiceId = crypto.randomUUID(), facts = { invoiceId, address: SINK, amountAtomic: 40_500_000n, expiresAt: new Date(Date.now() + 40 * 60_000).toISOString(), feeBps: 100, serviceFeeAtomic: 410_000n, callerPaysAtomic: 40_910_000n }
+    const row = { id: crypto.randomUUID(), appId: 'merchant_openrouter', orderId: 'bitrefill_' + invoiceId, status: 'payment_payout_completed', source: { chainId: '8453', tokenSymbol: 'USDC', amount: '40.96' },
+      destination: { chainId: '8453', receiverAddress: T3B, tokenSymbol: 'USDC', amount: '40.91', txHash: '0x' + '3'.repeat(64) },
+      metadata: { provider: 'bitrefill', bitrefill: { v: 1, ...facts, amountAtomic: '40500000', serviceFeeAtomic: '410000', callerPaysAtomic: '40910000', binding: await computeBitrefillBinding(ADMIN, facts) } } }
+    f.intents.rows.set(row.orderId, row)
+    return row
+  }
+
+  it('(d) the ledger create puts gift_managed next to (not inside) metadata.bitrefill; the managed happy path pays once', async () => {
+    const f = await fixture()
+    await f.bind()
+    const { o } = await buy(f, BRANDS[0])
+    const row = f.rowOf(o.order_id)
+    expect(row.metadata.gift_managed).toEqual({ v: 1, order_id: o.order_id })
+    expect(Object.keys(row.metadata.bitrefill).sort()).toEqual(['address', 'amountAtomic', 'binding', 'callerPaysAtomic', 'expiresAt', 'feeBps', 'invoiceId', 'serviceFeeAtomic', 'v'])
+    const { binding, ...facts } = row.metadata.bitrefill
+    expect(await computeBitrefillBinding(ADMIN, { ...facts, amountAtomic: BigInt(facts.amountAtomic), serviceFeeAtomic: BigInt(facts.serviceFeeAtomic), callerPaysAtomic: BigInt(facts.callerPaysAtomic) })).toBe(binding)
+    payin(row); payoutCompleted(row)
+    await f.webhook(row); await f.webhook(row)
+    expect(f.calls.pay).toBe(1)
+  })
+
+  it('(a) flag OFF + allowlist "*": a frozen managed order is never paid, ledger down or up', async () => {
+    const f = await fixture()
+    await f.bind()
+    const { o } = await buy(f, BRANDS[1])
+    const row = f.rowOf(o.order_id)
+    payin(row, { received: '1' }); step()
+    expect((await f.api('GET', '/v1/orders/' + o.order_id)).json.case_reason).toBe('UNDERPAID')
+    payoutCompleted(row)
+    f.env.GIFT_PURCHASE_API_ENABLED = undefined
+    f.env.BITREFILL_FUNDER_ALLOWED_INVOICES = '*'
+    const ledger = f.env.GIFT_CARDS
+    f.env.GIFT_CARDS = counting().stub
+    expect((await f.webhook(row)).deferred).toBe('ledger_unavailable')
+    await sweepBitrefillFulfillments(f.env, Date.now())
+    f.env.GIFT_CARDS = ledger
+    expect(await f.webhook(row)).toMatchObject({ deferred: 'managed_not_attested', reason: 'UNDERPAID' })
+    await sweepBitrefillFulfillments(f.env, Date.now())
+    expect(f.calls.pay ?? 0).toBe(0)
+  })
+
+  it('(b) flag OFF + unmarked allowlisted invoice settles as on main with zero ledger calls', async () => {
+    const f = await fixture({ GIFT_PURCHASE_API_ENABLED: undefined, BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    const c = counting()
+    f.env.GIFT_CARDS = c.stub
+    const row = await unmanagedRow(f)
+    expect((await f.webhook(row)).status).toBe('paid')
+    await sweepBitrefillFulfillments(f.env, Date.now())
+    expect(f.calls.pay).toBe(1)
+    expect(c.s.calls).toBe(0)
+  })
+
+  it('(c) flag OFF + empty allowlist + unmarked invoice: refused as on main even if a ledger would say permitted; no ledger call', async () => {
+    const f = await fixture({ GIFT_PURCHASE_API_ENABLED: undefined })
+    const c = counting({ managed: true, permitted: true })
+    f.env.GIFT_CARDS = c.stub
+    const row = await unmanagedRow(f)
+    expect((await f.webhook(row)).deferred).toBe('invoice_not_allowlisted')
+    await sweepBitrefillFulfillments(f.env, Date.now())
+    expect(f.calls.pay ?? 0).toBe(0)
+    expect(c.s.calls).toBe(0)
+  })
+
+  it('(e) the public create-invoice never carries a caller-supplied gift_managed marker', async () => {
+    const f = await fixture({ BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    const id = crypto.randomUUID(), fake = { v: 1, order_id: crypto.randomUUID() }
+    const r = await handleCreateInvoice(new Request(ORIGIN + '/v1/services/rozo-agent-api/create-invoice', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'bitrefill', bitrefill: { invoiceId: id, address: SINK, amount: '30.5', expiresAt: new Date(Date.now() + 40 * 60_000).toISOString(), gift_managed: fake, metadata: { gift_managed: fake } },
+        source: { chainId: '8453', tokenSymbol: 'USDC' }, metadata: { gift_managed: fake }, gift_managed: fake, attribution: { metadata: { gift_managed: fake } }, client: 'gift_managed' }),
+    }), f.env)
+    expect(r.status).toBe(200)
+    const created = f.intents.rows.get('bitrefill_' + id)
+    expect(created.metadata.gift_managed).toBeUndefined()
+    expect(JSON.stringify(created.metadata)).not.toContain(fake.order_id)
+    expect(created.metadata.bitrefill.invoiceId).toBe(id)
+  })
+
+  it('(4) recovery read with a marker naming another ledger order -> review, no payment instructions', async () => {
+    const f = await fixture()
+    await f.bind()
+    f.intents.createMode = 'lost'
+    const q = (await f.api('POST', '/v1/quotes', { body: quoteBody(BRANDS[0]) })).json
+    const o = (await f.api('POST', '/v1/orders', { body: orderBody(q.quote_id), idem: 'marker-key-0001' })).json
+    f.rowOf(o.order_id).metadata.gift_managed = { v: 1, order_id: crypto.randomUUID() }
+    step()
+    const v = (await f.api('GET', '/v1/orders/' + o.order_id)).json
+    expect(v).toMatchObject({ fulfillment_status: 'review_required', case_reason: 'GIFT_MARKER_MISMATCH' })
+    expect(v.next_action.type).not.toBe('pay')
+  })
+})

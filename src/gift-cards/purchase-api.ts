@@ -43,7 +43,7 @@ import {
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { BITREFILL_FEE_BPS, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
 import { STABLE_SOURCES, parseNativeSources, supportedSources, isBtcOnchain } from '../routes/native-sources'
-import { MANAGED_INTERNAL_HEADER } from './managed-invoice'
+import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 
 const OPENROUTER_APP_ID = 'merchant_openrouter'
 const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
@@ -177,6 +177,8 @@ export class PurchaseLedger {
     const rec = await this.store.get<{ order_id: string; owner: string }>('managed-invoice:' + m[2])
     if (kind === 'check') return pjson({ managed: !!rec })
     if (!rec) return pjson({ managed: false, permitted: false })
+    // The attested ledger order must be the one named by the Intents order marker.
+    if (url.searchParams.get('order') !== rec.order_id) return pjson({ managed: true, permitted: false, reason: 'MARKER_MISMATCH' })
     let o = await this.store.get<FunderOrder>('o:' + rec.order_id)
     if (!o || o.settlement !== 'funder' || o.invoice.invoice_id !== m[2]) return pjson({ managed: true, permitted: false, reason: 'ORDER_MISSING' })
     const rozo = url.searchParams.get('rozo')
@@ -681,7 +683,7 @@ export class PurchaseLedger {
     try {
       const r = await handleBitrefillFunderCreate(new Request('https://gift-purchase.internal/create-invoice', { method: 'POST' }), this.env as never,
         { provider: 'bitrefill', bitrefill: { invoiceId: o.invoice.invoice_id, address: o.invoice.address, amount: o.invoice.amount, expiresAt: o.invoice.expires_at }, source: { ...o.source } },
-        resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id), progress })
+        resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), progress })
       status = r.status
       body = await r.json().catch(() => null)
     } catch { status = 0 }
@@ -746,12 +748,14 @@ export class PurchaseLedger {
     const destination = String(dest.chainId ?? '') === '8453' && String(dest.tokenSymbol ?? '').toUpperCase() === 'USDC' &&
       (absent(dest.tokenAddress) || same(dest.tokenAddress, BASE_USDC)) && same(dest.receiverAddress, o.funder) &&
       total !== null && exactDecimal(dest.amount) === total
-    const bound = !!facts && facts.invoiceId === o.invoice.invoice_id && facts.address === o.invoice.address.toLowerCase() &&
+    const marker = giftManagedMarker(row)
+    const bound = !!marker && marker.order_id === o.order_id && !!facts && facts.invoiceId === o.invoice.invoice_id && facts.address === o.invoice.address.toLowerCase() &&
       facts.amountAtomic === parseUsdcAtomic(o.invoice.amount) && formatUsdcAtomic(facts.callerPaysAtomic) === o.pricing.total && facts.feeBps === BITREFILL_FEE_BPS
     // Lightning invoices are long bech32 strings; addresses are short.
     const receiver = typeof src.receiverAddress === 'string' && src.receiverAddress.length >= 20 && src.receiverAddress.length <= 2048 &&
       !/[\u0000-\u001f\s]/.test(src.receiverAddress) && !same(src.receiverAddress, o.invoice.address) && !same(src.receiverAddress, o.funder)
     const paySource = String(src.chainId ?? '') === o.source.chainId && sym === wantSym && (exactDecimal(src.amount) ?? 0n) > 0n && receiver
+    if (identity && (!marker || marker.order_id !== o.order_id)) return { ok: false, reason: 'GIFT_MARKER_MISMATCH' }
     if (!identity || !destination || !bound) return { ok: false, reason: 'FUNDER_DESTINATION_MISMATCH' }
     if (!paySource) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const exp = row?.expiresAt === undefined || row?.expiresAt === null ? undefined : Date.parse(String(row.expiresAt))
