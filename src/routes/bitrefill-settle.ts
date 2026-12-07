@@ -70,6 +70,7 @@ import { FUNDER_TIER_REFUSED_CODE, resolvePayingFunder } from '../funder-address
 import { reportFunderRangeWarning } from '../utils/funder-range-warning'
 
 import { celoSettlementGate } from './celo-finality'
+import { queryManagedInvoice } from '../gift-cards/managed-invoice'
 
 export const BITREFILL_PAY_INVOICE_URL ='https://agentapi.rozo.ai/pay-invoice'
 export const BITREFILL_PAY_TIMEOUT_MS = 60_000
@@ -98,6 +99,20 @@ const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 function invoiceIdOf(plId: string): string {
   return plId.slice(BITREFILL_ORDER_PREFIX.length)
+}
+
+/**
+ * The invoice-permission check of this settle path: the env allowlist
+ * (BITREFILL_FUNDER_ALLOWED_INVOICES, unchanged) OR the gift ledger attests
+ * that this is a managed funder order whose payin it verified on time and
+ * that is not frozen for review (src/gift-cards/managed-invoice.ts). A ledger
+ * that cannot answer does not admit. Everything after this check (exec gate,
+ * daily cap, `paying` before the call, nonce, read-only unknown resolution) is
+ * unchanged.
+ */
+export async function bitrefillSettlePermitted(env: Env, invoiceId: string, rozoPaymentId: string | null): Promise<boolean> {
+  if (bitrefillInvoiceAllowed(env, invoiceId)) return true
+  return (await queryManagedInvoice(env, 'attest', invoiceId, rozoPaymentId)) === 'yes'
 }
 
 function decimalAtomic(v: unknown): bigint | null {
@@ -392,7 +407,7 @@ export async function settleBitrefillFunderEvent(
   // the switch-off case (no reservation, no gate, no pay-invoice call). Adding
   // it to the list (or "*") later lets the sweep re-drive this payout while it
   // is younger than 2 hours.
-  if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId))) {
+  if (!(await bitrefillSettlePermitted(env, invoiceIdOf(plId), rozoPaymentId))) {
     const alert = !rec.alertedStuck
     rec.alertedStuck = true
     rec.events.push({ kind: 'bitrefill_invoice_not_allowlisted', at: nowIso(), event_id: eventId })
@@ -1111,7 +1126,7 @@ function redriveExhausted(rec: FulfillmentRecord, seenMs: number, now: number): 
   return (rec.bitrefillRedrives ?? 0) >= BITREFILL_MAX_REDRIVES || now - seenMs > REDRIVE_WINDOW_MS
 }
 
-function classify(env: Env, plId: string, rec: FulfillmentRecord, now: number): SweepAction | null {
+function classify(env: Env, plId: string, rec: FulfillmentRecord, now: number, managed = false): SweepAction | null {
   if (rec.status === 'pay_invoice_unknown') return 'resolve'
   // The payout webhook came in, nothing was sent, and the pre-send check was
   // only deferred (order unreadable, payout tx not visible yet, ledger down).
@@ -1122,7 +1137,9 @@ function classify(env: Env, plId: string, rec: FulfillmentRecord, now: number): 
     if (String(env.BITREFILL_FUNDER_SEND_ENABLED ?? '').toLowerCase() !== 'true') return null
     // Not on the invoice allowlist: not re-driven (same as switch off). Adding
     // the invoice (or "*") later re-drives payouts younger than 2 hours.
-    if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId))) return null
+    // A gift-ledger managed invoice is re-driven too; the re-drive runs the
+    // full settle path, whose permission check asks the ledger to attest it.
+    if (!bitrefillInvoiceAllowed(env, invoiceIdOf(plId)) && !managed) return null
     const seen = payoutSeenAtMs(rec)
     if (seen === null) return null
     // Window over or attempts used up: stop, but alert once.
@@ -1352,7 +1369,11 @@ export async function sweepBitrefillFulfillments(
         scanned++
         const rec = await loadRecord(env, plId)
         if (!rec) continue
-        const action = classify(env, plId, rec, now)
+        const managed = rec.status === 'payin_seen' && !!rec.rozoPaymentId &&
+          String(env.BITREFILL_FUNDER_SEND_ENABLED ?? '').toLowerCase() === 'true' &&
+          !bitrefillInvoiceAllowed(env, invoiceIdOf(plId)) &&
+          (await queryManagedInvoice(env, 'check', invoiceIdOf(plId))) === 'yes'
+        const action = classify(env, plId, rec, now, managed)
         if (action) candidates.push({ plId, rec, action })
       }
       if (res.list_complete) break

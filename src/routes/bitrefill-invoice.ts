@@ -50,6 +50,7 @@ import {
   resolvePayingFunder,
   sameEvmAddress,
 } from '../funder-address'
+import { queryManagedInvoice } from '../gift-cards/managed-invoice'
 
 const ROZO_INTENTS_URL = 'https://intentapiv4.rozo.ai/functions/v1/payment-api/'
 // Dedicated WALLET-type account. It must not be a merchant account: payment-api
@@ -158,6 +159,20 @@ export async function handleBitrefillCreateInvoice(
 ): Promise<Response> {
   if (String(env.BITREFILL_ENABLED ?? 'false').toLowerCase() !== 'true') {
     return fail(403, 'BITREFILL_DISABLED', 'Bitrefill invoice payment is not enabled.')
+  }
+  // Gift purchase API invoices (src/gift-cards/managed-invoice.ts) belong to
+  // one ledger order and are never payable through this public entry. Asked
+  // before the account claim, the capacity reservation and any Intents call;
+  // a ledger that cannot answer refuses (fail closed).
+  const rawInvoiceId = (parsed.bitrefill as Record<string, unknown> | undefined)?.invoiceId
+  if (typeof rawInvoiceId === 'string') {
+    const managed = await queryManagedInvoice(env, 'check', rawInvoiceId)
+    if (managed === 'yes') {
+      return fail(409, 'INVOICE_MANAGED', 'This Bitrefill invoice belongs to a ROZO gift order and cannot be paid here.')
+    }
+    if (managed === 'error') {
+      return fail(503, 'RETRY_LATER', 'Could not check this Bitrefill invoice. Retry shortly; do not pay yet.')
+    }
   }
   // Funder model (founder 2026-11-11): order under merchant_openrouter, 1% fee
   // in the price, the funder pays Bitrefill. Off = today's direct model below.
@@ -566,6 +581,22 @@ function funderPricingFields(row: any): Record<string, unknown> {
   }
 }
 
+/**
+ * In-process authorization from the gift ledger for ONE managed invoice. Only
+ * managedInvoiceAuthorization() can build it (the brand is a module-private
+ * symbol), so no HTTP request body or header can carry it. It replaces the
+ * BITREFILL_FUNDER_ALLOWED_INVOICES check for exactly that invoice and
+ * nothing else.
+ */
+const MANAGED_BRAND: unique symbol = Symbol('gift-ledger-managed-invoice')
+export interface ManagedInvoiceAuthorization { readonly [MANAGED_BRAND]: true; readonly invoiceId: string }
+export function managedInvoiceAuthorization(invoiceId: string): ManagedInvoiceAuthorization {
+  return Object.freeze({ [MANAGED_BRAND]: true as const, invoiceId: invoiceId.trim().toLowerCase() })
+}
+function managedFor(m: ManagedInvoiceAuthorization | undefined, invoiceId: string): boolean {
+  return !!m && m[MANAGED_BRAND] === true && m.invoiceId === invoiceId
+}
+
 export async function handleBitrefillFunderCreate(
   request: Request,
   env: Env,
@@ -573,6 +604,10 @@ export async function handleBitrefillFunderCreate(
   resolveSource: ResolveSource,
   contactEmail: string | null = null,
   deviceId: string | null = null,
+  // Gift ledger only. managed: see ManagedInvoiceAuthorization. progress.posted
+  // turns true right before the Intents create POST: a non-success while it
+  // is false means no order can exist upstream.
+  opts: { managed?: ManagedInvoiceAuthorization; progress?: { posted: boolean } } = {},
 ): Promise<Response> {
   const apiKey = env.ROZO_INTENTS_API_KEY
   if (!apiKey || !env.PAYINVOICE_ADMIN_SECRET) {
@@ -590,7 +625,7 @@ export async function handleBitrefillFunderCreate(
   // DUPLICATE_INVOICE body carries the order's source). Never falls back to
   // the direct model while the funder switch is on: an empty list is the
   // "pause all Bitrefill creation" state.
-  if (!bitrefillInvoiceAllowed(env, invoiceId)) {
+  if (!bitrefillInvoiceAllowed(env, invoiceId) && !managedFor(opts.managed, invoiceId)) {
     return fail(403, 'BITREFILL_INVOICE_NOT_ALLOWED', 'This Bitrefill invoice is not open for payment right now.')
   }
   if (!isBitrefillUuid(invoiceId)) {
@@ -785,6 +820,7 @@ export async function handleBitrefillFunderCreate(
   }
 
   let resp: Response
+  if (opts.progress) opts.progress.posted = true
   try {
     resp = await fetch(ROZO_INTENTS_URL, {
       method: 'POST',
