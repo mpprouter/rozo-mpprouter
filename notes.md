@@ -226,6 +226,13 @@ for a full release cycle.
 
 ## `OPTIMISTIC_THRESHOLD` is declared but unused (2026-04-10)
 
+> **2026-12-07: removed** from `wrangler.toml` and the `Env` type to free a
+> text binding slot (the Worker is capped at 128 vars + secrets). It was
+> never read, so nothing changed at runtime. If the optimization below is
+> ever built, add `"OPTIMISTIC_THRESHOLD": "0.05"` to `ROUTER_CONFIG_JSON`
+> in `wrangler.toml` instead of a new `[vars]` entry. The text below is the
+> original note.
+
 `wrangler.toml` and `src/index.ts` both declare `OPTIMISTIC_THRESHOLD`
 (default `"0.05"`), and a comment in proxy.ts refers to "on-chain
 simulation for amounts above OPTIMISTIC_THRESHOLD". **No code path

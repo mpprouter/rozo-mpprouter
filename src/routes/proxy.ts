@@ -7,8 +7,8 @@
  * 3. Feed request through the mppx Stellar charge handler:
  *    - No credential → mppx returns a signed 402 challenge for the agent
  *    - Credential    → mppx verifies HMAC + on-chain Soroban simulation
- *                      (the `OPTIMISTIC_THRESHOLD` env var is declared
- *                      but not wired up — see notes.md)
+ *                      (the never-wired `OPTIMISTIC_THRESHOLD` env var was
+ *                      removed on 2026-12-07; see notes.md)
  * 4. On verified payment, pay the merchant on Tempo via the mppx client
  * 5. Return merchant content to the agent with a Payment-Receipt header
  */
