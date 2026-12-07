@@ -1269,6 +1269,17 @@ describe('tron-ton-alpha with tiered funders', () => {
     expect(intents.creates).toHaveLength(0)
   })
 
+  it('TRON / TON stay at ORDER_CAP_USD while auto-return stablecoins go to 10,700: a $3,600 or a 10,000-credit ($10,500) invoice opens no alpha option', async () => {
+    for (const amount of ['3600.00', '10500.00']) {
+      intents.creates.length = 0
+      quoteAmount = amount
+      const r = await run(makeEnv(P2A))
+      expect(r.status, amount).not.toBe(200)
+      expect(r.body.receivingAddress, amount).toBeUndefined()
+      expect(intents.creates, amount).toHaveLength(0)
+    }
+  })
+
   it('phase 2a: T2 not configured -> a $20 alpha option is refused, never sent to the legacy funder', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     const r = await run(makeEnv({ ...P2A, FUNDER_T2_ADDRESS: undefined } as Partial<Env>))

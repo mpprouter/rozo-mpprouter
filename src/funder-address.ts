@@ -42,11 +42,11 @@ export const FUNDER_ORDER_CAP_ATOMIC: bigint = orderCapAtomicFromUsd(ORDER_CAP_U
 
 /**
  * The order cap for an order-backed Coinbase invoice (kind 'coinbase'), in
- * USDC atomic units: FUNDER_COINBASE_ORDER_CAP_USD (5,000), the largest
- * customer-side cap of any source (transparent ZEC). It is a ceiling only:
- * create-invoice still refuses every source above its own cap
- * (orderCapUsdFor), so stablecoins, Lightning and every other native coin
- * stay at ORDER_CAP_USD. Every other kind (Stripe, Bitrefill, TRON / TON
+ * USDC atomic units: FUNDER_COINBASE_ORDER_CAP_USD (10,700), the largest
+ * customer-side cap of any source (the auto-return stablecoins). It is a
+ * ceiling only: create-invoice still refuses every source above its own cap
+ * (orderCapUsdFor), so Stellar, Lightning, ZEC (4,999.99) and every other
+ * native coin keep their own caps. Every other kind (Stripe, Bitrefill, TRON / TON
  * alpha) and every no-order payment (coupon, UPI, admin pay) keeps
  * FUNDER_ORDER_CAP_ATOMIC.
  */

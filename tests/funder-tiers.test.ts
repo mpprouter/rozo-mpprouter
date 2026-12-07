@@ -135,8 +135,8 @@ describe('mirrored selector vs shared vectors', () => {
 
   it('order cap setting: ORDER_CAP_USD, coinbase kind FUNDER_COINBASE_ORDER_CAP_USD, garbage fails closed to $1,200, bands never move', () => {
     expect(FUNDER_ORDER_CAP_ATOMIC).toBe(orderCapAtomicFromUsd(ORDER_CAP_USD))
-    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(5000)
-    expect(FUNDER_COINBASE_ORDER_CAP_ATOMIC).toBe(5_000_000_000n)
+    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(10700)
+    expect(FUNDER_COINBASE_ORDER_CAP_ATOMIC).toBe(10_700_000_000n)
     expect(funderOrderCapAtomic('coinbase')).toBe(FUNDER_COINBASE_ORDER_CAP_ATOMIC)
     for (const k of ['tron_ton_alpha', 'stripe', 'bitrefill', 'other', 'x402', 'upi', '']) {
       expect(funderOrderCapAtomic(k), k).toBe(FUNDER_ORDER_CAP_ATOMIC)

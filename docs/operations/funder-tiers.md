@@ -47,12 +47,13 @@ Tier bands have no upper bound (founder 2026-11-24). The order cap is a
 separate refuse-check (`over_order_cap`) applied after the band to every
 non-x402 payment. The router applies it per kind (`funderOrderCapAtomic` in
 `src/funder-address.ts`): order-backed Coinbase invoices (kind `coinbase`)
-use `FUNDER_COINBASE_ORDER_CAP_USD` ($5,000 since 2026-12-07, the largest
-customer-side cap of any source: transparent ZEC up to $4,999.99); every
-other kind (Stripe, Bitrefill, TRON / TON alpha) and every no-order payment
-(coupon, UPI, admin pay) uses `ORDER_CAP_USD` ($3,500 since 2026-11-24,
-$1,200 before). Both live in `src/routes/native-sources.ts`. Stablecoins,
-Lightning and every other native coin stay at $3,500 through the
+use `FUNDER_COINBASE_ORDER_CAP_USD` ($10,700, the largest customer-side cap
+of any source: the auto-return stablecoins at `STABLE_ORDER_CAP_USD`; $5,000
+for transparent ZEC before); every other kind (Stripe, Bitrefill, TRON / TON
+alpha) and every no-order payment (coupon, UPI, admin pay) uses
+`ORDER_CAP_USD` ($3,500 since 2026-11-24, $1,200 before). Both live in
+`src/routes/native-sources.ts`. Stellar USDC, Celo, Arc, Lightning, ZEC
+($4,999.99) and every other native coin keep their own caps through the
 customer-side cap in create-invoice (`orderCapUsdFor`), not through the
 funder ceiling. The signer reads its own env `ORDER_CAP_USD` (one value for
 every kind; falls back to $1,200 when it is unset or unparsable): it must be
