@@ -52,6 +52,14 @@ back to $1,200 when it is unset or unparsable). Raising the
 cap needs no change to `funder-tiers.ts` or the vectors; raise the signer env
 together with (or before) the router constant.
 
+Exception (founder 2026-12-07): order-backed OpenRouter Coinbase invoices
+(kind `coinbase`) use `STABLE_ORDER_CAP_USD` ($10,700) instead, through
+`funderOrderCapAtomic` in `src/funder-address.ts`. Only stablecoin sources can
+reach it (native, ZEC, Lightning and TRON / TON alpha are capped earlier).
+No-order payments, Stripe, Bitrefill and TRON / TON alpha keep `ORDER_CAP_USD`.
+The signer env `ORDER_CAP_USD` and the KMS Lambda `ORDER_CAP_USD` are global
+per signature, so they must be >= $10,700 before this router version deploys.
+
 ## Variables
 
 All plain `[vars]` (public addresses), commented out in `wrangler.toml`:

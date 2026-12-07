@@ -109,6 +109,23 @@ export interface NativeSourceDef {
  * 1200 first"), native 12750 / ZEC 11699.99 from 2026-11-18.
  */
 export const ORDER_CAP_USD = 3500
+
+/**
+ * Single-order cap in USD on the Coinbase invoice amount of an order-backed
+ * OpenRouter checkout order (funder-address.ts FUNDER_COINBASE_ORDER_CAP_ATOMIC,
+ * kind 'coinbase' only). Above ORDER_CAP_USD only stablecoin sources can use
+ * it: native coins and ZEC keep ORDER_CAP_USD on callerPays here and in intents
+ * (NATIVE_MAX_ORDER_USD_*), Lightning keeps intents MAX_LIGHTNING_PAYIN_USD,
+ * TRON / TON alpha keeps its own caps. Stripe, Bitrefill and no-order payments
+ * stay on ORDER_CAP_USD. The signer (rozo-signer secret ORDER_CAP_USD) and the
+ * KMS tier signer Lambda (ORDER_CAP_USD) must be >= this value, and the intents
+ * merchant_destination_tiers T3A row max_usd above it, BEFORE this deploys.
+ * Keep it equal to checkout.rozo.ai caps.js STABLE_ORDER_CAP_USD and
+ * rozo-checkout-mcp src/coins.ts STABLE_ORDER_CAP_USD.
+ * History: 10700 from 2026-12-07 (founder "提额 10700", about a 10,000-credit
+ * invoice; stablecoin-only scope agent-proposed); ORDER_CAP_USD before.
+ */
+export const STABLE_ORDER_CAP_USD = 10700
 /** ZEC: intents refuses at >= NATIVE_MAX_ORDER_USD_ZEC, so the router stops a cent below. */
 export const ZEC_MAX_USD = ORDER_CAP_USD - 0.01
 

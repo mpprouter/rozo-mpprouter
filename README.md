@@ -174,6 +174,22 @@ than the backend takes):
 4. rozo-rescue-landing `site/assets/js/caps.js` `ORDER_CAP_USD`, `npm run build`.
 5. ainative ops-patrol W42 `CAP_DECIDED`.
 
+Stablecoin orders have their own, higher cap (founder 2026-12-07, $10,700,
+about a 10,000-credit invoice): `STABLE_ORDER_CAP_USD` in
+`src/routes/native-sources.ts`, applied to the Coinbase invoice amount of an
+order-backed OpenRouter invoice (funder kind `coinbase`,
+`FUNDER_COINBASE_ORDER_CAP_ATOMIC` in `src/funder-address.ts`). Native coins,
+ZEC, Lightning and TRON / TON alpha never reach it (their own caps above);
+Stripe, Bitrefill and no-order payments (coupon, UPI, admin pay) stay on
+`ORDER_CAP_USD`. Raising it, signer side first:
+1. KMS tier signer Lambda `ORDER_CAP_USD` and the `rozo-signer` secret
+   `ORDER_CAP_USD` (both >= the new value).
+2. rozo-intents-api `merchant_destination_tiers`: the `merchant_openrouter`
+   T3A row `max_usd` above the new value.
+3. Here: `STABLE_ORDER_CAP_USD`, tests, deploy.
+4. checkout.rozo.ai `caps.js` and rozo-checkout-mcp `src/coins.ts`
+   `STABLE_ORDER_CAP_USD`; ainative ops-patrol W42.
+
 ## Secret scanning
 
 Enable the local gitleaks pre-commit hook once per clone: `brew install gitleaks pre-commit && pre-commit install` (config in `.pre-commit-config.yaml`). CI scans PR and main changes. Secret findings remain advisory; scanner failures fail the job. The weekly default-branch workflows scan Git history reachable from all remote branch heads with Gitleaks and all regular JS/TS source blobs at those tips with Semgrep CE. Each workflow run downloads the official Semgrep rule packs once, records their SHA-256 digests, and reuses the same TypeScript and Node.js files for both scans. The regular scan also loads Semgrep secrets rules. Identical path/blob pairs share a result. Incomplete source coverage fails the job. Public summaries contain counts, error categories and immutable coverage identifiers. The source scan is per-file and never builds, checks out or runs the target branches.

@@ -13,7 +13,7 @@ import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { handleTronTonAlphaCapability, handleTronTonAlphaOption } from '../src/routes/tron-ton-alpha'
 import { checkFunderBalance, FUNDER_TIER_WATCH_PROFILES, watchStateKey } from '../src/utils/funder-balance-watch'
 import { BASE_FUNDER_ADDRESS } from '../src/funder-address'
-import { ORDER_CAP_USD } from '../src/routes/native-sources'
+import { ORDER_CAP_USD, STABLE_ORDER_CAP_USD } from '../src/routes/native-sources'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 
@@ -144,8 +144,17 @@ describe('Coinbase create-invoice', () => {
     expect(createdIntent.destination.receiverAddress).toBe(T3A)
   })
 
+  it('flag on: an OpenRouter invoice above ORDER_CAP_USD and up to STABLE_ORDER_CAP_USD routes to T3A (founder 2026-12-07)', async () => {
+    for (const amount of [`${ORDER_CAP_USD}.000001`, '10500', `${STABLE_ORDER_CAP_USD}`]) {
+      quoteAmount = amount
+      const r = await create({ payment_id: PAYMENT_ID }, makeEnv(TIERS))
+      expect(r.status, amount).toBe(200)
+      expect(createdIntent.destination.receiverAddress, amount).toBe(T3A)
+    }
+  })
+
   it('flag on: above the order cap or with a missing tier, nothing is created', async () => {
-    quoteAmount = `${ORDER_CAP_USD}.000001`
+    quoteAmount = `${STABLE_ORDER_CAP_USD}.000001`
     let r = await create({ payment_id: PAYMENT_ID }, makeEnv(TIERS))
     expect(r.status).toBe(400)
     expect(r.json.code).toBe('FUNDER_TIER_REFUSED')

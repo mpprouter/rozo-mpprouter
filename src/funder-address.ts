@@ -15,7 +15,7 @@
  */
 import { getAddress } from 'viem'
 import { EVM_BLOCKED_ADDRESSES } from './evm-blocked-addresses'
-import { ORDER_CAP_USD } from './routes/native-sources'
+import { ORDER_CAP_USD, STABLE_ORDER_CAP_USD } from './routes/native-sources'
 import {
   ALPHA_KIND,
   FUNDER_TIERS,
@@ -39,6 +39,23 @@ export const BASE_FUNDER_ADDRESS = '0x282bE0C42E5c944b0285CEc363117AB077cC084A'
  * vectors; tier bands ("below $200" / "$200 and above") do not depend on it.
  */
 export const FUNDER_ORDER_CAP_ATOMIC: bigint = orderCapAtomicFromUsd(ORDER_CAP_USD)
+
+/**
+ * The order cap for an order-backed OpenRouter Coinbase invoice (kind
+ * 'coinbase'), in USDC atomic units: STABLE_ORDER_CAP_USD (founder 2026-12-07
+ * "提额 10700"). Only stablecoin sources can reach it: native coins and ZEC
+ * stay under their callerPays caps (nativeMaxUsdFor, intents
+ * NATIVE_MAX_ORDER_USD_*), Lightning under intents MAX_LIGHTNING_PAYIN_USD,
+ * TRON / TON alpha under its own kind and intents caps. Every other kind
+ * (Stripe, Bitrefill, TRON / TON alpha) and every no-order payment (coupon,
+ * UPI, admin pay) keeps FUNDER_ORDER_CAP_ATOMIC.
+ */
+export const FUNDER_COINBASE_ORDER_CAP_ATOMIC: bigint = orderCapAtomicFromUsd(STABLE_ORDER_CAP_USD)
+
+/** The order cap resolveFunder / resolvePayingFunder apply to `kind`. */
+export function funderOrderCapAtomic(kind: string): bigint {
+  return kind === 'coinbase' ? FUNDER_COINBASE_ORDER_CAP_ATOMIC : FUNDER_ORDER_CAP_ATOMIC
+}
 
 /**
  * The order-backed T2 boundary (exclusive), in USDC atomic units, from the
@@ -69,7 +86,7 @@ export const RETIRED_FUNDER_ADDRESS_20261124 = '0x2352Fa2970dBadD12d21808DB0F56C
 // the remote signer shares byte for byte):
 //   T1  x402 only (sign-x402)             FUNDER_T1_ADDRESS
 //   T2  Coinbase invoices below the T2 boundary      FUNDER_T2_ADDRESS
-//   T3A Coinbase invoices at or above the boundary   FUNDER_T3A_ADDRESS (up to ORDER_CAP_USD)
+//   T3A Coinbase invoices at or above the boundary   FUNDER_T3A_ADDRESS (up to STABLE_ORDER_CAP_USD)
 //   (boundary: FUNDER_T2_MAX_USD, default $200; no-order payments: fixed $200)
 //   T3B Stripe / Bitrefill / other        FUNDER_T3B_ADDRESS
 //
@@ -219,7 +236,7 @@ export function resolveFunder(
   // Alpha orders below the boundary route to T2 like plain Coinbase ones.
   // FUNDER_T3A_ADDRESS / FUNDER_T3B_ADDRESS are not read then. The boundary
   // is FUNDER_T2_MAX_USD (funderT2MaxAtomic, default $200).
-  const route = routeFunder(kind, amountAtomic, env?.FUNDER_T3_BACKEND, FUNDER_ORDER_CAP_ATOMIC, funderT2MaxAtomic(env))
+  const route = routeFunder(kind, amountAtomic, env?.FUNDER_T3_BACKEND, funderOrderCapAtomic(kind), funderT2MaxAtomic(env))
   if (!route.ok) return { ok: false, reason: route.reason, tier: null }
   if (route.wallet === 'LEGACY') {
     return { ok: true, tier: 'legacy', address: BASE_FUNDER_ADDRESS, expectedFunder: BASE_FUNDER_ADDRESS }
@@ -331,7 +348,7 @@ export function resolvePayingFunder(
     amountAtomic,
     recv.wallet,
     env?.FUNDER_T3_BACKEND,
-    FUNDER_ORDER_CAP_ATOMIC,
+    funderOrderCapAtomic(kind),
     funderT2MaxAtomic(env),
   )
   if (!d.ok) return { ok: false, reason: d.reason, tier: null }
