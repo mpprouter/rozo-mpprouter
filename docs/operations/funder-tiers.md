@@ -45,12 +45,20 @@ router only requests payment after the order paid out.
 
 Tier bands have no upper bound (founder 2026-11-24). The order cap is a
 separate refuse-check (`over_order_cap`) applied after the band to every
-non-x402 payment. Its single source here is `ORDER_CAP_USD` in
-`src/routes/native-sources.ts` (currently $3,500 since 2026-11-24, $1,200
-before; the signer reads its own env `ORDER_CAP_USD`, set to 3500, and falls
-back to $1,200 when it is unset or unparsable). Raising the
-cap needs no change to `funder-tiers.ts` or the vectors; raise the signer env
-together with (or before) the router constant.
+non-x402 payment. The router applies it per kind (`funderOrderCapAtomic` in
+`src/funder-address.ts`): order-backed Coinbase invoices (kind `coinbase`)
+use `FUNDER_COINBASE_ORDER_CAP_USD` ($5,000 since 2026-12-07, the largest
+customer-side cap of any source: transparent ZEC up to $4,999.99); every
+other kind (Stripe, Bitrefill, TRON / TON alpha) and every no-order payment
+(coupon, UPI, admin pay) uses `ORDER_CAP_USD` ($3,500 since 2026-11-24,
+$1,200 before). Both live in `src/routes/native-sources.ts`. Stablecoins,
+Lightning and every other native coin stay at $3,500 through the
+customer-side cap in create-invoice (`orderCapUsdFor`), not through the
+funder ceiling. The signer reads its own env `ORDER_CAP_USD` (one value for
+every kind; falls back to $1,200 when it is unset or unparsable): it must be
+>= `FUNDER_COINBASE_ORDER_CAP_USD`, and the intents
+`merchant_destination_tiers` T3A band must cover it, BEFORE the router is
+deployed. Raising a cap needs no change to `funder-tiers.ts` or the vectors.
 
 ## Variables
 
@@ -108,7 +116,7 @@ Balance check, `expected_funder` and the expected signer follow that wallet.
   `funder_tier_range_warning` log line and an ops alert (order, wallet,
   amount, nominal wallet). It never blocks the payout.
 - Still refused: a destination that is not a configured paying wallet
-  (unknown, retired, blocklisted, or an unconfigured tier), amount above the order cap (`ORDER_CAP_USD`) or not positive, an
+  (unknown, retired, blocklisted, or an unconfigured tier), amount above the order cap for the kind (`funderOrderCapAtomic`) or not positive, an
   unknown kind, order money in T1, x402 outside T1 or above $5.
 - Balance caps (T1 50, T2 200, T3B 2,000 USDC) are alert-only in the router
   (balance watch); nothing refuses a payout for a balance above a cap. The

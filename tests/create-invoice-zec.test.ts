@@ -195,11 +195,16 @@ describe('ZEC source table', () => {
     })
   })
 
-  it('caps ZEC a cent below ORDER_CAP_USD even if NATIVE_MAX_USD is higher', () => {
-    expect(nativeMaxUsdFor('9133', '20000')).toBe(ZEC_MAX_USD)
-    expect(nativeMaxUsdFor('9133', undefined)).toBe(ZEC_MAX_USD)
+  it('caps ZEC at its own ZEC_MAX_USD (4,999.99); NATIVE_MAX_USD neither raises nor lowers it, other coins keep the env override', () => {
+    expect(ZEC_MAX_USD).toBe(4999.99)
+    expect(ZEC_MAX_USD).toBeGreaterThan(ORDER_CAP_USD)
+    for (const rail of ['near', 'custody'] as const) {
+      for (const raw of [undefined, '', 'garbage', '0', '100', '3500', '5000', '20000']) {
+        expect(nativeMaxUsdFor('9133', raw, rail), `${rail} ${raw}`).toBe(ZEC_MAX_USD)
+      }
+    }
     expect(nativeMaxUsdFor('8453', undefined)).toBe(ORDER_CAP_USD)
-    expect(nativeMaxUsdFor('9133', '100')).toBe(100)
+    expect(nativeMaxUsdFor('8453', '100')).toBe(100)
     expect(nativeMaxUsdFor('8453', '5000')).toBe(5000)
   })
 })
@@ -578,22 +583,25 @@ describe('ZEC_RAIL=custody (Rozo self-custody rail)', () => {
     expect(sourceMeta(parseNativeSources(PROD_NATIVE), 'custody')).toEqual({})
   })
 
-  it('custody caps ZEC a cent below ORDER_CAP_USD and leaves other coins alone', () => {
+  it('custody caps ZEC at ZEC_MAX_USD and leaves other coins alone', () => {
     expect(nativeMaxUsdFor('9133', undefined, 'custody')).toBe(ZEC_MAX_USD)
     expect(nativeMaxUsdFor('9133', '20000', 'custody')).toBe(ZEC_MAX_USD)
     expect(nativeMaxUsdFor('8453', undefined, 'custody')).toBe(ORDER_CAP_USD)
-    expect(nativeMaxUsdFor('9133', '100', 'custody')).toBe(100)
+    expect(nativeMaxUsdFor('9133', '100', 'custody')).toBe(ZEC_MAX_USD)
     expect(nativeMaxUsdFor('8453', '5000', 'custody')).toBe(5000)
   })
 
   // Boundary at the ZEC caps through create-invoice: callerPays > cap is rejected.
-  const zecAt = (d: number) => (ORDER_CAP_USD + d).toFixed(2)
+  // ZEC_MAX_USD = 4,999.99 (intents refuses at >= 5,000).
+  const zecAt = (d: number) => (5000 + d).toFixed(2)
   it.each([
     ['near', '100', 200],
+    ['near', '3500.00', 200],
     ['near', zecAt(-0.01), 200],
     ['near', zecAt(0), 400],
     ['near', '12750', 400],
     ['custody', '100', 200],
+    ['custody', '3500.01', 200],
     ['custody', zecAt(-0.02), 200],
     ['custody', zecAt(-0.01), 200],
     ['custody', zecAt(0), 400],

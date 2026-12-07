@@ -10,6 +10,7 @@ import {
   sameEvmAddress,
   type FunderRefusalReason,
 } from '../funder-address'
+import { orderCapAtomicFromUsd } from '../funder-tiers'
 import { forwardedClientHintHeader, withForwardedClientHint } from './client-hint-forward'
 import { handleBitrefillCreateInvoice } from './bitrefill-invoice'
 import {
@@ -74,6 +75,7 @@ import {
   isNativeSymbol,
   isTestPaymentId,
   nativeMaxUsdFor,
+  orderCapUsdFor,
   nativeRequiresRefundAddress,
   nativeRefundAddressMandatory,
   nativeSourceFor,
@@ -2332,6 +2334,16 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
   // before any upstream operation (reuse, rotation or create).
   const funder = resolveFunder(env, 'coinbase', invoiceAtomic)
   if (!funder.ok) return funderRefusedResponse(funder.reason, { normalized_input: normalized, link_id_detected })
+  // Per-source cap for non-native sources (stablecoins, Lightning): the
+  // Coinbase funder ceiling is above ORDER_CAP_USD for transparent ZEC, so
+  // these keep their own cap here, on the invoice amount (the quantity the
+  // funder ceiling always compared for them). Refused with the same 400
+  // FUNDER_TIER_REFUSED / over_order_cap answer the funder gave before, which
+  // the checkout already shows as the over-the-limit message. Applies with
+  // FUNDER_TIERS_ENABLED off too. Native coins are capped on callerPays below.
+  if (!nativeSource && invoiceAtomic > orderCapAtomicFromUsd(orderCapUsdFor(source.chainId, source.tokenSymbol))) {
+    return funderRefusedResponse('over_order_cap', { normalized_input: normalized, link_id_detected })
+  }
   const settlementReceiver = funder.address
   const tierReceiver = funder.expectedFunder
   // A reusable order is settled by the wallet it actually pays out to

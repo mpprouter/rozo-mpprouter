@@ -200,7 +200,8 @@ describe('create-invoice with a native source', () => {
 
   it('defaults the native cap to ORDER_CAP_USD incl. fee (founder 2026-11-24: 3500)', () => {
     expect(ORDER_CAP_USD).toBe(3500)
-    expect(ZEC_MAX_USD).toBe(ORDER_CAP_USD - 0.01)
+    // ZEC has its own cap since 2026-12-07 (a cent below intents NATIVE_MAX_ORDER_USD_ZEC 5000).
+    expect(ZEC_MAX_USD).toBe(4999.99)
     expect(nativeMaxUsd(undefined)).toBe(ORDER_CAP_USD)
     expect(nativeMaxUsd('')).toBe(ORDER_CAP_USD)
     expect(nativeMaxUsd('garbage')).toBe(ORDER_CAP_USD)
@@ -208,7 +209,7 @@ describe('create-invoice with a native source', () => {
     expect(nativeMaxUsd('10')).toBe(10)
   })
 
-  it('per-coin caps: ETH/BNB/SOL and POL at ORDER_CAP_USD (POL ceiling 3,500), ZEC a cent below, BTC on its own band', () => {
+  it('per-coin caps: ETH/BNB/SOL and POL at ORDER_CAP_USD (POL ceiling 3,500), ZEC on ZEC_MAX_USD, BTC on its own band', () => {
     for (const c of ['8453', '1', '42161', '56', '900']) expect(nativeMaxUsdFor(c, undefined)).toBe(ORDER_CAP_USD)
     expect(nativeMaxUsdFor('137', undefined)).toBe(Math.min(3500, ORDER_CAP_USD))
     expect(nativeMaxUsdFor('137', '20000')).toBe(3500)
