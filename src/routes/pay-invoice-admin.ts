@@ -1252,8 +1252,20 @@ async function quoteStripeInvoice(request: Request, env: Env, url: string): Prom
   // Daily cap pre-check (advisory, no reservation): an invoice that would not
   // fit today's remaining Stripe allowance is refused here, before any quote
   // receipt, so the customer never reaches a deposit address for it.
-  const headroom = await checkStripeDailyHeadroom(env, new Date(), originalAtomic)
-  if (!headroom.ok) return stripeDailyLimitResponse()
+  // Skipped when we already hold a fulfillment record for this invoice (an
+  // order exists, possibly paid and already counted in today's spend):
+  // create-invoice answers that order's state first and re-checks the cap
+  // only before handing an unpaid order back.
+  let knownOrder = false
+  try {
+    knownOrder = (await loadStripeRecordForStatus(env, invoice.invoiceKey)) !== null
+  } catch {
+    knownOrder = false
+  }
+  if (!knownOrder) {
+    const headroom = await checkStripeDailyHeadroom(env, new Date(), originalAtomic)
+    if (!headroom.ok) return stripeDailyLimitResponse()
+  }
 
   // Same channel key as invoice-details so both quote surfaces price alike.
   const channel = await resolveTrustedCheckoutChannel(request, `stripe:${url}`, {

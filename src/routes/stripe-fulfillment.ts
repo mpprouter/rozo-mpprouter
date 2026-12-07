@@ -413,8 +413,9 @@ export const STRIPE_DAILY_LIMIT_MESSAGE =
  * signer's own cap remain the real gates. Reserving at create time is future
  * work. Unpaid open orders are not counted.
  *
- * A ledger read failure returns `ok: true` (fail open, logged): the check is
- * advisory, and settlement still reserves against the same ledger before signing.
+ * An invoice above the whole cap is always refused. Otherwise a ledger read
+ * failure returns `ok: true` (fail open, logged): the check is advisory, and
+ * settlement still reserves against the same ledger before signing.
  */
 export async function checkStripeDailyHeadroom(
   env: Env,
@@ -422,6 +423,15 @@ export async function checkStripeDailyHeadroom(
   invoiceAtomic: bigint,
 ): Promise<{ ok: boolean; capAtomic: bigint; spentAtomic: bigint | null; remainingAtomic: bigint | null }> {
   const capAtomic = dailyCapAtomic(env)
+  // An invoice above the whole day's cap can never settle, whatever the
+  // ledger says: refuse it without depending on the ledger read.
+  if (invoiceAtomic > capAtomic) {
+    console.warn('[stripe-daily-precheck] refused: invoice exceeds the whole daily cap', {
+      invoiceAtomic: invoiceAtomic.toString(),
+      capAtomic: capAtomic.toString(),
+    })
+    return { ok: false, capAtomic, spentAtomic: null, remainingAtomic: null }
+  }
   let spentAtomic: bigint
   try {
     spentAtomic = await readDailySpentAtomic(env, now, 'stripe')

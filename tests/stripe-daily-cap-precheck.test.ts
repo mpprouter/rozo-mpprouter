@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { handleQuoteInvoice } from '../src/routes/pay-invoice-admin'
 import { casUpdate } from '../src/routes/stripe-atomic'
-import { checkStripeDailyHeadroom, dailySpentKey } from '../src/routes/stripe-fulfillment'
+import { checkStripeDailyHeadroom, dailySpentKey, emptyStripeRecord, stripeKvKey } from '../src/routes/stripe-fulfillment'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 
@@ -174,6 +174,16 @@ describe('Stripe daily cap pre-check: quote-invoice', () => {
     expectRefusal(await quote(env, { url: STRIPE_URL }))
   })
 
+  it('does not refuse the quote for an invoice we already hold an order for (may be paid and counted)', async () => {
+    const env = makeEnv('120')
+    await casUpdate(env, stripeKvKey('cpis_cap123'), () => ({
+      op: 'set', value: JSON.stringify(emptyStripeRecord('cpis_cap123', 'stripe_crypto_cpis_cap123')), result: true,
+    }))
+    await setSpentToday(env, 120_000_000n)
+    const r = await quote(env, { url: STRIPE_URL })
+    expect(r.status).toBe(200)
+  })
+
   it('leaves a Coinbase quote alone even when the Stripe ledger is exhausted', async () => {
     const env = makeEnv('120')
     await setSpentToday(env, 500_000_000n)
@@ -255,6 +265,13 @@ describe('checkStripeDailyHeadroom', () => {
     expect(r.ok).toBe(true)
     expect(r.spentAtomic).toBeNull()
     expect(warn).toHaveBeenCalled()
+  })
+
+  it('refuses an invoice above the whole cap even when the ledger cannot be read', async () => {
+    const env = { STRIPE_FULFILLMENT_DAILY_CAP_USD: '120' } as unknown as Env // no ATOMIC_STORE
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const r = await checkStripeDailyHeadroom(env, new Date(), 120_000_001n)
+    expect(r.ok).toBe(false)
   })
 
   it('reports remaining as cap minus spent, floored at zero', async () => {
