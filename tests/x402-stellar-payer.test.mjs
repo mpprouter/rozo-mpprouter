@@ -299,9 +299,31 @@ describe('payX402Once', () => {
     const signer = signerWith(async () => signedXdr({ to: Keypair.random().publicKey() }))
     const fetchImpl = vi.fn().mockResolvedValueOnce(quoteResponse())
     const r = await payX402Once(baseCall({ signer, fetchImpl }))
-    expect(r.verdict).toBe('FAIL')
-    expect(r.detail).toMatch(/self-check, not sent/)
+    expect(r.verdict).toBe('OUTCOME_UNKNOWN')
+    expect(r.detail).toMatch(/self-check.*not sent to router/)
     expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('a failure after signing is OUTCOME_UNKNOWN, before signing is FAIL', async () => {
+    const after = signerWith(async () => { throw Object.assign(new Error('simulate timeout'), { signed: true }) })
+    const f1 = vi.fn().mockResolvedValueOnce(quoteResponse())
+    const r1 = await payX402Once(baseCall({ signer: after, fetchImpl: f1 }))
+    expect(r1.verdict).toBe('OUTCOME_UNKNOWN')
+    expect(f1).toHaveBeenCalledTimes(1)
+    const before = signerWith(async () => { throw Object.assign(new Error('rpc down'), { signed: false }) })
+    const f2 = vi.fn().mockResolvedValueOnce(quoteResponse())
+    expect((await payX402Once(baseCall({ signer: before, fetchImpl: f2 }))).verdict).toBe('FAIL')
+  })
+
+  it('never follows a redirect with the payment header', async () => {
+    const signer = signerWith()
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(quoteResponse())
+      .mockResolvedValueOnce(new Response(null, { status: 307, headers: { location: 'https://evil.test/' } }))
+    const r = await payX402Once(baseCall({ signer, fetchImpl }))
+    expect(fetchImpl.mock.calls[1][1].redirect).toBe('manual')
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(r.verdict).toBe('OUTCOME_UNKNOWN')
   })
 
   it('stops at the run cap across calls', async () => {

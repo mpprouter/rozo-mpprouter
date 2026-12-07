@@ -294,6 +294,8 @@ export function createGuardedSigner(keypair, policy) {
   let used = false
   return {
     address: signer,
+    /** True once a signature has been produced (it may then have left this process). */
+    get signed() { return used },
     signAuthEntry: async (preimageB64) => {
       if (used) throw new Error('refusing a second auth signature for one payment')
       if (typeof policy.deadlineMs === 'number' && Date.now() > policy.deadlineMs) throw new Error('refusing to sign: quote expired')
@@ -359,8 +361,16 @@ export async function loadSignerFromEnv({
         maxLedger,
       })
       const scheme = new ExactStellarScheme(guarded, { url: rpcUrl })
-      const out = await scheme.createPaymentPayload(2, requirement)
-      return out.payload.transaction
+      try {
+        const out = await scheme.createPaymentPayload(2, requirement)
+        return out.payload.transaction
+      } catch (e) {
+        // The library re-simulates AFTER signing, so a late failure means a
+        // valid signed authorization may already be with the RPC.
+        const err = new Error(redactSecrets(e?.message || String(e)))
+        err.signed = guarded.signed
+        throw err
+      }
     },
   }
 }
@@ -421,7 +431,7 @@ export async function payX402Once({
   let first
   const fetchedAtMs = now()
   try {
-    first = await fetchImpl(url, { ...reqInit(), signal: AbortSignal.timeout(30_000) })
+    first = await fetchImpl(url, { ...reqInit(), redirect: 'manual', signal: AbortSignal.timeout(30_000) })
   } catch (e) {
     return { ...base, verdict: 'FAIL', blame: 'unknown', detail: `unpaid request failed: ${redactSecrets(e?.message || e)}` }
   }
@@ -457,14 +467,24 @@ export async function payX402Once({
       deadlineMs: fetchedAtMs + v.requirement.maxTimeoutSeconds * 1000 - QUOTE_SAFETY_MARGIN_MS,
     })
   } catch (e) {
-    return { ...base, http_status: 402, amount_usd: amountUsd, verdict: 'FAIL', blame: 'us', detail: `building signed payload failed (not sent): ${redactSecrets(e?.message || e).slice(0, 200)}` }
+    const msg = redactSecrets(e?.message || e).slice(0, 200)
+    if (e?.signed) {
+      // Signed, then the library's post-sign simulate failed: the RPC may hold
+      // a submittable authorization. Not retried; needs an on-chain check.
+      return { ...base, paid_attempted: true, http_status: 402, amount_usd: amountUsd, payer: signer.address, verdict: 'OUTCOME_UNKNOWN', blame: 'unknown', detail: `failed after signing (signed auth reached the RPC, not sent to router): ${msg}; not retried; check chain by payer` }
+    }
+    return { ...base, http_status: 402, amount_usd: amountUsd, verdict: 'FAIL', blame: 'us', detail: `building signed payload failed before signing: ${msg}` }
   }
+  // From here a signature exists and the RPC has seen it during the library's
+  // post-sign simulate, so a stop is OUTCOME_UNKNOWN, never "not paid".
+  const signedNotSent = (why) => ({
+    ...base, paid_attempted: true, http_status: 402, amount_usd: amountUsd, payer: signer.address,
+    verdict: 'OUTCOME_UNKNOWN', blame: 'unknown', detail: `${why}; not sent to router, but the signed auth reached the RPC; check chain by payer`,
+  })
   const check = verifySignedTransaction(xdrB64, { signer: signer.address, payTo: v.requirement.payTo, amountUnits: v.amountUnits })
-  if (!check.ok) {
-    return { ...base, http_status: 402, amount_usd: amountUsd, verdict: 'FAIL', blame: 'us', detail: `signed payload failed self-check, not sent: ${check.reason}` }
-  }
+  if (!check.ok) return signedNotSent(`signed payload failed self-check: ${check.reason}`)
   if (now() > fetchedAtMs + v.requirement.maxTimeoutSeconds * 1000 - QUOTE_SAFETY_MARGIN_MS) {
-    return { ...base, http_status: 402, amount_usd: amountUsd, verdict: 'FAIL', blame: 'us', detail: 'quote expired while signing, not sent' }
+    return signedNotSent('quote expired while signing')
   }
   const header = encodePaymentHeader({
     x402Version: 2,
@@ -479,7 +499,9 @@ export async function payX402Once({
   try {
     const init = reqInit()
     init.headers['payment-signature'] = header
-    res = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+    // redirect: 'manual' so the payment header can never be forwarded to
+    // another host by a 307/308.
+    res = await fetchImpl(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) })
   } catch (e) {
     return {
       ...base, paid_attempted: true, amount_usd: amountUsd, payer: signer.address, latency_ms: now() - t0,
@@ -512,6 +534,9 @@ export async function payX402Once({
     if (!txHash) return { ...common, verdict: 'PASS_WEAK', blame: 'none', detail: '200 but no settlement tx in headers (manual check)' }
     if (out.json && okCheck(unwrapRouterBody(out.json))) return { ...common, verdict: 'PASS', blame: 'none', detail: 'x402 paid, settled, valid upstream body' }
     return { ...common, verdict: 'PASS_WEAK', blame: 'none', detail: `x402 paid and settled, body shape unexpected (manual check); ${describeShape(out.json)}` }
+  }
+  if (res.status >= 300 && res.status < 400) {
+    return { ...common, verdict: 'OUTCOME_UNKNOWN', blame: 'us', detail: `router answered the paid request with redirect ${res.status} (not followed); not retried; check the ledger by payer` }
   }
   if (res.status === 402) return { ...common, verdict: 'FAIL', blame: 'us', detail: `router rejected payment (402, not settled): ${snippet}` }
   if (res.status >= 500) return { ...common, verdict: 'FAIL', blame: res.status === 502 ? 'merchant' : 'us', detail: `${res.status} (router does not settle on merchant failure): ${snippet}` }
