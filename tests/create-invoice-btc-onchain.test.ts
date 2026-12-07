@@ -806,10 +806,10 @@ describe('reuse path honours the on-chain BTC switch (BTC@9000 in NATIVE_SOURCES
 describe('PR-3 Beta constants: present, but the live band stays test_only until BTC_ONCHAIN_LIMITS is exactly "beta"', () => {
   const BETA = (extra: Record<string, string> = {}) => makeEnv({ BTC_ONCHAIN_LIMITS: 'beta', ...extra })
 
-  it('constants match rozo-intents-api #1117 (BETA-BTC-MIN 10, BETA-ORDER-CAP 1,200); test_only constants unchanged', () => {
-    expect([BTC_ONCHAIN_BETA_MIN_USD, BTC_ONCHAIN_BETA_MAX_USD]).toEqual([10, 1200])
+  it('beta constants: min 10, max 3,500 (raised from 1,200 on 2026-12-07); test_only constants unchanged', () => {
+    expect([BTC_ONCHAIN_BETA_MIN_USD, BTC_ONCHAIN_BETA_MAX_USD]).toEqual([10, 3500])
     expect([BTC_ONCHAIN_MIN_USD, BTC_ONCHAIN_MAX_USD]).toEqual([0.5, 1])
-    expect(NATIVE_SOURCE_DEFS['9000'].maxUsd).toBe(1200)
+    expect(NATIVE_SOURCE_DEFS['9000'].maxUsd).toBe(3500)
   })
 
   it('mode parse is fail closed: only the exact string "beta" selects beta', () => {
@@ -824,16 +824,17 @@ describe('PR-3 Beta constants: present, but the live band stays test_only until 
     expect(btcOnchainMinUsd('beta')).toBe(10)
     expect(btcOnchainMaxUsd(undefined)).toBe(1)
     expect(btcOnchainMaxUsd('1200')).toBe(1)
-    expect(btcOnchainMaxUsd(undefined, 'beta')).toBe(1200)
+    expect(btcOnchainMaxUsd(undefined, 'beta')).toBe(3500)
     expect(btcOnchainMaxUsd('500', 'beta')).toBe(500)
-    for (const raw of ['5000', '1200', '0', '-1', 'abc']) expect(btcOnchainMaxUsd(raw, 'beta')).toBe(1200)
+    expect(btcOnchainMaxUsd('1200', 'beta')).toBe(1200)
+    for (const raw of ['5000', '3500', '0', '-1', 'abc']) expect(btcOnchainMaxUsd(raw, 'beta')).toBe(3500)
     // The def ceiling alone never decides the cap: the create path takes min(nativeCap, btcOnchainMaxUsd).
     expect(Math.min(nativeMaxUsdFor('9000', undefined), btcOnchainMaxUsd(undefined))).toBe(1)
     expect(Math.min(nativeMaxUsdFor('9000', '5000'), btcOnchainMaxUsd(undefined))).toBe(1)
   })
 
   it('confirmation tiers (BETA-BTC-FRONT-CONF): <=100: 1, <600: 2, else 3; unreadable: 3; test_only always 1', () => {
-    expect([0, 10, 100, 100.000001, 599.99, 600, 1200].map((v) => btcOnchainRequiredConfirmations('beta', v))).toEqual([1, 1, 1, 2, 2, 3, 3])
+    expect([0, 10, 100, 100.000001, 599.99, 600, 1200, 3500].map((v) => btcOnchainRequiredConfirmations('beta', v))).toEqual([1, 1, 1, 2, 2, 3, 3, 3])
     expect(btcOnchainRequiredConfirmations('beta', Number.NaN)).toBe(3)
     expect(btcOnchainRequiredConfirmations('beta', -1)).toBe(3)
     expect([0.5, 1, 600, 1200].map((v) => btcOnchainRequiredConfirmations('test_only', v))).toEqual([1, 1, 1, 1])
@@ -863,9 +864,10 @@ describe('PR-3 Beta constants: present, but the live band stays test_only until 
     expect(createCalls).toBe(0)
   })
 
-  it('beta mode: $9.99 refused (min $10), $10 and $1,200 pass, $1,200.01 refused, var lowers only, NATIVE_MAX_USD cannot raise', async () => {
+  it('beta mode: $9.99 refused (min $10), $10, $1,200 and $3,500 pass, $3,500.01 refused, var lowers only, NATIVE_MAX_USD cannot raise', async () => {
     for (const [amount, ok, msg] of [
-      ['9.99', false, 'at least $10 per invoice'], ['10.00', true, ''], ['1200.00', true, ''], ['1200.01', false, '$1200 per invoice'],
+      ['9.99', false, 'at least $10 per invoice'], ['10.00', true, ''], ['1200.00', true, ''], ['1200.01', true, ''],
+      ['3500.00', true, ''], ['3500.01', false, '$3500 per invoice'],
     ] as const) {
       createCalls = 0
       quoteAmount = amount
@@ -879,11 +881,11 @@ describe('PR-3 Beta constants: present, but the live band stays test_only until 
     const lowered = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: BTC }, { env: BETA({ BTC_ONCHAIN_MAX_USD: '500' }), query: '?beta=btc' })
     expect(lowered.status).toBe(400)
     expect(lowered.json.message).toContain('$500 per invoice')
-    quoteAmount = '1500.00'
+    quoteAmount = '4000.00'
     for (const extra of [{ BTC_ONCHAIN_MAX_USD: '5000' }, { NATIVE_MAX_USD: '5000' }]) {
       const r = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: BTC }, { env: BETA(extra), query: '?beta=btc' })
       expect(r.status).toBe(400)
-      expect(r.json.message).toContain('$1200 per invoice')
+      expect(r.json.message).toContain('$3500 per invoice')
     }
     expect(createCalls).toBe(0)
   })
@@ -903,7 +905,7 @@ describe('PR-3 Beta constants: present, but the live band stays test_only until 
     })
     expect(live.json.nativeMinUsd['9000']).toEqual({ BTC: 0.5 })
     const beta = await post(handleQuoteInvoice as any, { payment_id: SESSION_ID }, { env: BETA(), query: '?beta=btc' })
-    expect(beta.json.sourceMeta['BTC@9000']).toMatchObject({ required_confirmations: 3, min_usd: 10, max_usd: 1200 })
+    expect(beta.json.sourceMeta['BTC@9000']).toMatchObject({ required_confirmations: 3, min_usd: 10, max_usd: 3500 })
     expect(beta.json.sourceMeta['BTC@9000'].confirmation_tiers.map((t: any) => t.confirmations)).toEqual([1, 2, 3])
     expect(beta.json.nativeMinUsd['9000']).toEqual({ BTC: 10 })
     // ZEC meta is untouched by the BTC mode.

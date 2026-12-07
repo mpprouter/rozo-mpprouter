@@ -2346,7 +2346,7 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
     return payer.ok ? payer.address : 'not-a-paying-wallet'
   }
   // Shielded ZEC orders have their own cap (ZEC_SHIELDED_MAX_USD, default
-  // $1,200 = intents ZEC_SHIELD_CAPS.max_order_usd), checked right before a
+  // $3,500 = intents ZEC_SHIELD_CAPS.max_order_usd), checked right before a
   // FRESH shielded create (shieldedCapBlock below) so that an existing order
   // of the other mode is still reported as a mode mismatch first. The
   // transparent custody cap (ZEC_MAX_USD) is untouched. rozo-intents-api stays
@@ -2364,7 +2364,7 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
       : null
   // On-chain BTC band per invoice, code constants by limits mode
   // (BTC_ONCHAIN_LIMITS: test_only $0.50 to $1.00 unless exactly "beta",
-  // then $10 to $1,200); BTC_ONCHAIN_MAX_USD may only lower the cap. Checked
+  // then $10 to $3,500); BTC_ONCHAIN_MAX_USD may only lower the cap. Checked
   // on callerPays (fee included), never on a client-sent amount.
   // rozo-intents-api (BTC_CUSTODY_MODE) stays the final gate.
   const btcMode = parseBtcOnchainLimits(env.BTC_ONCHAIN_LIMITS)

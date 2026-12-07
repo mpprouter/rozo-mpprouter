@@ -263,7 +263,7 @@ INTENTS_WARMUP = "on"
 # own fail-closed switch (merchant_native_tokens ZEC@9133 enabled).
 # BTC@9000 = on-chain Bitcoin (Beta, founder 2026-11-18 / T4 2026-11-19),
 # opened only with ?beta=btc; rozo-intents-api BTC_CUSTODY_MODE=beta plus an
-# app allowlist. BTC_ONCHAIN_LIMITS = "beta": per invoice $10 to $1,200 gross
+# app allowlist. BTC_ONCHAIN_LIMITS = "beta": per invoice $10 to $3,500 gross ($1,200 before 2026-12-07)
 # (BETA-BTC-MIN / BETA-ORDER-CAP, code constants in native-sources.ts; optional
 # BTC_ONCHAIN_MAX_USD may only lower the cap). Unset = test_only band $0.50 to
 # $1.00. Rollback: remove BTC_ONCHAIN_LIMITS and redeploy.

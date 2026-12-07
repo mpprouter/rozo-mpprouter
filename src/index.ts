@@ -419,11 +419,11 @@ export interface Env extends GiftEnv {
   /** Expected rail for new ZEC orders: 'near' (default) | 'custody'. */
   ZEC_RAIL?: string
   NATIVE_MAX_USD?: string
-  /** Per-invoice cap in USD for a shielded ZEC order (default 1200 = intents ZEC_SHIELD_CAPS.max_order_usd, founder 2026-11-02). */
+  /** Per-invoice cap in USD for a shielded ZEC order (default 3500 = intents ZEC_SHIELD_CAPS.max_order_usd; 1200 before 2026-12-07). */
   ZEC_SHIELDED_MAX_USD?: string
-  /** On-chain BTC (BTC@9000, Beta) per-invoice cap in USD. May only LOWER the code ceiling for the limits mode ($1 test_only, $1,200 beta; native-sources.ts btcOnchainMaxUsd). */
+  /** On-chain BTC (BTC@9000, Beta) per-invoice cap in USD. May only LOWER the code ceiling for the limits mode ($1 test_only, $3,500 beta; native-sources.ts btcOnchainMaxUsd). */
   BTC_ONCHAIN_MAX_USD?: string
-  /** On-chain BTC limits mode: exactly "beta" = $10 to $1,200 per invoice; unset or anything else = test_only $0.50 to $1 (native-sources.ts parseBtcOnchainLimits). */
+  /** On-chain BTC limits mode: exactly "beta" = $10 to $3,500 per invoice; unset or anything else = test_only $0.50 to $1 (native-sources.ts parseBtcOnchainLimits). */
   BTC_ONCHAIN_LIMITS?: string
   // "true" lets create-invoice rotate an unpaid Lightning order out to another
   // source via /checkout. Flip only after rozo-intents-api #672 and #674 are

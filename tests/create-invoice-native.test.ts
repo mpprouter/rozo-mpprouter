@@ -215,7 +215,7 @@ describe('create-invoice with a native source', () => {
     expect(nativeMaxUsdFor('137', '100')).toBe(100)
     expect(nativeMaxUsdFor('9133', undefined, 'near')).toBe(ZEC_MAX_USD)
     expect(nativeMaxUsdFor('9133', undefined, 'custody')).toBe(ZEC_MAX_USD)
-    expect(nativeMaxUsdFor('9000', undefined)).toBe(Math.min(1200, ORDER_CAP_USD))
+    expect(nativeMaxUsdFor('9000', undefined)).toBe(Math.min(3500, ORDER_CAP_USD))
     const cap = ORDER_CAP_USD
     expect(nativeMaxUsdBySource(parseNativeSources('ETH@8453,ETH@1,BNB@56,SOL@900,ETH@42161,POL@137'), undefined)).toEqual({
       '8453': { ETH: cap }, '1': { ETH: cap }, '56': { BNB: cap }, '900': { SOL: cap },
@@ -224,7 +224,7 @@ describe('create-invoice with a native source', () => {
     expect(nativeMaxUsdBySource(new Set(['ZEC@9133', 'BTC@9000']), undefined, 'custody')).toEqual({
       '9133': { ZEC: ZEC_MAX_USD }, '9000': { BTC: 1 },
     })
-    expect(nativeMaxUsdBySource(new Set(['BTC@9000']), undefined, 'near', undefined, 'beta')).toEqual({ '9000': { BTC: Math.min(1200, cap) } })
+    expect(nativeMaxUsdBySource(new Set(['BTC@9000']), undefined, 'near', undefined, 'beta')).toEqual({ '9000': { BTC: Math.min(3500, cap) } })
   })
 
   it('quote-invoice reports nativeMaxUsd per open coin', async () => {
