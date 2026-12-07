@@ -27,6 +27,13 @@ custom_domain = true
 pattern = "coupon.rozo.ai"
 custom_domain = true
 
+# mpprouter.rozo.ai (2026-12-07): vanity hostname only. src/index.ts answers
+# every request to it with a 301 to www.mpprouter.dev (same path and query)
+# before any other work; see src/utils/brand.ts.
+[[routes]]
+pattern = "mpprouter.rozo.ai"
+custom_domain = true
+
 # Router-hosted paywalls (2026-09-12): `<provider-id>-pay.mpprouter.dev`.
 # One label under the zone so Universal SSL's `*.mpprouter.dev` certificate
 # covers it (a `<id>.pay.` form needs a paid Advanced Certificate). A zone

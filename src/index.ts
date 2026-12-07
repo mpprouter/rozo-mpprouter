@@ -150,6 +150,7 @@ import { handleChatCompletions, handleModels } from './routes/chat-completions'
 import { handleUsageActivity, handleUsageLogs } from './routes/usage-dashboard'
 import { handleMeLedger, handleMeSessions, handleMeUsage } from './routes/me'
 import { handleUsageDashboard } from './routes/usage-dashboard-ui'
+import { vanityHostRedirect } from './utils/brand'
 
 export interface Env extends GiftEnv {
   MPP_STORE: KVNamespace
@@ -810,6 +811,9 @@ export interface Env extends GiftEnv {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // mpprouter.rozo.ai only redirects to www.mpprouter.dev; nothing else runs.
+    const vanity = vanityHostRedirect(request)
+    if (vanity) return vanity
     if (request.method === 'OPTIONS') return handlePreflight(request)
     stellarRpcUrl(env) // Registers the key for scrubbing before any code can log it.
     const response = await scrubErrorResponse(await route(request, env, ctx))
