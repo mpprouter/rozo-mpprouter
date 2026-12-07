@@ -61,10 +61,14 @@ for (let i = 0; i < listed.length; i += 100) {
       continue
     }
     statements.push(
-      'INSERT INTO order_ledger_stats (order_id, created_at, service_id, amount_micros, payer_digest, refunded, settled, upstream_ok) VALUES (' +
-        [sqlStr(row.order_id), row.created_at, sqlStr(row.service_id), row.amount_micros, sqlStr(row.payer_digest), row.refunded, row.settled, row.upstream_ok].join(', ') +
+      // Needs migrations-metrics/0006. protocol is copied from the KV row as
+      // recorded (NULL for legacy rows, never inferred); the first non-null
+      // value wins, matching UPSERT_ORDER_STATS_WITH_PROTOCOL_SQL.
+      'INSERT INTO order_ledger_stats (order_id, created_at, service_id, amount_micros, payer_digest, refunded, settled, upstream_ok, protocol) VALUES (' +
+        [sqlStr(row.order_id), row.created_at, sqlStr(row.service_id), row.amount_micros, sqlStr(row.payer_digest), row.refunded, row.settled, row.upstream_ok, sqlStr(row.protocol)].join(', ') +
         ') ON CONFLICT(order_id) DO UPDATE SET refunded = MAX(order_ledger_stats.refunded, excluded.refunded), settled = MAX(order_ledger_stats.settled, excluded.settled), ' +
-        'upstream_ok = COALESCE(MIN(order_ledger_stats.upstream_ok, excluded.upstream_ok), excluded.upstream_ok);',
+        'upstream_ok = COALESCE(MIN(order_ledger_stats.upstream_ok, excluded.upstream_ok), excluded.upstream_ok), ' +
+        'protocol = COALESCE(order_ledger_stats.protocol, excluded.protocol);',
     )
   }
   process.stdout.write(`read ${Math.min(i + 100, listed.length)}/${listed.length}\r`)
