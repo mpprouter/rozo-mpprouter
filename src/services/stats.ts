@@ -32,6 +32,7 @@ import {
   type MetricsWindow,
 } from './route-metrics'
 import { listPublishedProviders } from './provider-registry'
+import { UNKNOWN_PROTOCOL } from './order-ledger'
 import type { Env } from '../index'
 
 const WINDOW_MS: Record<Exclude<MetricsWindow, 'all'>, number> = {
@@ -159,8 +160,25 @@ export interface StatsPayload {
     refund_rate: number | null
   }
   services: ServiceStats[]
+  /**
+   * Commerce in the window split by how the buyer paid, with the same
+   * definitions as `totals`. Orders written before 2026-12-07 carry no
+   * protocol and are grouped under `unknown`, never guessed. Null when the
+   * split could not be read (rollup unavailable or its protocol column not
+   * yet migrated); `totals` are unaffected.
+   */
+  by_protocol: ProtocolStats[] | null
   /** True when the commerce rollup could not be read; commerce figures are then absent, not zero. */
   truncated: boolean
+}
+
+export interface ProtocolStats {
+  /** x402 | mpp_charge | mpp_session | unknown */
+  protocol: string
+  calls: number
+  unsettled_calls: number
+  internal_calls: number
+  volume_usd: string
 }
 
 /** Integer micro-USDC -> decimal string, trailing zeros trimmed. */
@@ -190,6 +208,8 @@ interface Commerce {
   /** Hourly call counts per service, for the activity sparkline. */
   hourly: Map<string, { hour_start: number; n: number }[]>
   total_buyers: number
+  /** Null when the protocol split could not be read. */
+  by_protocol: ProtocolStats[] | null
   ok: boolean
 }
 
@@ -215,7 +235,14 @@ async function internalPayerDigests(env: Env): Promise<string[]> {
 }
 
 async function readCommerce(env: Env, cutoff: number, verifiedCutoff: number): Promise<Commerce> {
-  const empty: Commerce = { services: [], verified: new Map(), hourly: new Map(), total_buyers: 0, ok: false }
+  const empty: Commerce = {
+    services: [],
+    verified: new Map(),
+    hourly: new Map(),
+    total_buyers: 0,
+    by_protocol: null,
+    ok: false,
+  }
   const db = env.ROUTE_METRICS_DB
   if (!db) return empty
   try {
@@ -273,7 +300,34 @@ async function readCommerce(env: Env, cutoff: number, verifiedCutoff: number): P
         verifiedAt.set(String(r.service_id), Number(r.last_verified_at))
       }
     }
+    // Separate from the batch above so a missing protocol column (Worker
+    // deployed before migrations-metrics/0006) only nulls this split.
+    let byProtocol: ProtocolStats[] | null = null
+    try {
+      const res = await db
+        .prepare(
+          `SELECT COALESCE(protocol, '${UNKNOWN_PROTOCOL}') AS protocol,
+                  SUM(CASE WHEN ${counted} THEN 1 ELSE 0 END) AS calls,
+                  SUM(CASE WHEN settled = 0 AND NOT ${isInternal} THEN 1 ELSE 0 END) AS unsettled,
+                  SUM(CASE WHEN ${isInternal} THEN 1 ELSE 0 END) AS internal,
+                  COALESCE(SUM(CASE WHEN ${counted} THEN amount_micros ELSE 0 END), 0) AS volume_micros
+             FROM order_ledger_stats WHERE created_at >= ?
+            GROUP BY COALESCE(protocol, '${UNKNOWN_PROTOCOL}') ORDER BY protocol`,
+        )
+        .bind(...internal, ...internal, ...internal, ...internal, cutoff)
+        .all()
+      byProtocol = ((res.results ?? []) as any[]).map((r) => ({
+        protocol: String(r.protocol),
+        calls: Number(r.calls ?? 0),
+        unsettled_calls: Number(r.unsettled ?? 0),
+        internal_calls: Number(r.internal ?? 0),
+        volume_usd: microsToUsd(Number(r.volume_micros ?? 0)),
+      }))
+    } catch (err: any) {
+      console.error(`[stats] protocol split read failed: ${err.message}`)
+    }
     return {
+      by_protocol: byProtocol,
       verified: verifiedAt,
       services: ((perService.results ?? []) as any[]).map((r) => ({
         service_id: String(r.service_id),
@@ -455,6 +509,7 @@ export async function getStats(env: Env, window: MetricsWindow): Promise<StatsPa
       })(),
     },
     services,
+    by_protocol: commerce.by_protocol,
     truncated,
   }
 }

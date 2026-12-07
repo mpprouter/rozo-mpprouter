@@ -54,6 +54,7 @@ an error.
       "order_id": "ord_mf3k29b_7x2q9a1c",
       "ts": "2026-08-14T13:09:41.220Z",
       "service": "firecrawl_scrape",
+      "protocol": "x402",
       "payer": "GATR4H...3TQL",
       "amount_usd": "0.002",
       "settlement_tx": "9f2c…64 hex…a1",
@@ -73,6 +74,7 @@ With `?tx=`, the payload is `{ "ok": true, "entry": { … same row … } }`.
 | `order_id` | Stable id of this settlement record. |
 | `ts` | When the call settled (ISO 8601, UTC). |
 | `service` | Service slug — the same `id` used in `GET /v1/services/catalog`. |
+| `protocol` | How the buyer paid: `x402` (stellar.x402), `mpp_charge` (MPP charge, one Stellar payment per call) or `mpp_session` (MPP session, paid through a Stellar payment channel). `unknown` on rows written before 2026-12-07, which never recorded it; those rows are not backfilled or guessed. |
 | `payer` | Stellar `G…` address that paid, or `null` when the payment dialect did not expose it (see limitations). |
 | `amount_usd` | Amount quoted for and charged for this call, in USD, as a decimal string. Router quotes are fixed at 402 time, so quoted and charged are the same number; if that ever diverges this field splits rather than silently changing meaning. |
 | `settlement_tx` | Stellar transaction hash of the settlement, or `null` when settlement produced no hash. |
@@ -81,6 +83,11 @@ With `?tx=`, the payload is `{ "ok": true, "entry": { … same row … } }`.
 | `internal` | Whether this row is our own probe/test traffic. See below. |
 
 `next_cursor` is `null` on the last page.
+
+A list response also carries `by_protocol`, the row count per `protocol` on
+that page only (for example `{ "x402": 20, "mpp_charge": 3, "unknown": 2 }`).
+Window-wide totals by protocol are in `GET /v1/stats` under `by_protocol`,
+with legacy rows grouped as `unknown`.
 
 ## What is deliberately not exposed
 

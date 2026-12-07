@@ -115,6 +115,7 @@ export async function settleAndRecordX402(p: SettleAndRecordParams): Promise<Ste
     order_id: newOrderId(),
     ts: new Date(startedAt).toISOString(),
     route_id: p.routeId,
+    protocol: 'x402',
     payer: p.payer,
     amount_usd: p.amountUsd,
     ...(p.upstreamCurrency ? { upstream_currency: p.upstreamCurrency } : {}),

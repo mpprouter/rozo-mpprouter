@@ -37,10 +37,39 @@ import { serviceIdFromRouteId } from './route-metrics'
  */
 export type RefundStatus = 'none' | 'pending' | 'refunded' | 'unknown'
 
+/**
+ * How the buyer paid for the call. Set once, when the row is first written,
+ * and carried through every later rewrite of the same row.
+ *
+ * `x402`        stellar.x402 (services/x402-settlement.ts).
+ * `mpp_charge`  MPP charge intent: one Stellar payment per call
+ *               (authKind `stellar.charge`).
+ * `mpp_session` MPP session intent, paid through a Stellar payment channel
+ *               voucher or channel close (authKind `stellar.channel`).
+ *
+ * Rows written before 2026-12-07 have no value. They are never backfilled:
+ * readers report them as `unknown` rather than guessing.
+ */
+export type PaymentProtocol = 'x402' | 'mpp_charge' | 'mpp_session'
+
+/** What readers show for a row with no recorded protocol. */
+export const UNKNOWN_PROTOCOL = 'unknown'
+
+/**
+ * Protocol of an order written by the MPP branch of the proxy. Only
+ * `stellar.channel` is the session intent; `stellar.charge` (and the
+ * unauthenticated 402 leg, which never writes a row) is charge.
+ */
+export function mppProtocolForAuthKind(authKind: string): PaymentProtocol {
+  return authKind === 'stellar.channel' ? 'mpp_session' : 'mpp_charge'
+}
+
 export interface OrderLedgerEntry {
   order_id: string
   ts: string
   route_id: string
+  /** Absent on rows written before 2026-12-07; see PaymentProtocol. */
+  protocol?: PaymentProtocol
   /** Stellar G... address, or null when not extractable (see settlement_ref note). */
   payer: string | null
   /** The merchant's quote in its own token, taken as USD 1:1. See upstream_currency. */
@@ -124,6 +153,8 @@ export interface OrderStatsRow {
    * /v1/stats uses it, on internal rows only, for `last_verified_at`.
    */
   upstream_ok: number
+  /** The entry's protocol, or null for a row that never recorded one. */
+  protocol: PaymentProtocol | null
 }
 
 /** Null when the entry's timestamp is unusable; such rows were never countable. */
@@ -141,6 +172,7 @@ export async function orderStatsRow(entry: OrderLedgerEntry): Promise<OrderStats
     refunded: entry.refund_status === 'refunded' ? 1 : 0,
     settled: isSettledEntry(entry) ? 1 : 0,
     upstream_ok: isUpstreamOkEntry(entry) ? 1 : 0,
+    protocol: entry.protocol ?? null,
   }
 }
 
@@ -173,6 +205,23 @@ export const UPSERT_ORDER_STATS_SQL =
   'refunded = MAX(order_ledger_stats.refunded, excluded.refunded), settled = MAX(order_ledger_stats.settled, excluded.settled), ' +
   'upstream_ok = COALESCE(MIN(order_ledger_stats.upstream_ok, excluded.upstream_ok), excluded.upstream_ok)'
 
+// Same upsert plus `protocol` (migrations-metrics/0006). The first non-null
+// protocol wins and is never overwritten, and a write that carries no
+// protocol (a legacy KV row re-upserted on a refund update) leaves the
+// stored value alone.
+export const UPSERT_ORDER_STATS_WITH_PROTOCOL_SQL =
+  'INSERT INTO order_ledger_stats (order_id, created_at, service_id, amount_micros, payer_digest, refunded, settled, upstream_ok, protocol) ' +
+  'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_id) DO UPDATE SET ' +
+  'refunded = MAX(order_ledger_stats.refunded, excluded.refunded), settled = MAX(order_ledger_stats.settled, excluded.settled), ' +
+  'upstream_ok = COALESCE(MIN(order_ledger_stats.upstream_ok, excluded.upstream_ok), excluded.upstream_ok), ' +
+  'protocol = COALESCE(order_ledger_stats.protocol, excluded.protocol)'
+
+/** D1 rejects the protocol upsert this way until migrations-metrics/0006 is applied. */
+function isMissingProtocolColumn(err: unknown): boolean {
+  const msg = String((err as any)?.message ?? err)
+  return /protocol/i.test(msg) && /(no such column|no column named|has no column)/i.test(msg)
+}
+
 /**
  * Mirror one order into the D1 stats rollup. Best-effort and logged, like the
  * KV write: stats must never fail a call the agent already paid for.
@@ -183,10 +232,20 @@ export async function recordOrderStats(env: Env, entry: OrderLedgerEntry): Promi
   try {
     const r = await orderStatsRow(entry)
     if (!r) return
-    await db
-      .prepare(UPSERT_ORDER_STATS_SQL)
-      .bind(r.order_id, r.created_at, r.service_id, r.amount_micros, r.payer_digest, r.refunded, r.settled, r.upstream_ok)
-      .run()
+    try {
+      await db
+        .prepare(UPSERT_ORDER_STATS_WITH_PROTOCOL_SQL)
+        .bind(r.order_id, r.created_at, r.service_id, r.amount_micros, r.payer_digest, r.refunded, r.settled, r.upstream_ok, r.protocol)
+        .run()
+    } catch (err) {
+      // Worker deployed before the column exists: keep the commerce counts
+      // flowing without the protocol rather than dropping the whole row.
+      if (!isMissingProtocolColumn(err)) throw err
+      await db
+        .prepare(UPSERT_ORDER_STATS_SQL)
+        .bind(r.order_id, r.created_at, r.service_id, r.amount_micros, r.payer_digest, r.refunded, r.settled, r.upstream_ok)
+        .run()
+    }
   } catch (err: any) {
     console.error(`[order-ledger] stats rollup write failed for ${entry.order_id}: ${err.message}`)
   }

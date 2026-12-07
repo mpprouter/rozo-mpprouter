@@ -260,6 +260,51 @@ describe('settleAndRecordX402', () => {
   })
 })
 
+describe('ledger protocol', () => {
+  it('records x402 on the first write, the final write and the open marker', async () => {
+    const { env, store } = fakeEnv()
+    const { ctx } = fakeCtx()
+    let first: OrderLedgerEntry[] = []
+    let marker: any
+    await settleAndRecordX402({
+      ...baseParams, env, ctx,
+      settle: async () => {
+        first = rows(store)
+        marker = JSON.parse([...store].find(([k]) => k.startsWith('x402_settle_open:'))![1])
+        return settled('abc')
+      },
+    })
+    expect(first[0].protocol).toBe('x402')
+    expect(marker.entry.protocol).toBe('x402')
+    expect(rows(store)[0]).toMatchObject({ protocol: 'x402', settlement_status: 'settled' })
+  })
+
+  it('keeps x402 when the resolver closes an open row', async () => {
+    const { env, store } = fakeEnv()
+    const { ctx } = fakeCtx()
+    await settleAndRecordX402({
+      ...baseParams, env, ctx,
+      settle: async () => ({ success: false, outcome: 'unknown', attemptedTxs: ['h1'], causes: [] }),
+    })
+    await resolveOpenX402Settlements(env, { getStatus: async () => 'SUCCESS', now: Date.now() + 70_000 })
+    expect(rows(store)[0]).toMatchObject({ protocol: 'x402', settlement_status: 'settled', settlement_ref: 'h1' })
+  })
+
+  it('does not invent a protocol for a marker written before the field existed', async () => {
+    const { env, store } = fakeEnv()
+    const legacy: OrderLedgerEntry = {
+      order_id: 'ord_legacy', ts: new Date().toISOString(), route_id: 'deepseek_chat', payer: 'GPAYER',
+      amount_usd: '0.035', settlement_ref: null, settlement_status: 'unknown', settlement_attempt_txs: ['h1'],
+      request_path: '/chat', upstream_status: 200, latency_ms: 10, refund_status: 'none',
+    }
+    store.set('x402_settle_open:ord_legacy', JSON.stringify({ entry: legacy, created_at: Date.now() - 70_000 }))
+    await resolveOpenX402Settlements(env, { getStatus: async () => 'SUCCESS', now: Date.now() })
+    const row = rows(store)[0]
+    expect(row.settlement_status).toBe('settled')
+    expect('protocol' in row).toBe(false)
+  })
+})
+
 describe('open marker writes', () => {
   it('spaces same-key writes so a second hash is not rate limited', async () => {
     const { env } = fakeEnv()
