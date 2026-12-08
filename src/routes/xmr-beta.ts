@@ -1,0 +1,922 @@
+/**
+ * XMR Beta: pay an OpenRouter Coinbase invoice with Monero through a
+ * third-party swap provider (Wagyu or ChangeNOW, auto-routed).
+ *
+ *   POST /v1/services/rozo-agent-api/xmr-beta/quote   read-only, creates nothing
+ *   POST /v1/services/rozo-agent-api/xmr-beta/order   at most ONE swap per link
+ *   GET  /v1/services/rozo-agent-api/xmr-beta/status?orderId=
+ *
+ * Design: ainative docs/design/20261122-xmr-payin-implementation.zh.md
+ * ("首版实施与交接定稿") and the contract xmr-beta-contract.md (v1).
+ *
+ * Money path, unchanged: the provider sends native USDC on Base or Arbitrum
+ * to the receive address of the ordinary Rozo order for this payment link
+ * (created or reused through create-invoice). Rozo credits that order only
+ * from confirmed on-chain USDC; the provider status shown here is display
+ * only. The only new money rule lives in webhook.ts: an XMR-tagged order is
+ * never settled while its confirmed receipt is below the invoice amount.
+ *
+ * Kill switch XMR_BETA_ENABLED (absent = off): quote and order answer 503;
+ * status keeps answering for orders already created. Nothing else changes.
+ */
+
+import type { Env } from '../index'
+import { normalizePayInvoiceBody } from './pay-invoice-admin'
+import { formatUsdcAtomic, resolveCheckoutPricing } from './checkout-web-pricing'
+import { checkCreateInvoiceGate, clientIp, type GateScope } from './create-invoice-gate'
+import { checkoutIntakePaused, checkoutIntakePausedResponse } from './checkout-control'
+import { handleCreateInvoice, resolveCoinbaseLinkExpiry } from './create-invoice'
+import { isTestPaymentId, TEST_MERCHANT_NAME, verifyTestPaymentId } from './native-sources'
+import { isOpenRouterQuote } from './openclaw-attribution'
+import { createQuoteReceipt } from './quote-receipt'
+import { fetchRozoPaymentById, loadRecord } from './webhook'
+import { OPENROUTER_APP_ID, readPaymentStatus } from './existing-order'
+import { baseLinkIdOf } from '../mpp/contract-variant'
+import { alertSinkConfigured, sendAlert } from '../utils/alert'
+import { redactForAlert } from '../utils/alert-redaction'
+import {
+  XMR_CHAINS,
+  XMR_MIN_LINK_LIFE_MS,
+  XMR_PROVIDER_FEE_BPS,
+  XMR_PROVIDERS,
+  XMR_QUOTE_VALID_MS,
+  centsToUsd,
+  centsToUsdcAtomic,
+  chooseRoute,
+  deviationExceeds,
+  exceedsRequoteTolerance,
+  feeLabelFor,
+  formatPriceE8,
+  formatUsdcDown2,
+  formatXmr,
+  grossCentsFor,
+  invoiceAmountToCents,
+  isMoneroMainnetAddress,
+  parseUsdAmountCents,
+  parseXmrAtomic,
+  xmrAtomicFor,
+  xmrLimits,
+  type ProviderQuote,
+  type XmrChainId,
+  type XmrProvider,
+} from './xmr-beta-pricing'
+import { createSwap, fetchKrakenXmrBidE8, quoteProvider, readSwap, type ProviderOrderView } from './xmr-beta-providers'
+import {
+  XMR_CLIENT_LABEL,
+  XMR_CREATING_STALE_MS,
+  XMR_LOCK_GRACE_MS,
+  XMR_MAX_ATTEMPTS,
+  attemptsInWindow,
+  latestAttempt,
+  patchAttempt,
+  readLinkRecord,
+  readOrderIndex,
+  readQuoteLog,
+  updateLinkRecord,
+  writeOrderIndex,
+  writeQuoteLog,
+  writeXmrTag,
+  xmrBetaEnabled,
+  type XmrAttempt,
+  type XmrQuoteLog,
+} from './xmr-beta-store'
+
+export const XMR_BETA_BASE_PATH = '/v1/services/rozo-agent-api/xmr-beta'
+export const XMR_BETA_QUOTE_PATH = `${XMR_BETA_BASE_PATH}/quote`
+export const XMR_BETA_ORDER_PATH = `${XMR_BETA_BASE_PATH}/order`
+export const XMR_BETA_STATUS_PATH = `${XMR_BETA_BASE_PATH}/status`
+
+const QUOTE_INVOICE_URL = 'https://agentapi.rozo.ai/quote-invoice'
+const UPSTREAM_TIMEOUT_MS = 8_000
+const CONTACT = 'hi@rozo.ai'
+/** A reused Rozo order must still have this much life when the swap starts. */
+export const XMR_MIN_ROZO_LIFE_MS = 45 * 60_000
+/** The deposit deadline shown ends this long before the Rozo order does. */
+const ROZO_EXPIRY_MARGIN_MS = 5 * 60_000
+const STATUS_CACHE_MS = 5_000
+
+// Provider limits (Wagyu, per egress IP): 60 quotes/min, 6 creates/min,
+// 5 open orders per 30 min. One XMR quote round sends 2 Wagyu quotes, so the
+// global budgets below stay well under them on average.
+export const XMR_QUOTE_GATE: GateScope = { prefix: 'xmrq', limits: { ipPerHour: 60, globalPerHour: 600 }, label: 'xmr-beta quote' }
+export const XMR_ORDER_GATE: GateScope = { prefix: 'xmro', limits: { ipPerHour: 6, globalPerHour: 60 }, label: 'xmr-beta order' }
+export const XMR_STATUS_GATE: GateScope = { prefix: 'xmrs', limits: { ipPerHour: 1_200, globalPerHour: 50_000 }, label: 'xmr-beta status' }
+
+const COINBASE_INVOICE_KEY = /^(pl_[A-Za-z0-9_-]+|paymentSession_[0-9a-fA-F-]{36})$/
+
+function json(status: number, payload: unknown, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...extraHeaders },
+  })
+}
+
+function fail(status: number, code: string, message: string, extra: Record<string, unknown> = {}): Response {
+  return json(status, { ok: false, code, message, ...extra })
+}
+
+const NO_ROUTE_MESSAGE = 'XMR Beta is temporarily unavailable for this amount.'
+
+function disabled(): Response {
+  return fail(503, 'XMR_BETA_DISABLED', 'XMR Beta is not available right now.')
+}
+
+async function gated(request: Request, env: Env, scope: GateScope): Promise<Response | null> {
+  const gate = await checkCreateInvoiceGate(request, env, scope)
+  if (gate.ok) return null
+  return fail(
+    gate.reason === 'global_circuit_open' ? 503 : 429,
+    'RATE_LIMITED',
+    'Too many requests. Please try again later.',
+    { retryAfterSeconds: gate.retryAfterSeconds },
+  )
+}
+
+function randomHex(bytes: number): string {
+  const b = new Uint8Array(bytes)
+  crypto.getRandomValues(b)
+  return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
+}
+
+async function alertOps(env: Env, text: string): Promise<void> {
+  try {
+    if (alertSinkConfigured(env)) await sendAlert(env, redactForAlert(`[MPP Router] XMR Beta: ${text}`))
+    else console.warn(`[xmr-beta] alert skipped (no alert channel): ${text}`)
+  } catch {
+    console.warn('[xmr-beta] alert failed')
+  }
+}
+
+// ── Payment link ─────────────────────────────────────────────────────────────
+
+interface ResolvedLink {
+  linkId: string
+  url: string
+  creditsCents: bigint
+  amount: string
+  merchant: string
+  test: boolean
+}
+
+/** The OpenRouter Coinbase link, its authoritative amount and enough life left. */
+async function resolveLink(env: Env, rawUrl: unknown): Promise<{ ok: true; link: ResolvedLink } | { ok: false; res: Response }> {
+  const bad = (status: number, code: string, message: string) => ({ ok: false as const, res: fail(status, code, message) })
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return bad(400, 'INVALID_LINK', 'Paste the OpenRouter payment link.')
+  const { normalized, error, provider_detected } = normalizePayInvoiceBody({ url: rawUrl })
+  if (!normalized || error) return bad(400, 'INVALID_LINK', 'Could not read the payment link.')
+  if (provider_detected === 'stripe_crypto') {
+    return bad(400, 'LINK_NOT_SUPPORTED', 'XMR Beta supports OpenRouter Coinbase payment links only.')
+  }
+  const paymentId = 'payment_id' in normalized ? String(normalized.payment_id) : null
+  if (paymentId !== null && isTestPaymentId(paymentId)) {
+    if (env.XMR_BETA_ALLOW_TEST_LINKS !== 'true') {
+      return bad(400, 'LINK_NOT_SUPPORTED', 'XMR Beta supports OpenRouter Coinbase payment links only.')
+    }
+    const cents = await verifyTestPaymentId(env.ROZO_TEST_LINK_SECRET, paymentId)
+    if (cents === null) return bad(400, 'INVALID_LINK', 'Invalid test payment id.')
+    return {
+      ok: true,
+      link: { linkId: paymentId, url: rawUrl.trim(), creditsCents: BigInt(cents), amount: (cents / 100).toFixed(2), merchant: TEST_MERCHANT_NAME, test: true },
+    }
+  }
+  let quote: any
+  try {
+    const qr = await fetch(QUOTE_INVOICE_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-admin-secret': env.PAYINVOICE_ADMIN_SECRET ?? '' },
+      body: JSON.stringify(normalized),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    })
+    if (!qr.ok) {
+      const detail = await qr.text().catch(() => '')
+      if (qr.status === 409 || qr.status === 410) {
+        const paid = /PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED|already fully used/i.test(detail)
+        return paid
+          ? bad(409, 'PAYMENT_ALREADY_PAID', 'This payment link has already been paid.')
+          : bad(410, 'INVALID_LINK', 'This payment link has already been used or has expired.')
+      }
+      if (qr.status >= 400 && qr.status < 500 && ![401, 403, 408, 429].includes(qr.status)) {
+        return bad(400, 'INVALID_LINK', 'This payment link cannot be read.')
+      }
+      return bad(502, 'QUOTE_FETCH_FAILED', 'Could not read the payment link right now. Try again shortly.')
+    }
+    quote = await qr.json()
+  } catch {
+    return bad(502, 'QUOTE_FETCH_FAILED', 'Could not read the payment link right now. Try again shortly.')
+  }
+  const linkId = typeof quote?.linkId === 'string' ? quote.linkId : ''
+  const merchant = typeof quote?.merchant === 'string' ? quote.merchant : ''
+  const amount = typeof quote?.invoice?.amount === 'string' ? quote.invoice.amount : ''
+  if (!COINBASE_INVOICE_KEY.test(linkId) || !merchant || !amount) {
+    return bad(502, 'QUOTE_FETCH_FAILED', 'Could not read the payment link right now. Try again shortly.')
+  }
+  if (!isOpenRouterQuote(merchant)) {
+    return bad(400, 'LINK_NOT_SUPPORTED', 'XMR Beta supports OpenRouter payment links only.')
+  }
+  const creditsCents = invoiceAmountToCents(amount)
+  if (creditsCents === null) return bad(400, 'LINK_NOT_SUPPORTED', 'This payment link amount is not supported.')
+  // The link must outlive deposit + swap + settlement. Unknown expiry fails closed.
+  const expiresAt = await resolveCoinbaseLinkExpiry(linkId)
+  const life = expiresAt ? Date.parse(expiresAt) - Date.now() : NaN
+  if (!Number.isFinite(life) || life < XMR_MIN_LINK_LIFE_MS) {
+    return bad(422, 'LINK_EXPIRING', 'This payment link expires too soon for an XMR payment. Create a new payment link on OpenRouter and try again.')
+  }
+  return { ok: true, link: { linkId, url: rawUrl.trim(), creditsCents, amount, merchant, test: false } }
+}
+
+// ── Quote ────────────────────────────────────────────────────────────────────
+
+export interface XmrQuote {
+  quoteId: string
+  creditsCents: bigint
+  grossCents: bigint
+  xmrAtomic: bigint
+  priceE8: bigint
+  requiredAtomic: bigint
+  chosen: ProviderQuote
+  feeLabel: 'provider_fee' | 'estimated_provider_fee'
+  quotedAt: number
+}
+
+type QuoteResult = { ok: true; quote: XmrQuote } | { ok: false; res: Response }
+
+/** One quote round: same XMR input to both providers on both chains, logged. */
+export async function computeQuote(env: Env, creditsCents: bigint, merchant: string, linkId: string | null): Promise<QuoteResult> {
+  const limits = xmrLimits(env)
+  const minUsd = centsToUsd(limits.minCreditsCents)
+  if (creditsCents < limits.minCreditsCents) {
+    return { ok: false, res: fail(422, 'AMOUNT_TOO_SMALL', `The minimum XMR Beta purchase is $${minUsd} of credits.`, { minUsd }) }
+  }
+  const grossCents = grossCentsFor(creditsCents)
+  if (grossCents > limits.maxGrossCents) {
+    return { ok: false, res: fail(422, 'AMOUNT_TOO_LARGE', 'This amount is too large for XMR Beta.', { minUsd }) }
+  }
+  const pricing = resolveCheckoutPricing(centsToUsdcAtomic(creditsCents), merchant, env.CHECKOUT_WEB_FEE_BPS)
+  const requiredAtomic = pricing.callerPaysAtomic
+  const quoteId = `xq_${randomHex(12)}`
+  const quotedAt = Date.now()
+  const noRoute = (outcome: string, extraLog: Partial<XmrQuoteLog> = {}) => ({
+    ok: false as const,
+    res: fail(503, 'NO_ROUTE', NO_ROUTE_MESSAGE),
+    outcome,
+    extraLog,
+  })
+
+  const priceE8 = await fetchKrakenXmrBidE8()
+  if (priceE8 === null) {
+    await writeQuoteLog(env, baseLog(quoteId, quotedAt, null, null, creditsCents, grossCents, requiredAtomic, linkId, [], null, 'reference_unavailable'))
+    return noRoute('reference_unavailable')
+  }
+  const xmrAtomic = xmrAtomicFor(grossCents, priceE8)
+  const combos = XMR_PROVIDERS.flatMap((p) => XMR_CHAINS.map((c) => [p, c] as const))
+  const quotes = await Promise.all(combos.map(([p, c]) => quoteProvider(env, p, xmrAtomic, c)))
+
+  // Cross-check the reference against the providers' own valuation (Wagyu
+  // states one). Without one, the best available estimate stands in (it is
+  // net of fees, so a > 5% gap also means no route). Fail closed.
+  const refValueCents = (xmrAtomic * priceE8) / 10n ** 18n
+  const valuations = quotes.map((q) => q.providerValuationCents).filter((v): v is bigint => v !== null && v > 0n)
+  const bestEst = quotes.reduce<bigint | null>((m, q) => (q.estUsdcAtomic !== null && (m === null || q.estUsdcAtomic > m) ? q.estUsdcAtomic : m), null)
+  const crossCheck = valuations.length ? valuations : bestEst !== null ? [bestEst / 10_000n] : []
+  let outcome = 'ok'
+  if (crossCheck.length === 0) outcome = 'all_providers_unavailable'
+  else if (crossCheck.some((v) => deviationExceeds(refValueCents, v))) outcome = 'reference_deviation'
+  const choice = outcome === 'ok' ? chooseRoute(quotes, requiredAtomic) : { chosen: null, eligible: [] }
+  if (outcome === 'ok' && !choice.chosen) outcome = 'no_eligible_quote'
+  await writeQuoteLog(env, baseLog(quoteId, quotedAt, priceE8, xmrAtomic, creditsCents, grossCents, requiredAtomic, linkId, quotes, choice.chosen, outcome))
+  if (outcome !== 'ok' || !choice.chosen) return noRoute(outcome)
+  return {
+    ok: true,
+    quote: {
+      quoteId,
+      creditsCents,
+      grossCents,
+      xmrAtomic,
+      priceE8,
+      requiredAtomic,
+      chosen: choice.chosen,
+      feeLabel: feeLabelFor(choice.chosen),
+      quotedAt,
+    },
+  }
+}
+
+function baseLog(
+  quoteId: string,
+  quotedAt: number,
+  priceE8: bigint | null,
+  xmrAtomic: bigint | null,
+  creditsCents: bigint,
+  grossCents: bigint,
+  requiredAtomic: bigint,
+  linkId: string | null,
+  quotes: readonly ProviderQuote[],
+  chosen: ProviderQuote | null,
+  outcome: string,
+): XmrQuoteLog {
+  return {
+    quoteId,
+    quotedAt: new Date(quotedAt).toISOString(),
+    referencePrice: priceE8 === null ? '' : formatPriceE8(priceE8, 8),
+    xmrAmount: xmrAtomic === null ? '' : formatXmr(xmrAtomic),
+    creditsCents: creditsCents.toString(),
+    grossCents: grossCents.toString(),
+    requiredAtomic: requiredAtomic.toString(),
+    linkId,
+    chosen: chosen && chosen.estUsdcAtomic !== null
+      ? { provider: chosen.provider, chainId: chosen.chainId, estimatedAtomic: chosen.estUsdcAtomic.toString() }
+      : null,
+    outcome,
+    providers: quotes.map((q) => ({
+      provider: q.provider,
+      chainId: q.chainId,
+      available: q.available,
+      estUsdc: q.estUsdcAtomic === null ? null : formatUsdcAtomic(q.estUsdcAtomic),
+      belowMinimum: q.belowMinimum,
+      minimum: q.minimum,
+      validUntil: q.validUntil,
+      providerValuationUsd: q.providerValuationCents === null ? null : centsToUsd(q.providerValuationCents),
+      fee: { explicitRate: q.explicitFeeRate, fields: q.feeFields, allIn: q.explicitFeeRate === null },
+      error: q.error,
+    })),
+  }
+}
+
+function quoteBody(q: XmrQuote): Record<string, unknown> {
+  return {
+    ok: true,
+    quoteId: q.quoteId,
+    credits: centsToUsd(q.creditsCents),
+    grossUsd: centsToUsd(q.grossCents),
+    providerFeeBps: XMR_PROVIDER_FEE_BPS,
+    feeLabel: q.feeLabel,
+    xmrAmount: formatXmr(q.xmrAtomic),
+    referencePrice: formatPriceE8(q.priceE8, 2),
+    provider: q.chosen.provider,
+    chainId: q.chosen.chainId,
+    tokenSymbol: 'USDC',
+    estimatedUsdc: formatUsdcDown2(q.chosen.estUsdcAtomic as bigint),
+    // callerPays is always whole cents (the service fee rounds up to a cent).
+    requiredUsdc: centsToUsd((q.requiredAtomic + 9_999n) / 10_000n),
+    providersSupported: [...XMR_PROVIDERS],
+    quotedAt: new Date(q.quotedAt).toISOString(),
+    validUntil: new Date(q.quotedAt + XMR_QUOTE_VALID_MS).toISOString(),
+  }
+}
+
+async function readBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const p = await request.json()
+    return p && typeof p === 'object' && !Array.isArray(p) ? (p as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+export async function handleXmrBetaQuote(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'POST') return json(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Use POST.' })
+  if (!xmrBetaEnabled(env)) return disabled()
+  const limited = await gated(request, env, XMR_QUOTE_GATE)
+  if (limited) return limited
+  const body = await readBody(request)
+  if (!body) return fail(400, 'INVALID_INPUT', 'Invalid JSON body.')
+  let creditsCents: bigint | null
+  let merchant = 'OpenRouter, Inc'
+  let linkId: string | null = null
+  if (body.url !== undefined && body.url !== null && body.url !== '') {
+    const link = await resolveLink(env, body.url)
+    if (!link.ok) return link.res
+    creditsCents = link.link.creditsCents
+    merchant = link.link.merchant
+    linkId = link.link.linkId
+  } else {
+    creditsCents = parseUsdAmountCents(body.amountUsd)
+    if (creditsCents === null) return fail(400, 'INVALID_INPUT', 'Enter an amount in USD, for example "50.00".')
+  }
+  const q = await computeQuote(env, creditsCents, merchant, linkId)
+  if (!q.ok) return q.res
+  return json(200, quoteBody(q.quote))
+}
+
+// ── Order ────────────────────────────────────────────────────────────────────
+
+function orderBody(a: XmrAttempt, reused: boolean): Record<string, unknown> {
+  return {
+    ok: true,
+    reused,
+    orderId: a.orderId,
+    rozoPaymentId: a.rozoPaymentId ?? null,
+    provider: a.provider,
+    depositAddress: a.depositAddress ?? null,
+    extraId: a.extraId ?? null,
+    xmrAmount: formatXmr(BigInt(a.xmrAtomic)),
+    estimatedUsdc: formatUsdcDown2(BigInt(a.estimatedAtomic)),
+    chainId: a.chainId,
+    tokenSymbol: 'USDC',
+    credits: centsToUsd(BigInt(a.creditsCents)),
+    grossUsd: centsToUsd(BigInt(a.grossCents)),
+    feeLabel: a.feeLabel,
+    providerFeeBps: XMR_PROVIDER_FEE_BPS,
+    expiresAt: a.expiresAt ?? null,
+  }
+}
+
+function inProgress(): Response {
+  return fail(409, 'ORDER_IN_PROGRESS', 'Your XMR order is being created. Wait a few seconds and try again.', { retryAfterSeconds: 5 })
+}
+
+function swapActive(a: XmrAttempt): Response {
+  return fail(409, 'XMR_SWAP_ACTIVE', 'An XMR payment is already in progress for this payment link. Check its status instead of paying again.', {
+    orderId: a.orderId,
+  })
+}
+
+/** Decision for an existing record, before anything new is created. */
+function existingDecision(a: XmrAttempt | null, now: number): Response | 'proceed' {
+  if (!a) return 'proceed'
+  if (a.state === 'creating' && now - a.claimedAt < XMR_CREATING_STALE_MS) return inProgress()
+  if (a.state === 'active') {
+    const live = a.expiresAt ? Date.parse(a.expiresAt) > now : false
+    if (live) return json(200, orderBody(a, true))
+    if (typeof a.lockUntil === 'number' && now < a.lockUntil) return swapActive(a)
+  }
+  return 'proceed'
+}
+
+interface RozoOrder {
+  rozoPaymentId: string
+  receiveAddress: string
+  expiresAt: string
+}
+
+/**
+ * Create or reuse the ordinary Rozo order for this link through the existing
+ * create-invoice path (same pricing, caps, funder tiers, reuse and rotation
+ * rules), pinned to native USDC on the chosen chain, then re-read it from
+ * intents: the re-read row is the authority for the receive address.
+ */
+async function ensureRozoOrder(
+  request: Request,
+  env: Env,
+  link: ResolvedLink,
+  chainId: XmrChainId,
+): Promise<{ ok: true; order: RozoOrder } | { ok: false; status: number; code: string; message: string }> {
+  const secret = env.PAYINVOICE_ADMIN_SECRET
+  if (!secret) return { ok: false, status: 500, code: 'SERVER_MISCONFIGURED', message: 'XMR Beta is not configured.' }
+  const pricing = resolveCheckoutPricing(centsToUsdcAtomic(link.creditsCents), link.merchant, env.CHECKOUT_WEB_FEE_BPS)
+  // A server-signed v3 receipt with the same default pricing create-invoice
+  // would compute itself (no channel, no client label).
+  const receipt = await createQuoteReceipt(link.linkId, link.amount, link.merchant, secret, undefined, {
+    original: formatUsdcAtomic(pricing.originalAtomic),
+    serviceFee: formatUsdcAtomic(pricing.serviceFeeAtomic),
+    callerPays: formatUsdcAtomic(pricing.callerPaysAtomic),
+    feeBps: pricing.feeBps,
+    pricingVersion: pricing.pricingVersion,
+    client: null,
+    channel: null,
+  })
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  const ip = clientIp(request)
+  if (ip !== 'unknown') headers['CF-Connecting-IP'] = ip
+  const ua = request.headers.get('user-agent')
+  if (ua) headers['user-agent'] = ua
+  const inner = new Request('https://xmr-beta.internal/v1/services/rozo-agent-api/create-invoice', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      url: link.url,
+      source: { chainId: String(chainId), tokenSymbol: 'USDC' },
+      quoteReceipt: receipt,
+      client: XMR_CLIENT_LABEL,
+    }),
+  })
+  let res: Response
+  try {
+    res = await handleCreateInvoice(inner, env, undefined, { xmrBetaInternal: true })
+  } catch {
+    return { ok: false, status: 502, code: 'ROZO_ORDER_FAILED', message: 'Could not prepare the checkout order. Try again shortly.' }
+  }
+  const body = (await res.json().catch(() => null)) as any
+  if (!res.ok || !body || body.ok !== true) {
+    const code = body?.code ?? body?.error?.code ?? ''
+    if (res.status === 409 && (code === 'ORDER_ALREADY_ACTIVE' || code === 'PAYMENT_ALREADY_PAID')) {
+      return { ok: false, status: 409, code, message: 'This payment link already has a payment in progress or is paid. Do not pay again.' }
+    }
+    if (res.status === 429 || res.status === 503) {
+      return { ok: false, status: res.status, code: 'RATE_LIMITED', message: 'Too many requests. Please try again later.' }
+    }
+    if (code === 'FUNDER_TIER_REFUSED' || code === 'UNSUPPORTED_SOURCE') {
+      return { ok: false, status: 422, code: 'AMOUNT_TOO_LARGE', message: 'This amount is too large for XMR Beta.' }
+    }
+    console.warn('[xmr-beta] create-invoice refused', res.status, String(code).slice(0, 48) || 'unknown')
+    return { ok: false, status: 502, code: 'ROZO_ORDER_FAILED', message: 'Could not prepare the checkout order. Try again shortly.' }
+  }
+  const src = body.source ?? {}
+  if (String(src.chainId) !== String(chainId) || String(src.tokenSymbol).toUpperCase() !== 'USDC' || body.sourceMismatch === true) {
+    // The existing order could not be moved to USDC on this chain (for
+    // example a native-coin order with a payin already seen). Nothing shown.
+    return { ok: false, status: 409, code: 'ORDER_ALREADY_ACTIVE', message: 'This payment link already has an order on another coin. Use a new payment link.' }
+  }
+  const rozoPaymentId = typeof body.rozoPaymentId === 'string' ? body.rozoPaymentId : ''
+  if (!rozoPaymentId) return { ok: false, status: 502, code: 'ROZO_ORDER_FAILED', message: 'Could not prepare the checkout order. Try again shortly.' }
+  const row = await fetchRozoPaymentById(env, rozoPaymentId)
+  const status = readPaymentStatus(row)
+  const rs = row?.source ?? {}
+  const receive = typeof rs.receiverAddress === 'string' ? rs.receiverAddress.trim() : ''
+  const createdReceive = typeof body.raw?.source?.receiverAddress === 'string' ? body.raw.source.receiverAddress.trim() : ''
+  const expiresAt = typeof row?.expiresAt === 'string' ? row.expiresAt : typeof body.expiresAt === 'string' ? body.expiresAt : ''
+  const orderOk =
+    row &&
+    status === 'payment_unpaid' &&
+    typeof row.orderId === 'string' && baseLinkIdOf(row.orderId) === link.linkId &&
+    row.appId === OPENROUTER_APP_ID &&
+    String(rs.chainId) === String(chainId) &&
+    String(rs.tokenSymbol ?? '').toUpperCase() === 'USDC' &&
+    /^0x[0-9a-fA-F]{40}$/.test(receive) &&
+    (!createdReceive || createdReceive.toLowerCase() === receive.toLowerCase()) &&
+    Number.isFinite(Date.parse(expiresAt))
+  if (!orderOk) {
+    console.warn('[xmr-beta] rozo order re-read did not match')
+    return { ok: false, status: 502, code: 'ROZO_ORDER_FAILED', message: 'Could not prepare the checkout order. Try again shortly.' }
+  }
+  if (Date.parse(expiresAt) - Date.now() < XMR_MIN_ROZO_LIFE_MS) {
+    return { ok: false, status: 409, code: 'ORDER_EXPIRING_SOON', message: 'The checkout order for this link is about to expire. Try again in a few minutes.' }
+  }
+  return { ok: true, order: { rozoPaymentId, receiveAddress: receive, expiresAt } }
+}
+
+export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'POST') return json(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Use POST.' })
+  if (!xmrBetaEnabled(env)) return disabled()
+  const limited = await gated(request, env, XMR_ORDER_GATE)
+  if (limited) return limited
+  if (await checkoutIntakePaused(env)) return checkoutIntakePausedResponse()
+  const body = await readBody(request)
+  if (!body) return fail(400, 'INVALID_INPUT', 'Invalid JSON body.')
+  const refundAddress = typeof body.refundAddress === 'string' ? body.refundAddress.trim() : ''
+  if (!isMoneroMainnetAddress(refundAddress)) {
+    return fail(400, 'INVALID_REFUND_ADDRESS', 'Enter a valid Monero mainnet address for refunds.')
+  }
+  const acceptedProvider = body.acceptedProvider
+  const acceptedXmr = parseXmrAtomic(body.acceptedXmrAmount)
+  const quoteId = typeof body.quoteId === 'string' ? body.quoteId : ''
+
+  const linkR = await resolveLink(env, body.url)
+  if (!linkR.ok) return linkR.res
+  const link = linkR.link
+
+  // 1. An active swap for this link: answer it (double clicks and replays),
+  //    before any re-quote, so a moved price never blocks a replay.
+  let rec
+  try {
+    rec = await readLinkRecord(env, link.linkId)
+  } catch {
+    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+  }
+  const now0 = Date.now()
+  const early = existingDecision(latestAttempt(rec), now0)
+  if (early !== 'proceed') return early
+  if (attemptsInWindow(rec, now0) >= XMR_MAX_ATTEMPTS) {
+    return fail(429, 'TOO_MANY_ATTEMPTS', `Too many attempts for this payment link. Try again later or contact ${CONTACT}.`)
+  }
+
+  // 2. Fresh server-side quote; the client must re-confirm any material change.
+  const fresh = await computeQuote(env, link.creditsCents, link.merchant, link.linkId)
+  if (!fresh.ok) return fresh.res
+  const q = fresh.quote
+  const accepted = quoteId ? await readQuoteLog(env, quoteId) : null
+  const changed =
+    acceptedProvider !== q.chosen.provider ||
+    acceptedXmr === null ||
+    exceedsRequoteTolerance(q.xmrAtomic, acceptedXmr) ||
+    !accepted ||
+    accepted.creditsCents !== q.creditsCents.toString() ||
+    !accepted.chosen ||
+    accepted.chosen.provider !== q.chosen.provider ||
+    accepted.chosen.chainId !== q.chosen.chainId
+  if (changed) {
+    return json(409, { ...quoteBody(q), ok: false, code: 'QUOTE_CHANGED', message: 'The quote changed. Review the new amount and confirm again.', quote: quoteBody(q) })
+  }
+
+  // 3. Claim the link (atomic): at most one attempt in flight per link.
+  const orderId = `xmr_${randomHex(12)}`
+  const now = Date.now()
+  const attempt: XmrAttempt = {
+    orderId,
+    state: 'creating',
+    claimedAt: now,
+    providerCalled: false,
+    provider: q.chosen.provider,
+    chainId: q.chosen.chainId,
+    xmrAtomic: q.xmrAtomic.toString(),
+    requiredAtomic: q.requiredAtomic.toString(),
+    estimatedAtomic: (q.chosen.estUsdcAtomic as bigint).toString(),
+    creditsCents: q.creditsCents.toString(),
+    grossCents: q.grossCents.toString(),
+    feeLabel: q.feeLabel,
+    quoteId: q.quoteId,
+    merchant: link.merchant,
+  }
+  let claim: Response | 'claimed'
+  try {
+    claim = await updateLinkRecord<Response | 'claimed'>(env, link.linkId, (r) => {
+      const decision = existingDecision(latestAttempt(r), now)
+      if (decision !== 'proceed') return { next: null, result: decision }
+      if (attemptsInWindow(r, now) >= XMR_MAX_ATTEMPTS) {
+        return { next: null, result: fail(429, 'TOO_MANY_ATTEMPTS', `Too many attempts for this payment link. Try again later or contact ${CONTACT}.`) }
+      }
+      // A stale `creating` attempt died mid-flight: its outcome is unknown
+      // (no address was shown, so nothing can have been paid into it).
+      const attempts = r.attempts.map((a) => (a.state === 'creating' ? { ...a, state: 'create_unknown' as const, failure: 'stale' } : a))
+      return { next: { ...r, attempts: [...attempts, attempt] }, result: 'claimed' as const }
+    })
+  } catch {
+    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+  }
+  if (claim !== 'claimed') return claim
+
+  const failAttempt = async (state: XmrAttempt['state'], failure: string) => {
+    await patchAttempt(env, link.linkId, orderId, () => ({ state, failure })).catch(() => {
+      console.warn('[xmr-beta] could not record attempt outcome', orderId, state)
+    })
+  }
+
+  try {
+    await writeOrderIndex(env, orderId, link.linkId)
+  } catch {
+    await failAttempt('failed', 'order_index')
+    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+  }
+
+  // 4. The Rozo order (created or reused), pinned to USDC on the chosen chain.
+  const rozo = await ensureRozoOrder(request, env, link, q.chosen.chainId)
+  if (!rozo.ok) {
+    await failAttempt('failed', `rozo_${rozo.code}`)
+    return fail(rozo.status, rozo.code, rozo.message)
+  }
+
+  // 5. Persist the attempt with its destination BEFORE calling the provider.
+  const persisted = await patchAttempt(env, link.linkId, orderId, (a) =>
+    a.state === 'creating'
+      ? { providerCalled: true, rozoPaymentId: rozo.order.rozoPaymentId, receiveAddress: rozo.order.receiveAddress, rozoExpiresAt: rozo.order.expiresAt }
+      : null,
+  ).catch(() => null)
+  if (!persisted || persisted.state !== 'creating' || persisted.receiveAddress !== rozo.order.receiveAddress) {
+    await failAttempt('failed', 'persist_before_create')
+    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+  }
+
+  // 6. ONE provider create. Never retried.
+  const outcome = await createSwap(env, {
+    provider: q.chosen.provider,
+    chainId: q.chosen.chainId,
+    xmrAtomic: q.xmrAtomic,
+    toAddress: rozo.order.receiveAddress,
+    refundAddress,
+  })
+  if (outcome.kind === 'unknown') {
+    await failAttempt('create_unknown', outcome.detail)
+    await alertOps(env, `provider create outcome unknown (${q.chosen.provider}, order ${orderId}, ${outcome.detail}). No deposit address was shown.`)
+    return fail(502, 'PROVIDER_CREATE_UNKNOWN', `The swap provider did not answer in time. Nothing was shown to pay, so do not send XMR. Try again, or contact ${CONTACT}.`)
+  }
+  if (outcome.kind === 'rejected') {
+    await failAttempt('failed', `provider_rejected_${outcome.status}_${outcome.code}`)
+    return fail(502, 'PROVIDER_CREATE_FAILED', 'The swap provider could not create this order. Try again shortly.')
+  }
+  if (outcome.kind === 'mismatch') {
+    await failAttempt('mismatch', outcome.detail)
+    await alertOps(env, `provider order did not match the request (${q.chosen.provider}, order ${orderId}, provider order ${outcome.providerOrderId ?? 'unknown'}, ${outcome.detail}). Address NOT shown.`)
+    return fail(502, 'PROVIDER_RESPONSE_MISMATCH', `The swap provider returned an order we could not verify. Do not send XMR. Contact ${CONTACT}.`)
+  }
+
+  // 7. Verified against the request. Re-read the Rozo order once more: a
+  // checkout request that passed the lock check just before this attempt
+  // claimed the link could still have rotated it meanwhile. Any change and
+  // the address is never shown.
+  {
+    const row = await fetchRozoPaymentById(env, rozo.order.rozoPaymentId)
+    const rs = row?.source ?? {}
+    const still =
+      readPaymentStatus(row) === 'payment_unpaid' &&
+      String(rs.chainId) === String(q.chosen.chainId) &&
+      String(rs.tokenSymbol ?? '').toUpperCase() === 'USDC' &&
+      typeof rs.receiverAddress === 'string' &&
+      rs.receiverAddress.trim().toLowerCase() === rozo.order.receiveAddress.toLowerCase()
+    if (!still) {
+      await failAttempt('mismatch', 'rozo_order_changed_after_create')
+      await alertOps(env, `Rozo order changed while the swap was created (${q.chosen.provider}, order ${orderId}, provider order ${outcome.swap.providerOrderId}). Address NOT shown.`)
+      return fail(502, 'PROVIDER_RESPONSE_MISMATCH', `The order could not be verified. Do not send XMR. Try again, or contact ${CONTACT}.`)
+    }
+  }
+
+  // 8. Tag the link for the receipt guard, then persist the mapping.
+  try {
+    await writeXmrTag(env, link.linkId, orderId)
+  } catch {
+    await failAttempt('failed', 'tag_write')
+    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+  }
+  const rozoExp = Date.parse(rozo.order.expiresAt)
+  const providerExp = outcome.swap.expiresAt ? Date.parse(outcome.swap.expiresAt) : Infinity
+  const expiresAt = new Date(Math.min(providerExp, rozoExp - ROZO_EXPIRY_MARGIN_MS)).toISOString()
+  const active = await patchAttempt(env, link.linkId, orderId, (a) =>
+    a.state === 'creating'
+      ? {
+          state: 'active',
+          providerOrderId: outcome.swap.providerOrderId,
+          credential: outcome.swap.credential,
+          depositAddress: outcome.swap.depositAddress,
+          extraId: outcome.swap.extraId,
+          expiresAt,
+          lockUntil: rozoExp + XMR_LOCK_GRACE_MS,
+        }
+      : null,
+  ).catch(() => null)
+  if (!active || active.state !== 'active' || active.depositAddress !== outcome.swap.depositAddress) {
+    await alertOps(env, `provider order created but not recorded (${q.chosen.provider}, order ${orderId}). Address NOT shown.`)
+    return fail(502, 'PROVIDER_CREATE_UNKNOWN', `The order could not be saved. Do not send XMR. Try again, or contact ${CONTACT}.`)
+  }
+  return json(200, orderBody(active, false))
+}
+
+// ── Status ───────────────────────────────────────────────────────────────────
+
+export type XmrPublicState =
+  | 'awaiting_deposit'
+  | 'deposit_detected'
+  | 'swapping'
+  | 'usdc_sent'
+  | 'credits_delivered'
+  | 'underpaid'
+  | 'review'
+  | 'refunding'
+  | 'refunded'
+  | 'expired'
+  | 'failed'
+
+const ROZO_PAYIN_SEEN = new Set([
+  'payment_payin_completed',
+  'payment_payout_started',
+  'payment_bridging',
+  'payment_payout_review',
+  'payment_payout_completed',
+  'payment_completed',
+])
+const ROZO_PAYOUT_DONE = new Set(['payment_payout_completed', 'payment_completed'])
+const FULFILLMENT_NEEDS_HUMAN = new Set([
+  'manual_review',
+  'failed_insufficient_balance',
+  'failed_pay_invoice',
+  'claimed_by_other_channel',
+  'order_binding_failed',
+])
+
+/**
+ * Public state from the provider view, the Rozo order and the router's
+ * fulfillment record (pure, exported for tests). `credits_delivered` only
+ * when the invoice was paid AND the Rozo order reports its payout done.
+ */
+export function composeXmrState(input: {
+  view: Pick<ProviderOrderView, 'state'> | null
+  lastState: string | null
+  rozoStatus: string | null
+  fulfillmentStatus: string | null
+  failureReason: string | null
+  amountReceivedAtomic: bigint | null
+  creditsAtomic: bigint
+  expiresAt: number | null
+  now: number
+}): XmrPublicState {
+  const { view, rozoStatus, fulfillmentStatus } = input
+  if (fulfillmentStatus === 'paid' && rozoStatus && ROZO_PAYOUT_DONE.has(rozoStatus)) return 'credits_delivered'
+  if (fulfillmentStatus && FULFILLMENT_NEEDS_HUMAN.has(fulfillmentStatus)) {
+    if (input.amountReceivedAtomic !== null && input.amountReceivedAtomic < input.creditsAtomic) return 'underpaid'
+    return 'review'
+  }
+  if (rozoStatus && ROZO_PAYIN_SEEN.has(rozoStatus)) return 'usdc_sent'
+  const s = (view?.state ?? input.lastState ?? 'awaiting_deposit') as XmrPublicState
+  // The Rozo order expired while the swap is still under way: the USDC will
+  // arrive late and goes to manual reconciliation (no new automation).
+  if (rozoStatus === 'payment_expired' && (s === 'deposit_detected' || s === 'swapping' || s === 'usdc_sent')) return 'review'
+  if (s === 'awaiting_deposit' && input.expiresAt !== null && input.now > input.expiresAt) return 'expired'
+  return s
+}
+
+const statusCache = new Map<string, { at: number; body: Record<string, unknown> }>()
+
+/** Test hook. */
+export function resetXmrStatusCache(): void {
+  statusCache.clear()
+}
+
+function readAmountAtomic(v: unknown): bigint | null {
+  if (typeof v !== 'string' && typeof v !== 'number') return null
+  const s = String(v).trim()
+  const m = /^(\d{1,12})(?:\.(\d{1,18}))?$/.exec(s)
+  if (!m) return null
+  return BigInt(m[1]) * 1_000_000n + BigInt((m[2] ?? '').slice(0, 6).padEnd(6, '0'))
+}
+
+export async function handleXmrBetaStatus(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'GET') return json(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Use GET.' })
+  const orderId = new URL(request.url).searchParams.get('orderId') ?? ''
+  if (!/^xmr_[0-9a-f]{24}$/.test(orderId)) return fail(400, 'INVALID_INPUT', 'Missing or invalid orderId.')
+  const cached = statusCache.get(orderId)
+  if (cached && Date.now() - cached.at < STATUS_CACHE_MS) return json(200, cached.body)
+  const limited = await gated(request, env, XMR_STATUS_GATE)
+  if (limited) return limited
+
+  let linkId: string | null
+  let a: XmrAttempt | undefined
+  try {
+    linkId = await readOrderIndex(env, orderId)
+    if (!linkId) return fail(404, 'ORDER_NOT_FOUND', 'No such XMR order.')
+    const rec = await readLinkRecord(env, linkId)
+    a = rec.attempts.find((x) => x.orderId === orderId)
+  } catch {
+    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+  }
+  if (!a) return fail(404, 'ORDER_NOT_FOUND', 'No such XMR order.')
+  const base = {
+    ok: true,
+    orderId,
+    provider: a.provider,
+    xmrAmount: formatXmr(BigInt(a.xmrAtomic)),
+    depositAddress: a.depositAddress ?? null,
+    extraId: a.extraId ?? null,
+    expiresAt: a.expiresAt ?? null,
+    estimatedUsdc: formatUsdcDown2(BigInt(a.estimatedAtomic)),
+  }
+  if (a.state === 'creating' || a.state === 'create_unknown' || a.state === 'failed' || a.state === 'mismatch') {
+    const creating = a.state === 'creating'
+    return json(200, {
+      ...base,
+      state: creating ? 'review' : 'failed',
+      providerState: null,
+      rozo: { status: null },
+      message: creating
+        ? 'The order is still being created.'
+        : `This XMR order was not created. Do not send XMR to any address for it. Contact ${CONTACT} if you need help.`,
+    })
+  }
+
+  const [view, row, fulfillment] = await Promise.all([
+    a.providerOrderId ? readSwap(env, a.provider, a.providerOrderId, a.credential ?? null, a.chainId) : Promise.resolve(null),
+    a.rozoPaymentId ? fetchRozoPaymentById(env, a.rozoPaymentId) : Promise.resolve(null),
+    loadRecord(env, linkId).catch(() => null),
+  ])
+  const rozoStatus = readPaymentStatus(row)
+  const amountReceivedRaw = row?.source?.amountReceived ?? null
+  const amountReceived = readAmountAtomic(amountReceivedRaw)
+  const now = Date.now()
+  const state = composeXmrState({
+    view,
+    lastState: a.lastView?.state ?? null,
+    rozoStatus,
+    fulfillmentStatus: fulfillment?.status ?? null,
+    failureReason: fulfillment?.failureReason ?? null,
+    amountReceivedAtomic: amountReceived,
+    creditsAtomic: centsToUsdcAtomic(BigInt(a.creditsCents)),
+    expiresAt: a.expiresAt ? Date.parse(a.expiresAt) : null,
+    now,
+  })
+
+  // Release the lock once nothing more can arrive through this swap.
+  const release = a.state === 'active' && (
+    state === 'credits_delivered' || state === 'refunded' ||
+    ((state === 'expired' || state === 'failed') && !view?.xmrReceived)
+  )
+  if (view || release) {
+    await patchAttempt(env, linkId, orderId, (cur) => ({
+      ...(view ? { lastView: { state: view.state, providerState: view.providerState, at: now } } : {}),
+      ...(release && cur.state === 'active' ? { state: 'released' as const } : {}),
+    })).catch(() => undefined)
+  }
+
+  const message =
+    state === 'deposit_detected' || state === 'swapping'
+      ? 'Your XMR has been received. Do not pay again.'
+      : state === 'review' || state === 'underpaid'
+        ? `We are checking this payment. Contact ${CONTACT} if you need help.`
+        : state === 'expired'
+          ? 'This XMR order expired. Do not send XMR to its address.'
+          : undefined
+  const body: Record<string, unknown> = {
+    ...base,
+    state,
+    providerState: view?.providerState ?? a.lastView?.providerState ?? null,
+    ...(view?.xmrReceived ? { xmrReceived: view.xmrReceived } : {}),
+    ...(view?.confirmations != null ? { confirmations: view.confirmations } : {}),
+    ...(view?.requiredConfirmations != null ? { requiredConfirmations: view.requiredConfirmations } : {}),
+    ...(view?.usdcSent ? { usdcSent: view.usdcSent } : {}),
+    ...(view?.payoutTxHash ? { payoutTxHash: view.payoutTxHash } : {}),
+    rozo: {
+      status: rozoStatus,
+      ...(amountReceivedRaw != null ? { amountReceived: String(amountReceivedRaw) } : {}),
+    },
+    ...(view?.refund ? { refund: view.refund } : {}),
+    ...(message ? { message } : {}),
+  }
+  statusCache.set(orderId, { at: Date.now(), body })
+  return json(200, body)
+}

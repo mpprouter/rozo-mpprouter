@@ -205,6 +205,35 @@ than the backend takes):
 4. rozo-rescue-landing `site/assets/js/caps.js` `ORDER_CAP_USD`, `npm run build`.
 5. ainative ops-patrol W42 `CAP_DECIDED`.
 
+## XMR Beta (pay an OpenRouter invoice with Monero)
+
+`src/routes/xmr-beta.ts`, base `/v1/services/rozo-agent-api/xmr-beta`:
+`POST /quote` (read-only), `POST /order` (at most one swap per payment link),
+`GET /status?orderId=`. The user's XMR goes to a third-party swap provider
+(Wagyu or ChangeNOW, auto-routed by the best eligible estimate), which sends
+native USDC on Base or Arbitrum to the receive address of the ordinary Rozo
+order for that link (created or reused through create-invoice, tagged
+`metadata.client = "xmr-beta"`). Settlement is the existing pipeline.
+
+- Kill switch `XMR_BETA_ENABLED` in `ROUTER_CONFIG_JSON` ("false" in this
+  file). Off: quote and order answer 503 `XMR_BETA_DISABLED`, status keeps
+  answering. Rollback = set it to "false" and deploy.
+- Limits are code constants in `src/routes/xmr-beta-pricing.ts`: $30 credits
+  minimum (shown), $1,200 gross maximum (credits plus the 3% provider fee,
+  never shown). `XMR_BETA_MIN_CREDITS_USD` / `XMR_BETA_MAX_GROSS_USD` may only
+  make them stricter. The 10,700 / 3,500 caps above still apply underneath.
+- Secret `CHANGENOWAPI_KEY` (absent = ChangeNOW unavailable, Wagyu alone).
+- XMR lock: while a swap is active for a link (Durable Object
+  `xmr-beta:link:<linkId>`), create-invoice and the TRON / TON alpha route
+  answer 409 `XMR_SWAP_ACTIVE` for that link, even with the switch off.
+- Receipt guard (`xmrReceiptGuard` in `src/routes/webhook.ts`): an XMR order is
+  never settled while its confirmed `amountReceived` is below the invoice; it
+  is held as `order_binding_failed` with the usual failure alert. Every other
+  order is unchanged.
+- Late, split, wrong-chain or wrong-token arrivals have no new automation:
+  they fall into the existing manual reconciliation, and status shows
+  `review` with hi@rozo.ai.
+
 ## Secret scanning
 
 Enable the local gitleaks pre-commit hook once per clone: `brew install gitleaks pre-commit && pre-commit install` (config in `.pre-commit-config.yaml`). CI scans PR and main changes. Secret findings remain advisory; scanner failures fail the job. The weekly default-branch workflows scan Git history reachable from all remote branch heads with Gitleaks and all regular JS/TS source blobs at those tips with Semgrep CE. Each workflow run downloads the official Semgrep rule packs once, records their SHA-256 digests, and reuses the same TypeScript and Node.js files for both scans. The regular scan also loads Semgrep secrets rules. Identical path/blob pairs share a result. Incomplete source coverage fails the job. Public summaries contain counts, error categories and immutable coverage identifiers. The source scan is per-file and never builds, checks out or runs the target branches.

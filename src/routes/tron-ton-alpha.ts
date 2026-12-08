@@ -44,6 +44,7 @@ import { forwardedClientHintHeader } from './client-hint-forward'
 import { readDeviceId } from './device-id-forward'
 import { attributionMetadata, buildOrderAttribution, forwardedAttributionField } from './order-attribution'
 import { BASE_FUNDER_ADDRESS } from '../funder-address'
+import { readXmrLock, xmrLockBlockResponse } from './xmr-beta-store'
 
 // Tiered funders: a new alpha order's business order (its payout destination)
 // is routed by routeFunder, kind tron_ton_alpha, exactly like a Coinbase
@@ -646,6 +647,12 @@ export async function handleTronTonAlphaOption(
   const keyOk = testId !== null ? invoiceKey === testId : COINBASE_INVOICE_KEY.test(invoiceKey)
   if (!keyOk || !merchant || !/^\d+(\.\d+)?$/.test(amount)) {
     return fail(502, 'QUOTE_FETCH_FAILED', 'Quote response is missing the invoice id, merchant or amount.')
+  }
+  // XMR lock (xmr-beta-store.ts): no TRON / TON option for a link whose XMR
+  // swap is active. Checked before the upstream allocation.
+  {
+    const xmrBlock = xmrLockBlockResponse(env, await readXmrLock(env, invoiceKey), invoiceKey)
+    if (xmrBlock) return xmrBlock
   }
   const pricing = resolveCheckoutPricing(parseUsdcAtomic(amount), merchant, env.CHECKOUT_WEB_FEE_BPS)
   note.invoiceAtomic = pricing.originalAtomic

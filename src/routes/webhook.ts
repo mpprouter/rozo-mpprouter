@@ -33,6 +33,7 @@ import { claimInvoiceKey, readInvoiceClaim } from './invoice-claim'
 import { acquireCoinbaseExecGate, coinbaseExplicitlyUnsettled, readCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exec-gate'
 import { findExistingOrder } from './existing-order'
 import { lookupBudget } from './existing-order-endpoint'
+import { XMR_CLIENT_LABEL, isXmrTaggedLink } from './xmr-beta-store'
 import { checkoutDeliveryPaused, recordPausedDelivery } from './checkout-control'
 import { OPENROUTER_APP_ID, readPaymentStatus } from './existing-order'
 import {
@@ -1858,7 +1859,55 @@ async function verifyCoinbaseOrderBindingOnce(
       invoiceAtomic,
     }
   }
+  const xmrHold = await xmrReceiptGuard(env, plId, order, invoiceAtomic)
+  if (xmrHold) return xmrHold
   return { ok: true, invoiceAtomic, orderDestinationAtomic, order }
+}
+
+/**
+ * XMR Beta receipt guard. An order paid through a third-party XMR swap
+ * (tagged by the XMR route, xmr-beta-store.ts, or carrying its
+ * metadata.client label) is never settled while the Rozo order's confirmed
+ * amountReceived is below the Coinbase invoice amount: the in-band underpay
+ * tolerance that still pays other orders in full does not apply. Held
+ * terminally (order_binding_failed + the existing failure alert) so a human
+ * decides. Returns null, and reads nothing beyond one KV key, for every
+ * other order.
+ */
+export async function xmrReceiptGuard(
+  env: Env,
+  plId: string,
+  order: any,
+  invoiceAtomic: bigint,
+): Promise<OrderBindingResult | null> {
+  const tagged = orderClientLabel(order) === XMR_CLIENT_LABEL || (await isXmrTaggedLink(env, plId))
+  if (!tagged) return null
+  const raw = order?.source?.amountReceived ?? order?.source_amount_received ?? null
+  const received = raw === null || raw === undefined ? null : parseUsdcAtomic(String(raw))
+  if (received === null) {
+    return { ok: false, terminal: false, reason: 'XMR order: confirmed amount received unreadable' }
+  }
+  if (received < invoiceAtomic) {
+    return {
+      ok: false,
+      terminal: true,
+      reason: `XMR order: confirmed receipt ${received} below invoice ${invoiceAtomic} (held, not paid)`,
+      invoiceAtomic,
+    }
+  }
+  return null
+}
+
+function orderClientLabel(order: any): string | null {
+  let m = order?.metadata
+  if (typeof m === 'string') {
+    try {
+      m = JSON.parse(m)
+    } catch {
+      return null
+    }
+  }
+  return m && typeof m === 'object' && typeof m.client === 'string' ? m.client : null
 }
 
 // ── Fast capture confirmation after pay-invoice ────────────────────────────

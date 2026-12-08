@@ -1,0 +1,690 @@
+/**
+ * XMR Beta routes (src/routes/xmr-beta.ts) end to end against an in-memory
+ * world: OpenRouter link quote, Coinbase link expiry, Kraken, both swap
+ * providers (MOCKS: no real provider order is ever created), Rozo intents
+ * (create-invoice runs for real against the fake) and the per-link Durable
+ * Object.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Env } from '../src/index'
+import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
+import { boundCoinbaseLink } from './helpers/coinbase-binding'
+import { makeMoneroAddress } from './helpers/monero'
+import {
+  handleXmrBetaOrder,
+  handleXmrBetaQuote,
+  handleXmrBetaStatus,
+  resetXmrStatusCache,
+} from '../src/routes/xmr-beta'
+import { resetXmrProviderCaches } from '../src/routes/xmr-beta-providers'
+import { handleCreateInvoice } from '../src/routes/create-invoice'
+import { handleTronTonAlphaOption } from '../src/routes/tron-ton-alpha'
+import { readLinkRecord } from '../src/routes/xmr-beta-store'
+import { createQuoteReceipt } from '../src/routes/quote-receipt'
+import { formatUsdcAtomic, parseUsdcAtomic, resolveCheckoutPricing } from '../src/routes/checkout-web-pricing'
+
+const PL = 'pl_xmrBetaTest01'
+const LINK = `https://payments.coinbase.com/payment-links/${PL}`
+const REFUND = '4AdUndXHHZ6cfufTMvppY6JwXNouMBzSkbLYfpAV5Usx3skxNgYeYTRj5UzqtReoS44qo9mtmXCqY45DJ852K5Jv2684Rge'
+const DEPOSIT = makeMoneroAddress(42, 7)
+const RECEIVE_BASE = '0x1111111111111111111111111111111111111111'
+const RECEIVE_ARB = '0x2222222222222222222222222222222222222222'
+const ATTACKER = '0x9999999999999999999999999999999999999999'
+
+interface World {
+  linkAmount: string
+  price: string | null
+  wagyuValuationPrice: number | null
+  wagyuLossBps: Record<number, number>
+  changenowLossBps: Record<number, number>
+  wagyuDown: boolean
+  changenowDown: boolean
+  wagyuCreate: 'ok' | 'timeout' | 'http500' | 'http400' | 'wrong_dest' | 'wrong_amount'
+  wagyuStatus: Record<string, unknown>
+  wagyuCreates: any[]
+  changenowCreates: any[]
+  intentsCreates: any[]
+  rows: Map<string, any>
+  byOrderId: Map<string, any>
+  linkLifeMs: number
+  rotateOnCreate: boolean
+}
+
+let w: World
+let now = Date.now()
+
+function resetWorld(): void {
+  w = {
+    linkAmount: '50.00',
+    price: '340.00',
+    wagyuValuationPrice: null,
+    wagyuLossBps: { 8453: 100, 42161: 120 },
+    changenowLossBps: { 8453: 300, 42161: 300 },
+    wagyuDown: false,
+    changenowDown: false,
+    wagyuCreate: 'ok',
+    wagyuStatus: { status: 'awaiting_deposit', customerState: { kind: 'awaiting_deposit' }, depositObserved: false },
+    wagyuCreates: [],
+    changenowCreates: [],
+    intentsCreates: [],
+    rows: new Map(),
+    byOrderId: new Map(),
+    linkLifeMs: 24 * 3600_000,
+    rotateOnCreate: false,
+  }
+}
+
+function usdOf(xmrAtomic: bigint, price: number): number {
+  return (Number(xmrAtomic) / 1e12) * price
+}
+
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+function installFetch(): void {
+  vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    const method = String(init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+    const body = init?.body ? JSON.parse(String(init.body)) : null
+    const price = w.price === null ? null : Number(w.price)
+
+    if (url.includes('agentapi.rozo.ai/quote-invoice')) {
+      return jsonRes({ invoice: { amount: w.linkAmount }, merchant: 'OpenRouter, Inc', linkId: PL })
+    }
+    if (url.includes('payments.coinbase.com/next-api/')) {
+      return jsonRes(boundCoinbaseLink(PL, w.linkAmount, {
+        preApprovalExpiry: String(Math.floor((Date.now() + w.linkLifeMs) / 1000)),
+      }))
+    }
+    if (url.includes('api.kraken.com')) {
+      if (w.price === null) return new Response('down', { status: 502 })
+      return jsonRes({ error: [], result: { XXMRZUSD: { b: [w.price, '1', '1.000'] } } })
+    }
+    if (url === 'https://api.wagyu.xyz/v2/swaps/quote') {
+      if (w.wagyuDown || price === null) return new Response('{"code":"unavailable"}', { status: 503 })
+      const xmr = BigInt(body.fromAmount)
+      const usd = usdOf(xmr, price)
+      const valuation = usdOf(xmr, w.wagyuValuationPrice ?? price)
+      const out = Math.floor(usd * (1 - w.wagyuLossBps[body.toChainId] / 10_000) * 1e6)
+      return jsonRes({
+        toAmount: String(out), fromAmount: body.fromAmount, fromAmountUsd: valuation.toFixed(2), fromSymbol: 'XMR',
+        toAmountUsd: (out / 1e6).toFixed(2), toSymbol: 'USDC', feeFraction: 0, integratorFee: null, minDepositUsd: 25,
+        isXmrInput: true, isXmrOutput: false,
+      })
+    }
+    if (url === 'https://api.wagyu.xyz/v2/swaps' && method === 'POST') {
+      w.wagyuCreates.push(body)
+      if (w.rotateOnCreate) {
+        // Another checkout tab rotated the order to ETH meanwhile.
+        for (const row of w.rows.values()) row.source = { ...row.source, chainId: '1', tokenSymbol: 'ETH' }
+      }
+      if (w.wagyuCreate === 'timeout') throw new DOMException('The operation timed out.', 'TimeoutError')
+      if (w.wagyuCreate === 'http500') return new Response('boom', { status: 500 })
+      if (w.wagyuCreate === 'http400') return jsonRes({ code: 'invalid_request' }, 400)
+      return jsonRes({
+        orderId: `wg_${w.wagyuCreates.length}`,
+        product: 'swap',
+        sessionId: '0123456789abcdef0123',
+        status: 'awaiting_deposit',
+        customerState: { kind: 'awaiting_deposit' },
+        depositAddress: DEPOSIT,
+        depositChainId: 0,
+        depositToken: 'XMR',
+        depositTokenSymbol: 'XMR',
+        depositTokenDecimals: 12,
+        depositAmount: w.wagyuCreate === 'wrong_amount' ? String(BigInt(body.fromAmount) + 1n) : body.fromAmount,
+        toChainId: body.toChainId,
+        toToken: body.toToken,
+        toTokenSymbol: 'USDC',
+        toTokenDecimals: 6,
+        toAddress: w.wagyuCreate === 'wrong_dest' ? ATTACKER : body.toAddress,
+        expectedOutput: '51000000',
+        amountUsd: 51.5,
+        expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+      })
+    }
+    if (url.startsWith('https://api.wagyu.xyz/v2/swaps/') && method === 'GET') {
+      const headers = new Headers(init?.headers)
+      if (headers.get('X-Session-ID') !== '0123456789abcdef0123') return new Response('{}', { status: 404 })
+      return jsonRes({ orderId: url.split('/').pop(), ...w.wagyuStatus })
+    }
+    if (url.startsWith('https://api.changenow.io/v2/exchange/estimated-amount')) {
+      if (w.changenowDown || price === null) return new Response('{"error":"pair_is_inactive"}', { status: 400 })
+      const u = new URL(url)
+      const net = u.searchParams.get('toNetwork')!
+      const chain = net === 'base' ? 8453 : 42161
+      const xmr = Number(u.searchParams.get('fromAmount'))
+      const usd = xmr * price
+      return jsonRes({
+        fromCurrency: 'xmr', fromNetwork: 'xmr', toCurrency: 'usdc', toNetwork: net, flow: 'standard', type: 'direct',
+        rateId: null, validUntil: null, depositFee: 0.006, withdrawalFee: 0.1,
+        fromAmount: xmr, toAmount: Math.floor(usd * (1 - w.changenowLossBps[chain] / 10_000) * 1e6) / 1e6,
+      })
+    }
+    if (url.startsWith('https://api.changenow.io/v2/exchange/min-amount')) {
+      return jsonRes({ minAmount: 0.0121691 })
+    }
+    if (url === 'https://api.changenow.io/v2/exchange' && method === 'POST') {
+      w.changenowCreates.push(body)
+      return jsonRes({
+        id: `cn${w.changenowCreates.length}abcdef`, fromAmount: Number(body.fromAmount), toAmount: 51, flow: 'standard', type: 'direct',
+        payinAddress: DEPOSIT, payoutAddress: body.address, fromCurrency: 'xmr', fromNetwork: 'xmr',
+        toCurrency: 'usdc', toNetwork: body.toNetwork, refundAddress: body.refundAddress,
+      })
+    }
+    // Rozo intents (payment-api)
+    if (url.includes('intentapiv4.rozo.ai')) {
+      if (url.includes('/payments/order/')) {
+        const orderId = decodeURIComponent(url.split('/').pop() ?? '')
+        const row = w.byOrderId.get(orderId)
+        return row ? jsonRes(row) : jsonRes({ error: { code: 'paymentNotFound' } }, 404)
+      }
+      if (method === 'POST' && /payment-api\/?$/.test(url)) {
+        w.intentsCreates.push(body)
+        const id = `rozo-${w.intentsCreates.length}`
+        const row = {
+          id,
+          appId: body.appId,
+          orderId: body.orderId,
+          status: 'payment_unpaid',
+          expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+          paymentLink: `https://pay.rozo.ai/${id}`,
+          source: {
+            chainId: body.source.chainId,
+            tokenSymbol: body.source.tokenSymbol,
+            amount: body.source.amount,
+            receiverAddress: body.source.chainId === '8453' ? RECEIVE_BASE : RECEIVE_ARB,
+          },
+          destination: body.destination,
+          metadata: body.metadata,
+        }
+        w.rows.set(id, row)
+        w.byOrderId.set(body.orderId, row)
+        return jsonRes(row)
+      }
+      const m = /\/payments\/([^/?]+)$/.exec(url)
+      if (m && method === 'GET') {
+        const row = w.rows.get(decodeURIComponent(m[1]))
+        return row ? jsonRes(row) : new Response('{}', { status: 404 })
+      }
+    }
+    return new Response('{}', { status: 404 })
+  }) as typeof fetch)
+}
+
+function kv() {
+  const m = new Map<string, string>()
+  return {
+    map: m,
+    get: async (k: string) => m.get(k) ?? null,
+    put: async (k: string, v: string) => { m.set(k, v) },
+    delete: async (k: string) => { m.delete(k) },
+    list: async () => ({ keys: [], list_complete: true }),
+  }
+}
+
+let env: Env
+function makeEnv(extra: Record<string, unknown> = {}): Env {
+  return {
+    PAYINVOICE_ADMIN_SECRET: 'test-admin-secret',
+    ROZO_INTENTS_API_KEY: 'test-intents-key',
+    CHECKOUT_WEB_FEE_BPS: '100',
+    CHANGENOWAPI_KEY: 'test-changenow-key',
+    XMR_BETA_ENABLED: 'true',
+    ATOMIC_STORE: makeAtomicStoreMock(),
+    MPP_STORE: kv(),
+    ...extra,
+  } as unknown as Env
+}
+
+function post(path: string, body: unknown): Request {
+  return new Request(`https://apiserver.mpprouter.dev${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'CF-Connecting-IP': '203.0.113.7' },
+    body: JSON.stringify(body),
+  })
+}
+
+async function quote(body: unknown, e: Env = env) {
+  const r = await handleXmrBetaQuote(post('/v1/services/rozo-agent-api/xmr-beta/quote', body), e)
+  return { status: r.status, body: (await r.json()) as any }
+}
+
+async function order(body: unknown, e: Env = env) {
+  const r = await handleXmrBetaOrder(post('/v1/services/rozo-agent-api/xmr-beta/order', body), e)
+  return { status: r.status, body: (await r.json()) as any }
+}
+
+async function status(orderId: string, e: Env = env) {
+  const r = await handleXmrBetaStatus(
+    new Request(`https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/xmr-beta/status?orderId=${orderId}`),
+    e,
+  )
+  return { status: r.status, body: (await r.json()) as any }
+}
+
+/** The v3 receipt the browser checkout gets from invoice-details. */
+async function signedReceipt(amount: string): Promise<string> {
+  const p = resolveCheckoutPricing(parseUsdcAtomic(amount), 'OpenRouter, Inc', '100')
+  return createQuoteReceipt(PL, amount, 'OpenRouter, Inc', 'test-admin-secret', undefined, {
+    original: formatUsdcAtomic(p.originalAtomic),
+    serviceFee: formatUsdcAtomic(p.serviceFeeAtomic),
+    callerPays: formatUsdcAtomic(p.callerPaysAtomic),
+    feeBps: p.feeBps,
+    pricingVersion: p.pricingVersion,
+    client: null,
+    channel: null,
+  })
+}
+
+async function quotedOrder(extra: Record<string, unknown> = {}) {
+  const qq = await quote({ url: LINK })
+  expect(qq.status).toBe(200)
+  return order({
+    url: LINK,
+    refundAddress: REFUND,
+    quoteId: qq.body.quoteId,
+    acceptedXmrAmount: qq.body.xmrAmount,
+    acceptedProvider: qq.body.provider,
+    ...extra,
+  })
+}
+
+beforeEach(() => {
+  resetWorld()
+  resetXmrProviderCaches()
+  resetXmrStatusCache()
+  installFetch()
+  env = makeEnv()
+  now = Date.now()
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
+describe('kill switch', () => {
+  it('off: quote and order answer 503 XMR_BETA_DISABLED and call nothing', async () => {
+    for (const v of [undefined, 'false', 'TRUE ', '1']) {
+      const e = makeEnv({ XMR_BETA_ENABLED: v })
+      const fetchSpy = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+      fetchSpy.mockClear()
+      const qq = await quote({ amountUsd: '50.00' }, e)
+      const oo = await order({ url: LINK, refundAddress: REFUND }, e)
+      if (v === 'TRUE ') {
+        // trimmed and case-insensitive "true" is on
+        expect(qq.status).toBe(200)
+        continue
+      }
+      expect(qq.status).toBe(503)
+      expect(qq.body.code).toBe('XMR_BETA_DISABLED')
+      expect(oo.status).toBe(503)
+      expect(oo.body.code).toBe('XMR_BETA_DISABLED')
+      expect(fetchSpy).not.toHaveBeenCalled()
+    }
+  })
+
+  it('off: status still answers for an order created while it was on', async () => {
+    const o = await quotedOrder()
+    expect(o.status).toBe(200)
+    const off = { ...env, XMR_BETA_ENABLED: 'false' } as Env
+    const s = await status(o.body.orderId, off)
+    expect(s.status).toBe(200)
+    expect(s.body.state).toBe('awaiting_deposit')
+  })
+
+  it('off: create-invoice for a link with no XMR swap behaves exactly as before', async () => {
+    const off = makeEnv({ XMR_BETA_ENABLED: undefined })
+    const on = makeEnv()
+    const run = async (e: Env, withReceipt: boolean) => {
+      resetWorld()
+      const r = await handleCreateInvoice(
+        post('/v1/services/rozo-agent-api/create-invoice', {
+          url: LINK,
+          source: { chainId: '8453', tokenSymbol: 'USDC' },
+          ...(withReceipt ? { quoteReceipt: await signedReceipt('50.00') } : {}),
+        }),
+        e,
+      )
+      const b = (await r.json()) as any
+      delete b.linkExpiresAt
+      return { status: r.status, body: b, intents: w.intentsCreates }
+    }
+    vi.useFakeTimers({ now: Date.now(), toFake: ['Date'] })
+    for (const withReceipt of [true, false]) {
+      const a = await run(off, withReceipt)
+      const b = await run(on, withReceipt)
+      expect(a).toEqual(b)
+      if (withReceipt) {
+        expect(a.status).toBe(200)
+        expect(a.intents).toHaveLength(1)
+        expect(a.intents[0].metadata.client).toBeUndefined()
+      }
+    }
+  })
+})
+
+describe('quote', () => {
+  it('$29.99 is too small (minimum shown), $30.00 quotes', async () => {
+    const small = await quote({ amountUsd: '29.99' })
+    expect(small.status).toBe(422)
+    expect(small.body).toMatchObject({ ok: false, code: 'AMOUNT_TOO_SMALL', minUsd: '30.00' })
+    const ok = await quote({ amountUsd: '30.00' })
+    expect(ok.status).toBe(200)
+    expect(ok.body).toMatchObject({ ok: true, credits: '30.00', grossUsd: '30.90', providerFeeBps: 300, requiredUsdc: '30.30' })
+  })
+
+  it('gross $1,200.00 quotes; $1,200.01 is too large and the cap is never shown', async () => {
+    const at = await quote({ amountUsd: '1165.04' })
+    expect(at.status).toBe(200)
+    expect(at.body.grossUsd).toBe('1200.00')
+    const over = await quote({ amountUsd: '1165.05' })
+    expect(over.status).toBe(422)
+    expect(over.body.code).toBe('AMOUNT_TOO_LARGE')
+    expect(JSON.stringify(over.body)).not.toMatch(/1,?200/)
+  })
+
+  it('3% counted once and cent-ceil rounding; xmrAmount = gross / reference', async () => {
+    const r = await quote({ amountUsd: '33.33' })
+    expect(r.status).toBe(200)
+    expect(r.body.grossUsd).toBe('34.33')
+    expect(r.body.requiredUsdc).toBe('33.67')
+    // 34.33 / 340 = 0.100970588... -> rounded UP to 8 decimals
+    expect(r.body.xmrAmount).toBe('0.10097059')
+    expect(r.body.referencePrice).toBe('340.00')
+    expect(r.body.feeLabel).toBe('estimated_provider_fee')
+    expect(r.body.providersSupported).toEqual(['wagyu', 'changenow'])
+    expect(Date.parse(r.body.validUntil) - Date.parse(r.body.quotedAt)).toBe(60_000)
+  })
+
+  it('auto-routes to the highest eligible estimate (Wagyu Base here)', async () => {
+    const r = await quote({ amountUsd: '50.00' })
+    expect(r.body).toMatchObject({ provider: 'wagyu', chainId: 8453, tokenSymbol: 'USDC', credits: '50.00', grossUsd: '51.50' })
+  })
+
+  it('one provider down: the other is used', async () => {
+    w.wagyuDown = true
+    w.changenowLossBps = { 8453: 150, 42161: 100 }
+    const r = await quote({ amountUsd: '50.00' })
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ provider: 'changenow', chainId: 42161 })
+  })
+
+  it('both down, or nothing above required + margin: NO_ROUTE', async () => {
+    w.wagyuDown = true
+    w.changenowDown = true
+    expect((await quote({ amountUsd: '50.00' })).body.code).toBe('NO_ROUTE')
+    resetWorld()
+    w.wagyuLossBps = { 8453: 300, 42161: 300 }
+    w.changenowLossBps = { 8453: 400, 42161: 400 }
+    const r = await quote({ amountUsd: '50.00' })
+    expect(r.status).toBe(503)
+    expect(r.body).toMatchObject({ code: 'NO_ROUTE', message: 'XMR Beta is temporarily unavailable for this amount.' })
+  })
+
+  it('reference price unavailable or more than 5% off the provider valuation: fail closed', async () => {
+    w.price = null
+    expect((await quote({ amountUsd: '50.00' })).body.code).toBe('NO_ROUTE')
+    resetWorld()
+    w.wagyuValuationPrice = 300 // reference 340 is 13% above Wagyu's own valuation
+    expect((await quote({ amountUsd: '50.00' })).body.code).toBe('NO_ROUTE')
+  })
+
+  it('every round is logged with both providers on both chains', async () => {
+    const r = await quote({ amountUsd: '50.00' })
+    const log = JSON.parse((env.MPP_STORE as any).map.get(`xmrb:quote:${r.body.quoteId}`))
+    expect(log.providers).toHaveLength(4)
+    expect(log.providers.map((p: any) => `${p.provider}:${p.chainId}`).sort()).toEqual(['changenow:42161', 'changenow:8453', 'wagyu:42161', 'wagyu:8453'])
+    expect(log.referencePrice).toBe('340.00000000')
+    expect(log.outcome).toBe('ok')
+    expect(log.providers.find((p: any) => p.provider === 'changenow').fee.allIn).toBe(true)
+  })
+
+  it('by link: the link amount is authoritative; Stripe and short-lived links refused', async () => {
+    w.linkAmount = '75.00'
+    const r = await quote({ url: LINK })
+    expect(r.body.credits).toBe('75.00')
+    const stripe = await quote({ url: 'https://crypto.stripe.com/pay/abc123' })
+    expect(stripe.body.code).toBe('LINK_NOT_SUPPORTED')
+    w.linkLifeMs = 99 * 60_000
+    const short = await quote({ url: LINK })
+    expect(short.status).toBe(422)
+    expect(short.body.code).toBe('LINK_EXPIRING')
+  })
+})
+
+describe('order', () => {
+  it('creates ONE provider order to the Rozo receive address and returns pay instructions', async () => {
+    const o = await quotedOrder()
+    expect(o.status).toBe(200)
+    expect(o.body).toMatchObject({
+      ok: true, reused: false, provider: 'wagyu', chainId: 8453, tokenSymbol: 'USDC', depositAddress: DEPOSIT,
+      extraId: null, credits: '50.00', grossUsd: '51.50', providerFeeBps: 300, rozoPaymentId: 'rozo-1',
+    })
+    expect(o.body.orderId).toMatch(/^xmr_[0-9a-f]{24}$/)
+    expect(JSON.stringify(o.body)).not.toContain('0123456789abcdef0123') // provider session never leaves
+    expect(w.wagyuCreates).toHaveLength(1)
+    expect(w.wagyuCreates[0]).toMatchObject({ toAddress: RECEIVE_BASE, refundAddress: REFUND, toChainId: 8453 })
+    // The Rozo order is the ordinary create-invoice order, USDC on the chosen chain, tagged.
+    expect(w.intentsCreates).toHaveLength(1)
+    expect(w.intentsCreates[0]).toMatchObject({ orderId: PL, source: { chainId: '8453', tokenSymbol: 'USDC', amount: '50.5' } })
+    expect(w.intentsCreates[0].metadata.client).toBe('xmr-beta')
+    expect((env.MPP_STORE as any).map.has(`xmrb:tag:${PL}`)).toBe(true)
+    // Expiry: min(provider 60 min, Rozo expiry - 5 min)
+    expect(Date.parse(o.body.expiresAt)).toBeLessThanOrEqual(Date.now() + 55 * 60_000 + 1_000)
+  })
+
+  it('double click / replay returns the same order; the provider is called once', async () => {
+    const a = await quotedOrder()
+    const b = await order({ url: LINK, refundAddress: REFUND })
+    expect(b.status).toBe(200)
+    expect(b.body).toMatchObject({ reused: true, orderId: a.body.orderId, depositAddress: DEPOSIT })
+    // Even if the price moved meanwhile, a replay is not re-quoted.
+    w.price = '200.00'
+    const c = await order({ url: LINK, refundAddress: REFUND })
+    expect(c.body.orderId).toBe(a.body.orderId)
+    expect(w.wagyuCreates).toHaveLength(1)
+  })
+
+  it('concurrent clicks: exactly one provider create', async () => {
+    const qq = await quote({ url: LINK })
+    const body = { url: LINK, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider }
+    const rs = await Promise.all([order(body), order(body), order(body)])
+    expect(w.wagyuCreates).toHaveLength(1)
+    const okIds = new Set(rs.filter((r) => r.status === 200).map((r) => r.body.orderId))
+    expect(okIds.size).toBeLessThanOrEqual(1)
+    for (const r of rs) if (r.status !== 200) expect(r.body.code).toBe('ORDER_IN_PROGRESS')
+  })
+
+  it('create timeout: never retried, no address shown, a later click may try again (max 2 per 30 min)', async () => {
+    w.wagyuCreate = 'timeout'
+    const a = await quotedOrder()
+    expect(a.status).toBe(502)
+    expect(a.body.code).toBe('PROVIDER_CREATE_UNKNOWN')
+    expect(a.body.depositAddress).toBeUndefined()
+    expect(w.wagyuCreates).toHaveLength(1)
+    const rec = await readLinkRecord(env, PL)
+    expect(rec.attempts[0].state).toBe('create_unknown')
+    // Recovery: the next explicit click creates a new attempt.
+    w.wagyuCreate = 'ok'
+    const b = await quotedOrder()
+    expect(b.status).toBe(200)
+    expect(w.wagyuCreates).toHaveLength(2)
+  })
+
+  it('5xx is unknown, 4xx is a refusal; a third provider attempt within 30 min is refused', async () => {
+    w.wagyuCreate = 'http500'
+    expect((await quotedOrder()).body.code).toBe('PROVIDER_CREATE_UNKNOWN')
+    w.wagyuCreate = 'http400'
+    expect((await quotedOrder()).body.code).toBe('PROVIDER_CREATE_FAILED')
+    w.wagyuCreate = 'ok'
+    const third = await quotedOrder()
+    expect(third.status).toBe(429)
+    expect(third.body.code).toBe('TOO_MANY_ATTEMPTS')
+    expect(w.wagyuCreates).toHaveLength(2)
+  })
+
+  it('destination or amount mismatch: address never shown, attempt marked, nothing reusable', async () => {
+    for (const mode of ['wrong_dest', 'wrong_amount'] as const) {
+      resetWorld()
+      env = makeEnv()
+      w.wagyuCreate = mode
+      const o = await quotedOrder()
+      expect(o.status).toBe(502)
+      expect(o.body.code).toBe('PROVIDER_RESPONSE_MISMATCH')
+      expect(JSON.stringify(o.body)).not.toContain(DEPOSIT)
+      const rec = await readLinkRecord(env, PL)
+      expect(rec.attempts[0].state).toBe('mismatch')
+      expect((env.MPP_STORE as any).map.has(`xmrb:tag:${PL}`)).toBe(false)
+    }
+  })
+
+  it('Rozo order rotated by another tab while the swap was created: address never shown', async () => {
+    w.rotateOnCreate = true
+    const o = await quotedOrder()
+    expect(o.status).toBe(502)
+    expect(o.body.code).toBe('PROVIDER_RESPONSE_MISMATCH')
+    expect(JSON.stringify(o.body)).not.toContain(DEPOSIT)
+    expect((await readLinkRecord(env, PL)).attempts[0].state).toBe('mismatch')
+  })
+
+  it('QUOTE_CHANGED: price moved > 0.5%, provider changed, or link amount differs from the typed amount', async () => {
+    const qq = await quote({ url: LINK })
+    // 1. XMR price fell 2%: more XMR is needed than the user accepted.
+    w.price = '333.00'
+    const moved = await order({ url: LINK, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: 'wagyu' })
+    expect(moved.status).toBe(409)
+    expect(moved.body.code).toBe('QUOTE_CHANGED')
+    expect(moved.body.quote.xmrAmount).not.toBe(qq.body.xmrAmount)
+    // 2. Provider changed.
+    w.price = '340.00'
+    const prov = await order({ url: LINK, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: 'changenow' })
+    expect(prov.body.code).toBe('QUOTE_CHANGED')
+    // 3. Typed $40, the link says $50.
+    const typed = await quote({ amountUsd: '40.00' })
+    const diff = await order({ url: LINK, refundAddress: REFUND, quoteId: typed.body.quoteId, acceptedXmrAmount: '9', acceptedProvider: 'wagyu' })
+    expect(diff.body.code).toBe('QUOTE_CHANGED')
+    expect(diff.body.quote.credits).toBe('50.00')
+    expect(w.wagyuCreates).toHaveLength(0)
+    expect(w.intentsCreates).toHaveLength(0)
+  })
+
+  it('refund address must be a valid Monero mainnet address', async () => {
+    const r = await order({ url: LINK, refundAddress: REFUND.slice(0, -1) + 'f' })
+    expect(r.status).toBe(400)
+    expect(r.body.code).toBe('INVALID_REFUND_ADDRESS')
+  })
+
+  it('ChangeNOW route: payout address checked, extra id passed through', async () => {
+    w.wagyuDown = true
+    w.changenowLossBps = { 8453: 100, 42161: 150 }
+    const o = await quotedOrder()
+    expect(o.status).toBe(200)
+    expect(o.body).toMatchObject({ provider: 'changenow', chainId: 8453, depositAddress: DEPOSIT, extraId: null })
+    expect(w.changenowCreates[0]).toMatchObject({ address: RECEIVE_BASE, refundAddress: REFUND, toNetwork: 'base', flow: 'standard', fromCurrency: 'xmr' })
+  })
+})
+
+describe('XMR lock', () => {
+  it('blocks create-invoice from reusing or rotating the order while the swap is active', async () => {
+    const o = await quotedOrder()
+    expect(o.status).toBe(200)
+    for (const source of [{ chainId: '8453', tokenSymbol: 'USDC' }, { chainId: '42161', tokenSymbol: 'USDC' }, undefined]) {
+      const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, source }), env)
+      const b = (await r.json()) as any
+      expect(r.status, JSON.stringify(b)).toBe(409)
+      expect(b.code, JSON.stringify(b)).toBe('XMR_SWAP_ACTIVE')
+      expect(b.rozoPaymentId).toBe('rozo-1')
+      expect(JSON.stringify(b)).not.toContain(RECEIVE_BASE)
+    }
+    expect(w.intentsCreates).toHaveLength(1)
+  })
+
+  it('blocks a TRON / TON alpha option for the link', async () => {
+    await quotedOrder()
+    const r = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), env)
+    expect(r.status).toBe(409)
+    expect(((await r.json()) as any).code).toBe('XMR_SWAP_ACTIVE')
+  })
+
+  it('still holds after the kill switch is turned off (rollback keeps in-flight swaps safe)', async () => {
+    await quotedOrder()
+    const off = { ...env, XMR_BETA_ENABLED: 'false' } as Env
+    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK }), off)
+    expect(r.status).toBe(409)
+  })
+
+  it('releases once the provider refunds; a failed attempt never locks', async () => {
+    const o = await quotedOrder()
+    w.wagyuStatus = { status: 'refunded', customerState: { kind: 'refunded' }, refund: { txHash: 'abc', chainId: 0, toAddress: REFUND } }
+    const s = await status(o.body.orderId)
+    expect(s.body.state).toBe('refunded')
+    expect(s.body.refund).toEqual({ state: 'refunded', txHash: 'abc' })
+    const rec = await readLinkRecord(env, PL)
+    expect(rec.attempts[0].state).toBe('released')
+    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), env)
+    const b = (await r.json()) as any
+    expect(r.status, JSON.stringify(b)).toBe(200)
+    expect(b).toMatchObject({ reused: true, rozoPaymentId: 'rozo-1' })
+  })
+
+  it('unreadable lock: fail closed while on, open while off', async () => {
+    // Only the XMR instances fail; the gate and checkout-control keep working.
+    const real = makeAtomicStoreMock()
+    const broken = {
+      idFromName: (name: string) => ({ name }),
+      get: (id: { name: string }) => id.name.startsWith('xmr-beta:')
+        ? { fetch: async () => new Response('down', { status: 500 }) }
+        : real.get(real.idFromName(id.name)),
+    }
+    const on = makeEnv({ ATOMIC_STORE: broken })
+    const r1 = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK }), on)
+    expect(r1.status).toBe(503)
+    expect(((await r1.json()) as any).code).toBe('XMR_LOCK_UNVERIFIED')
+    const off = makeEnv({ ATOMIC_STORE: broken, XMR_BETA_ENABLED: undefined })
+    const r2 = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), off)
+    expect(r2.status).toBe(200)
+  })
+})
+
+describe('status', () => {
+  it('maps provider progress and never reports credits from provider status alone', async () => {
+    const o = await quotedOrder()
+    w.wagyuStatus = { status: 'awaiting_deposit', depositObserved: true, observedDepositAmount: '151470590000', confirmations: 3, requiredConfirmations: 10, customerState: { kind: 'processing' } }
+    let s = await status(o.body.orderId)
+    expect(s.body).toMatchObject({ state: 'deposit_detected', confirmations: 3, requiredConfirmations: 10 })
+    expect(s.body.message).toMatch(/Do not pay again/)
+    resetXmrStatusCache()
+    w.wagyuStatus = { status: 'completed', customerState: { kind: 'completed' }, actualOutput: '51020000', receivingTxHash: '0xabc' }
+    s = await status(o.body.orderId)
+    expect(s.body).toMatchObject({ state: 'usdc_sent', usdcSent: '51.020000', payoutTxHash: '0xabc' })
+    // Rozo pays out and the router paid the invoice: only now credits_delivered.
+    resetXmrStatusCache()
+    const row = w.rows.get('rozo-1')
+    row.status = 'payment_payout_completed'
+    row.source.amountReceived = '51.02'
+    s = await status(o.body.orderId)
+    expect(s.body.state).toBe('usdc_sent')
+    resetXmrStatusCache()
+    await (env.MPP_STORE as any).put(`invoice-fulfillment:${PL}`, JSON.stringify({ status: 'paid' }))
+    s = await status(o.body.orderId)
+    expect(s.body.state).toBe('credits_delivered')
+    expect(s.body.rozo).toMatchObject({ status: 'payment_payout_completed', amountReceived: '51.02' })
+  })
+
+  it('expired without deposit shows expired; unknown order 404; credential never exposed', async () => {
+    const o = await quotedOrder()
+    const rec = await readLinkRecord(env, PL)
+    expect(rec.attempts[0].credential).toBe('0123456789abcdef0123')
+    vi.useFakeTimers({ now: Date.now() + 70 * 60_000, toFake: ['Date'] })
+    w.wagyuStatus = { status: 'expired', customerState: { kind: 'expired' } }
+    const s = await status(o.body.orderId)
+    expect(s.body.state).toBe('expired')
+    expect(JSON.stringify(s.body)).not.toContain('0123456789abcdef0123')
+    const missing = await status('xmr_000000000000000000000000')
+    expect(missing.status).toBe(404)
+  })
+})
