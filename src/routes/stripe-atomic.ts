@@ -112,6 +112,22 @@ export async function casCommit(env: Env, key: string, expectedVersion: number, 
 }
 
 /**
+ * One versioned commit (set or delete) with no read and no retry. On a
+ * conflict the DO answers the current value and version, so a caller that
+ * guesses the version can loop without a separate /read (xmr-beta-store.ts).
+ */
+export async function casCommitOp(
+  env: Env,
+  key: string,
+  expectedVersion: number,
+  op: 'set' | 'delete',
+  value: string | undefined,
+  instance?: string,
+): Promise<CommitResponse> {
+  return doPost<CommitResponse>(env, '/commit', { key, expectedVersion, op, ...(op === 'set' ? { value } : {}) }, instance)
+}
+
+/**
  * Delete `key` only while it still holds exactly `expectedValue` (re-read and
  * compared per attempt). true = deleted, false = the value changed or the key
  * is gone.

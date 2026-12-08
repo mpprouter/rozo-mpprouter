@@ -24,14 +24,16 @@
  *   XMR swap is being created or is active, and an XMR swap never starts while
  *   a checkout request is mid-flight. A lease that is never released (the
  *   isolate died) expires after CHECKOUT_LEASE_MS.
- *   An unreadable record always fails CLOSED, whatever the kill switch says:
- *   the switch only gates creating new swaps.
+ *   In XMR_BETA_MODE "on" and "draining" an unreadable record fails CLOSED.
+ *   In "off" none of this runs (no store access on the checkout path); "off"
+ *   may only be set once no swap has been in flight for Rozo order expiry +
+ *   XMR_LOCK_GRACE_MS (operating rule in the README).
  *
  * This module must not import create-invoice.ts or webhook.ts: both import it.
  */
 
 import type { Env } from '../index'
-import { casDeleteIfValue, casRead, casUpdate } from './stripe-atomic'
+import { casCommitOp, casRead, casUpdate } from './stripe-atomic'
 import type { XmrChainId, XmrProvider } from './xmr-beta-pricing'
 
 // Keys also carry the id, so they stay distinct even if instances share storage.
@@ -223,7 +225,7 @@ function randomId(): string {
 }
 
 export type CheckoutLease =
-  | { ok: true; linkId: string | null; holder: string | null }
+  | { ok: true; linkId: string | null; holder: string | null; version?: number; value?: string | null }
   | { ok: false; response: Response }
 
 function lockedResponse(linkId: string, rozoPaymentId: string | null): Response {
@@ -247,56 +249,118 @@ function unverifiedResponse(linkId: string): Response {
   }), { status: 503, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'retry-after': '5' } })
 }
 
+type CasOp = { op: 'set'; value: string } | { op: 'delete' } | { op: 'noop' }
+
 /**
- * Take a checkout lease on `linkId` before any order read or write. Refused
- * (409 XMR_SWAP_ACTIVE) while an XMR attempt locks the link; 503 when the
- * record cannot be read or written, whatever XMR_BETA_ENABLED says. No link
- * id, or no ATOMIC_STORE binding (unit tests of unrelated routes): no lease.
+ * Versioned CAS loop that starts from a GUESSED state instead of a /read:
+ * the commit is sent straight away, and a conflict answer carries the real
+ * value and version for the next try. With a right guess this is ONE Durable
+ * Object round trip. `fn` must be pure and re-runnable.
+ */
+async function casFromGuess<R>(
+  env: Env,
+  key: string,
+  instance: string,
+  guess: { value: string | null; version: number },
+  fn: (current: string | null) => { change: CasOp; result: R },
+): Promise<{ result: R; version: number; value: string | null }> {
+  let state = guess
+  for (let i = 0; i < 6; i++) {
+    const { change, result } = fn(state.value)
+    if (change.op === 'noop') {
+      // A noop decided on a guess is only trusted after confirming the guess.
+      if (i === 0 && guess.version === 0 && guess.value === null) {
+        const real = await casRead(env, key, instance)
+        if (real.version !== 0 || real.value !== null) {
+          state = real
+          continue
+        }
+      }
+      return { result, version: state.version, value: state.value }
+    }
+    const r = await casCommitOp(env, key, state.version, change.op, change.op === 'set' ? change.value : undefined, instance)
+    if (r.ok) return { result, version: state.version + 1, value: change.op === 'set' ? change.value : null }
+    state = { value: r.value, version: r.version }
+  }
+  throw new Error('xmr-beta cas exhausted retries')
+}
+
+export type LeaseHandle = { linkId: string | null; holder: string | null; version?: number; value?: string | null }
+
+/**
+ * Take a checkout lease on `linkId` before any order read or write.
+ *   - XMR_BETA_MODE "off": returns at once, no store access (pre-XMR behaviour).
+ *   - "draining" / "on": refused (409 XMR_SWAP_ACTIVE) while an XMR attempt
+ *     locks the link; 503 XMR_LOCK_UNVERIFIED when the record cannot be read
+ *     or written (fail closed). One round trip for a link with no history
+ *     (the commit is sent with a guessed empty state), two otherwise.
+ * No link id, or no ATOMIC_STORE binding (unit tests of unrelated routes): no lease.
  */
 export async function acquireCheckoutLease(env: Env, linkId: string | null | undefined, now = Date.now()): Promise<CheckoutLease> {
+  if (xmrBetaMode(env) === 'off') return { ok: true, linkId: null, holder: null }
   if (!linkId || !hasAtomicStore(env)) return { ok: true, linkId: null, holder: null }
   const holder = randomId()
   try {
-    const r = await updateLinkRecord<{ locked: XmrAttempt } | 'leased'>(env, linkId, (rec) => {
+    const r = await casFromGuess<{ locked: XmrAttempt } | 'leased'>(env, swapKey(linkId), linkInstance(linkId), { value: null, version: 0 }, (current) => {
+      const rec = parseRecord(current, linkId)
       const a = latestAttempt(rec)
-      if (a && attemptLocks(a, now)) return { next: null, result: { locked: a } }
+      if (a && attemptLocks(a, now)) return { change: { op: 'noop' }, result: { locked: a } }
       const leases = liveLeases(rec, now)
       leases[holder] = now + CHECKOUT_LEASE_MS
-      return { next: { ...rec, leases }, result: 'leased' }
+      return { change: { op: 'set', value: JSON.stringify({ ...rec, leases }) }, result: 'leased' }
     })
-    if (r !== 'leased') return { ok: false, response: lockedResponse(linkId, r.locked.rozoPaymentId ?? null) }
-    return { ok: true, linkId, holder }
+    if (r.result !== 'leased') return { ok: false, response: lockedResponse(linkId, r.result.locked.rozoPaymentId ?? null) }
+    return { ok: true, linkId, holder, version: r.version, value: r.value }
   } catch {
     return { ok: false, response: unverifiedResponse(linkId) }
   }
 }
 
-/** Release a lease. Never throws; a lease left behind expires on its own. */
-export async function releaseCheckoutLease(env: Env, lease: { linkId: string | null; holder: string | null }): Promise<void> {
+/**
+ * Release a lease. Never throws; a lease left behind expires on its own.
+ * Starts from the state the lease wrote, so it is ONE round trip unless
+ * someone else wrote in between. When nothing else is stored for the link the
+ * value is deleted, so ordinary checkouts leave no per-link record behind.
+ */
+export async function releaseCheckoutLease(env: Env, lease: LeaseHandle): Promise<void> {
   const { linkId, holder } = lease
   if (!linkId || !holder || !hasAtomicStore(env)) return
   try {
     const now = Date.now()
-    const written = await casUpdate<string | null>(env, swapKey(linkId), (current) => {
+    const guess = typeof lease.version === 'number' ? { value: lease.value ?? null, version: lease.version } : await casRead(env, swapKey(linkId), linkInstance(linkId))
+    await casFromGuess(env, swapKey(linkId), linkInstance(linkId), guess, (current) => {
       const rec = parseRecord(current, linkId)
-      if (!rec.leases || !(holder in rec.leases)) return { op: 'noop', result: null }
+      if (!rec.leases || !(holder in rec.leases)) return { change: { op: 'noop' }, result: null }
       const leases = liveLeases(rec, now)
       delete leases[holder]
       const next: XmrLinkRecord = { ...rec, leases }
       if (Object.keys(leases).length === 0) delete next.leases
-      const value = JSON.stringify(next)
-      return { op: 'set', value, result: isEmpty(next) ? value : null }
-    }, linkInstance(linkId))
-    // Nothing else is stored for this link: drop the record so ordinary
-    // checkouts leave no per-link state behind.
-    if (written) await casDeleteIfValue(env, swapKey(linkId), written, linkInstance(linkId))
+      return { change: isEmpty(next) ? { op: 'delete' } : { op: 'set', value: JSON.stringify(next) }, result: null }
+    })
   } catch {
     console.warn('[xmr-beta] checkout lease release failed (expires on its own)')
   }
 }
 
-export function xmrBetaEnabled(env: { XMR_BETA_ENABLED?: string }): boolean {
-  return String(env.XMR_BETA_ENABLED ?? '').trim().toLowerCase() === 'true'
+export type XmrBetaMode = 'off' | 'draining' | 'on'
+
+/**
+ * XMR_BETA_MODE (ROUTER_CONFIG_JSON). Missing or unknown = "off".
+ *   off:      no XMR work anywhere (no lease, no lock read, no receipt-guard
+ *             read); quote and order answer 503.
+ *   draining: no new swaps (quote and order 503), but leases, lock checks and
+ *             the receipt guard are fully active and fail closed. Rollback
+ *             state while swaps are in flight.
+ *   on:       everything active.
+ */
+export function xmrBetaMode(env: { XMR_BETA_MODE?: string }): XmrBetaMode {
+  const v = String(env.XMR_BETA_MODE ?? '').trim().toLowerCase()
+  return v === 'on' || v === 'draining' ? v : 'off'
+}
+
+/** New swaps (quote, order) are accepted only in "on". */
+export function xmrBetaEnabled(env: { XMR_BETA_MODE?: string }): boolean {
+  return xmrBetaMode(env) === 'on'
 }
 
 // ── XMR origin (read by the receipt guard) ───────────────────────────────────
@@ -315,6 +379,9 @@ export type XmrOrigin = 'xmr' | 'not_xmr' | 'unknown'
  * answered without a read. A read error is `unknown`: the caller must not pay.
  */
 export async function xmrOriginOf(env: Env, linkId: string, order: any): Promise<XmrOrigin> {
+  // "off": no XMR work on the settlement path (see xmrBetaMode for the rule
+  // that "off" is only set when no swap has been in flight for long enough).
+  if (xmrBetaMode(env) === 'off') return 'not_xmr'
   const chain = String(order?.source?.chainId ?? order?.source_chain_id ?? '')
   const token = String(order?.source?.tokenSymbol ?? order?.source_token_symbol ?? '').toUpperCase()
   if ((chain !== '8453' && chain !== '42161') || token !== 'USDC') return 'not_xmr'

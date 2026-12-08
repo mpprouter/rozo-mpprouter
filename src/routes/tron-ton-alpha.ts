@@ -44,7 +44,7 @@ import { forwardedClientHintHeader } from './client-hint-forward'
 import { readDeviceId } from './device-id-forward'
 import { attributionMetadata, buildOrderAttribution, forwardedAttributionField } from './order-attribution'
 import { BASE_FUNDER_ADDRESS } from '../funder-address'
-import { acquireCheckoutLease, releaseCheckoutLease } from './xmr-beta-store'
+import { acquireCheckoutLease, releaseCheckoutLease, type LeaseHandle } from './xmr-beta-store'
 
 // Tiered funders: a new alpha order's business order (its payout destination)
 // is routed by routeFunder, kind tron_ton_alpha, exactly like a Coinbase
@@ -539,7 +539,7 @@ export async function handleTronTonAlphaOption(
 ): Promise<Response> {
   // Checkout lease (xmr-beta-store.ts), taken inside before the upstream
   // allocation and released here whatever the answer.
-  const lease = { linkId: null as string | null, holder: null as string | null }
+  const lease: LeaseHandle = { linkId: null, holder: null }
   try {
     return await alphaOption(request, env, note, lease)
   } finally {
@@ -551,7 +551,7 @@ async function alphaOption(
   request: Request,
   env: Env,
   note: CreateFailureNote,
-  lease: { linkId: string | null; holder: string | null },
+  lease: LeaseHandle,
 ): Promise<Response> {
   if (request.method !== 'POST') return json(405, { error: 'Method not allowed' })
   if (!env.ROZO_INTENTS_API_KEY || !env.PAYINVOICE_ADMIN_SECRET) {
@@ -670,8 +670,7 @@ async function alphaOption(
   {
     const taken = await acquireCheckoutLease(env, invoiceKey)
     if (!taken.ok) return taken.response
-    lease.linkId = taken.linkId
-    lease.holder = taken.holder
+    Object.assign(lease, { linkId: taken.linkId, holder: taken.holder, version: taken.version, value: taken.value })
   }
   const pricing = resolveCheckoutPricing(parseUsdcAtomic(amount), merchant, env.CHECKOUT_WEB_FEE_BPS)
   note.invoiceAtomic = pricing.originalAtomic

@@ -16,8 +16,9 @@
  * only. The only new money rule lives in webhook.ts: an XMR-tagged order is
  * never settled while its confirmed receipt is below the invoice amount.
  *
- * Kill switch XMR_BETA_ENABLED (absent = off): quote and order answer 503;
- * status keeps answering for orders already created. Nothing else changes.
+ * Switch XMR_BETA_MODE ("off" | "draining" | "on", missing = "off"): quote
+ * and order only in "on"; status always answers for orders already created.
+ * "off" does no XMR work anywhere else either (xmr-beta-store.ts xmrBetaMode).
  */
 
 import type { Env } from '../index'

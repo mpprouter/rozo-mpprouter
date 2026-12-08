@@ -480,10 +480,10 @@ export interface Env extends GiftEnv {
   CHECKOUT_AGENT_BETA_CHANNEL_SECRET?: string
   CHECKOUT_AGENT_BETA_FEE_BPS?: string
 
-  // XMR Beta (routes/xmr-beta.ts). Kill switch: exactly "true" turns quote and
-  // order on; absent or anything else = off (status keeps answering). Low-risk
-  // config, so it may live in ROUTER_CONFIG_JSON.
-  XMR_BETA_ENABLED?: string
+  // XMR Beta (routes/xmr-beta.ts). Tri-state "off" | "draining" | "on"
+  // (missing or unknown = "off"): see xmrBetaMode in routes/xmr-beta-store.ts
+  // and the README operating rule. Low-risk config, lives in ROUTER_CONFIG_JSON.
+  XMR_BETA_MODE?: string
   // ChangeNOW partner API key (Worker secret of exactly this name). Absent =
   // ChangeNOW is simply unavailable and Wagyu alone is quoted.
   CHANGENOWAPI_KEY?: string
@@ -1459,7 +1459,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
       }
 
       // XMR Beta (third-party XMR swap into the link's ordinary Rozo order).
-      // quote and order are off unless XMR_BETA_ENABLED is "true"; status
+      // quote and order are off unless XMR_BETA_MODE is "on"; status
       // always answers for orders already created.
       if (url.pathname === XMR_BETA_QUOTE_PATH) return handleXmrBetaQuote(request, env)
       if (url.pathname === XMR_BETA_ORDER_PATH) return handleXmrBetaOrder(request, env)

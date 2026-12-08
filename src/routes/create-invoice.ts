@@ -98,7 +98,7 @@ import {
   type ZecRailMode,
 } from './native-sources'
 import { normalizeContactEmail } from './contact-email'
-import { acquireCheckoutLease, releaseCheckoutLease } from './xmr-beta-store'
+import { acquireCheckoutLease, releaseCheckoutLease, type LeaseHandle } from './xmr-beta-store'
 import { isCeloChain } from './celo-finality'
 import {
   attributionMetadata,
@@ -1652,7 +1652,7 @@ export async function handleCreateInvoice(
   // Checkout lease (xmr-beta-store.ts) taken inside, released here whatever
   // the answer, so an XMR swap can never start while this request mutates the
   // link's order, and this request never mutates it while a swap is active.
-  const lease = { linkId: null as string | null, holder: null as string | null }
+  const lease: LeaseHandle = { linkId: null, holder: null }
   let res: Response
   try {
     res = await handleCreateInvoiceTimed(request, env, timer, ctx, internal?.xmrBetaInternal === true, lease)
@@ -1714,7 +1714,7 @@ async function handleCreateInvoiceTimed(
   timer: StageTimer,
   ctx?: ExecutionContext,
   xmrBetaInternal = false,
-  lease: { linkId: string | null; holder: string | null } = { linkId: null, holder: null },
+  lease: LeaseHandle = { linkId: null, holder: null },
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return json(405, { error: 'Method not allowed' })
@@ -2251,13 +2251,13 @@ async function handleCreateInvoiceTimed(
   // right after the read-only quote, before any order read or write. Refused
   // while an XMR swap is being created or is active (its provider sends USDC
   // to the order's current address, so no other checkout may reuse, rotate or
-  // replace that order), and 503 when the lock cannot be verified. The XMR
-  // route's own call already holds the link and skips this.
+  // replace that order), and 503 when the lock cannot be verified. With
+  // XMR_BETA_MODE "off" this returns at once without touching any store. The
+  // XMR route's own call already holds the link and skips this.
   if (!xmrBetaInternal) {
     const taken = await acquireCheckoutLease(env, linkId)
     if (!taken.ok) return taken.response
-    lease.linkId = taken.linkId
-    lease.holder = taken.holder
+    Object.assign(lease, { linkId: taken.linkId, holder: taken.holder, version: taken.version, value: taken.value })
   }
 
   // External link deadline for the checkout page (`linkExpiresAt`). Started

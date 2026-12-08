@@ -43,7 +43,8 @@ type Seed = { rozoPaymentId: string; state: XmrAttemptState }
 
 /** Env whose per-link record holds the given XMR attempts (strongly consistent DO mock). */
 async function env(seeds: Seed[] = []): Promise<Env> {
-  const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: makeAtomicStoreMock() } as unknown as Env
+  // "draining" (or "on") is what activates the guard; "off" is tested separately.
+  const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: makeAtomicStoreMock(), XMR_BETA_MODE: 'draining' } as unknown as Env
   if (seeds.length) {
     await updateLinkRecord(e, PL, (rec) => ({
       next: {
@@ -103,6 +104,13 @@ describe('receipt guard (webhook binding)', () => {
     expect(released.ok).toBe(false)
   })
 
+  it('mode "off": the guard does no XMR work at all (no store read), even for an XMR order', async () => {
+    const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: brokenStore, XMR_BETA_MODE: 'off' } as unknown as Env
+    expect(await xmrReceiptGuard(e, PL, { id: ROZO, ...inBand }, 50_000_000n)).toBeNull()
+    const missing = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: brokenStore } as unknown as Env
+    expect(await xmrReceiptGuard(missing, PL, { id: ROZO, ...inBand }, 50_000_000n)).toBeNull()
+  })
+
   it('origin is bound to the rozoPaymentId: a later non-XMR order on the same link keeps normal tolerance', async () => {
     // An earlier XMR swap on this link paid into another Rozo order.
     const e = await env([{ rozoPaymentId: 'rozo-earlier-xmr', state: 'released' }])
@@ -136,7 +144,7 @@ describe('receipt guard (webhook binding)', () => {
   })
 
   it('store unreadable: a possible XMR destination (Base / Arbitrum USDC) is deferred (retryable), never paid, never terminal', async () => {
-    const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: brokenStore } as unknown as Env
+    const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: brokenStore, XMR_BETA_MODE: 'on' } as unknown as Env
     for (const chain of ['8453', '42161']) {
       const r = await bind(e, src('50.50', chain))
       expect(r.ok, chain).toBe(false)
@@ -148,7 +156,7 @@ describe('receipt guard (webhook binding)', () => {
   })
 
   it('store unreadable: orders that cannot be an XMR destination are unaffected (no read)', async () => {
-    const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: brokenStore } as unknown as Env
+    const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: brokenStore, XMR_BETA_MODE: 'on' } as unknown as Env
     expect(await xmrReceiptGuard(e, PL, { id: ROZO, source: { chainId: '137', tokenSymbol: 'USDC', amountReceived: '1' } }, 50_000_000n)).toBeNull()
     expect(await xmrReceiptGuard(e, PL, { id: ROZO, source: { chainId: '8453', tokenSymbol: 'ETH' } }, 50_000_000n)).toBeNull()
     expect(await xmrReceiptGuard(e, PL, { id: ROZO, source: { chainId: 'lightning', tokenSymbol: 'BTC' } }, 50_000_000n)).toBeNull()

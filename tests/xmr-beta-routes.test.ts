@@ -21,6 +21,7 @@ import { resetXmrProviderCaches } from '../src/routes/xmr-beta-providers'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { handleTronTonAlphaOption } from '../src/routes/tron-ton-alpha'
 import { readLinkRecord, xmrOriginOf } from '../src/routes/xmr-beta-store'
+import { xmrReceiptGuard } from '../src/routes/webhook'
 import { createQuoteReceipt } from '../src/routes/quote-receipt'
 import { formatUsdcAtomic, parseUsdcAtomic, resolveCheckoutPricing } from '../src/routes/checkout-web-pricing'
 
@@ -261,7 +262,7 @@ function makeEnv(extra: Record<string, unknown> = {}): Env {
     ROZO_INTENTS_API_KEY: 'test-intents-key',
     CHECKOUT_WEB_FEE_BPS: '100',
     CHANGENOWAPI_KEY: 'test-changenow-key',
-    XMR_BETA_ENABLED: 'true',
+    XMR_BETA_MODE: 'on',
     ATOMIC_STORE: makeAtomicStoreMock(),
     MPP_STORE: kv(),
     ...extra,
@@ -335,20 +336,33 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('kill switch', () => {
-  it('off: quote and order answer 503 XMR_BETA_DISABLED and call nothing', async () => {
-    for (const v of [undefined, 'false', 'TRUE ', '1']) {
-      const e = makeEnv({ XMR_BETA_ENABLED: v })
+/** Wraps a store and records every Durable Object instance a request touches. */
+function countingStore(inner = makeAtomicStoreMock()) {
+  const calls: string[] = []
+  const ns = {
+    idFromName: (name: string) => ({ name }),
+    get: (id: { name: string }) => {
+      const stub = inner.get(inner.idFromName(id.name))
+      return { fetch: (req: Request) => { calls.push(id.name); return stub.fetch(req) } }
+    },
+  }
+  return { ns, calls, xmrCalls: () => calls.filter((n) => n.startsWith('xmr-beta:')).length }
+}
+
+describe('mode switch (XMR_BETA_MODE)', () => {
+  it('quote and order only in "on"; off, draining, missing and unknown answer 503 and call nothing', async () => {
+    for (const v of [undefined, 'off', 'draining', 'true', 'bogus', ' ON ']) {
+      const e = makeEnv({ XMR_BETA_MODE: v })
       const fetchSpy = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
       fetchSpy.mockClear()
       const qq = await quote({ amountUsd: '50.00' }, e)
       const oo = await order({ url: LINK, refundAddress: REFUND }, e)
-      if (v === 'TRUE ') {
-        // trimmed and case-insensitive "true" is on
+      if (v === ' ON ') {
+        // trimmed and case-insensitive "on" is on
         expect(qq.status).toBe(200)
         continue
       }
-      expect(qq.status).toBe(503)
+      expect(qq.status, String(v)).toBe(503)
       expect(qq.body.code).toBe('XMR_BETA_DISABLED')
       expect(oo.status).toBe(503)
       expect(oo.body.code).toBe('XMR_BETA_DISABLED')
@@ -356,17 +370,47 @@ describe('kill switch', () => {
     }
   })
 
-  it('off: status still answers for an order created while it was on', async () => {
+  it('status still answers in "off" and "draining" for an order created while "on"', async () => {
     const o = await quotedOrder()
     expect(o.status).toBe(200)
-    const off = { ...env, XMR_BETA_ENABLED: 'false' } as Env
-    const s = await status(o.body.orderId, off)
-    expect(s.status).toBe(200)
-    expect(s.body.state).toBe('awaiting_deposit')
+    for (const mode of ['off', 'draining']) {
+      resetXmrStatusCache()
+      const s = await status(o.body.orderId, { ...env, XMR_BETA_MODE: mode } as Env)
+      expect(s.status).toBe(200)
+      expect(s.body.state).toBe('awaiting_deposit')
+    }
   })
 
-  it('off: create-invoice for a link with no XMR swap behaves exactly as before', async () => {
-    const off = makeEnv({ XMR_BETA_ENABLED: undefined })
+  it('"off": create-invoice, TRON / TON and the receipt guard make ZERO XMR store calls', async () => {
+    const store = countingStore()
+    const off = makeEnv({ XMR_BETA_MODE: 'off', ATOMIC_STORE: store.ns })
+    const ci = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), off)
+    expect(ci.status).toBe(200)
+    await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), off)
+    const row = w.rows.get('rozo-1')
+    expect(await xmrReceiptGuard(off, PL, { ...row, source: { ...row.source, amountReceived: '49.50' } }, 50_000_000n)).toBeNull()
+    expect(store.xmrCalls()).toBe(0)
+    // Every store call that did happen is a pre-existing one (abuse gate, checkout switches).
+    expect(store.calls.every((n) => !n.startsWith('xmr-beta:'))).toBe(true)
+  })
+
+  it('round trips per create-invoice: "off" 0; "on" 2 for a new link, 3 for a link with history', async () => {
+    const store = countingStore()
+    const on = makeEnv({ ATOMIC_STORE: store.ns })
+    const receipt = await signedReceipt('50.00')
+    await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: receipt }), on)
+    expect(store.xmrCalls()).toBe(2) // acquire (guessed empty, 1) + release (delete, 1)
+    const before = store.xmrCalls()
+    await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: receipt }), on)
+    expect(store.xmrCalls() - before).toBe(3) // acquire (conflict, retry: 2) + release (1)
+    const draining = makeEnv({ ATOMIC_STORE: store.ns, XMR_BETA_MODE: 'draining' })
+    const b2 = store.xmrCalls()
+    await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: receipt }), draining)
+    expect(store.xmrCalls() - b2).toBe(3)
+  })
+
+  it('"off": create-invoice for a link with no XMR swap behaves exactly as before', async () => {
+    const off = makeEnv({ XMR_BETA_MODE: undefined })
     const on = makeEnv()
     const run = async (e: Env, withReceipt: boolean) => {
       resetWorld()
@@ -641,11 +685,18 @@ describe('XMR lock', () => {
     expect(((await r.json()) as any).code).toBe('XMR_SWAP_ACTIVE')
   })
 
-  it('still holds after the kill switch is turned off (rollback keeps in-flight swaps safe)', async () => {
+  it('"draining" keeps the lock (rollback state while swaps are in flight); "off" skips it, which is why on -> off is forbidden', async () => {
     await quotedOrder()
-    const off = { ...env, XMR_BETA_ENABLED: 'false' } as Env
-    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK }), off)
+    const draining = { ...env, XMR_BETA_MODE: 'draining' } as Env
+    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK }), draining)
     expect(r.status).toBe(409)
+    expect(((await r.json()) as any).code).toBe('XMR_SWAP_ACTIVE')
+    const alpha = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), draining)
+    expect(alpha.status).toBe(409)
+    // Documented hazard: in "off" nothing XMR is checked, so the lock is not enforced.
+    const off = { ...env, XMR_BETA_MODE: 'off' } as Env
+    const r2 = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), off)
+    expect(((await r2.json()) as any).code).not.toBe('XMR_SWAP_ACTIVE')
   })
 
   it('releases once the provider refunds; a failed attempt never locks', async () => {
@@ -662,7 +713,7 @@ describe('XMR lock', () => {
     expect(b).toMatchObject({ reused: true, rozoPaymentId: 'rozo-1' })
   })
 
-  it('unreadable lock: fail closed whether the switch is on or off (the switch only gates new swaps)', async () => {
+  it('unreadable lock: fail closed in "on" and "draining"; "off" never reads it', async () => {
     // Only the XMR instances fail; the gate and checkout-control keep working.
     const real = makeAtomicStoreMock()
     const broken = {
@@ -675,13 +726,16 @@ describe('XMR lock', () => {
     const r1 = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK }), on)
     expect(r1.status).toBe(503)
     expect(((await r1.json()) as any).code).toBe('XMR_LOCK_UNVERIFIED')
-    const off = makeEnv({ ATOMIC_STORE: broken, XMR_BETA_ENABLED: undefined })
-    const r2 = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), off)
+    const draining = makeEnv({ ATOMIC_STORE: broken, XMR_BETA_MODE: 'draining' })
+    const r2 = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), draining)
     expect(r2.status).toBe(503)
     expect(((await r2.json()) as any).code).toBe('XMR_LOCK_UNVERIFIED')
-    const alpha = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), off)
+    const alpha = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), draining)
     expect(alpha.status).toBe(503)
     expect(w.intentsCreates).toHaveLength(0)
+    const off = makeEnv({ ATOMIC_STORE: broken, XMR_BETA_MODE: 'off' })
+    const r3 = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), off)
+    expect(r3.status).toBe(200)
   })
 
   it('a normal checkout leaves no per-link record behind (lease released and record dropped)', async () => {

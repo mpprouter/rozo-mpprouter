@@ -212,12 +212,36 @@ than the backend takes):
 `GET /status?orderId=`. The user's XMR goes to a third-party swap provider
 (Wagyu or ChangeNOW, auto-routed by the best eligible estimate), which sends
 native USDC on Base or Arbitrum to the receive address of the ordinary Rozo
-order for that link (created or reused through create-invoice, tagged
-`metadata.client = "xmr-beta"`). Settlement is the existing pipeline.
+order for that link (created or reused through create-invoice, labelled
+`metadata.client = "xmr-beta"` for analytics). Settlement is the existing
+pipeline.
 
-- Kill switch `XMR_BETA_ENABLED` in `ROUTER_CONFIG_JSON` ("false" in this
-  file). Off: quote and order answer 503 `XMR_BETA_DISABLED`, status keeps
-  answering. Rollback = set it to "false" and deploy.
+Mode switch `XMR_BETA_MODE` in `ROUTER_CONFIG_JSON` (missing or unknown =
+`off`):
+
+| Mode | quote / order | status | lease and lock in create-invoice, TRON / TON | receipt guard |
+| --- | --- | --- | --- | --- |
+| `off` (shipped) | 503 `XMR_BETA_DISABLED` | answers | not run: no store access, pre-XMR behaviour | not run |
+| `draining` | 503 `XMR_BETA_DISABLED` | answers | active, fail closed | active, unreadable = deferred |
+| `on` | active | answers | active, fail closed | active, unreadable = deferred |
+
+Operating rule:
+1. First deploy ships `off`.
+2. Launch = `on` (after the deploy steps in the PR are done).
+3. Rollback = `draining`, never `off`. Go from `draining` to `off` only after
+   no attempt has been `active` for at least (Rozo order expiry + 65 min) and
+   `status` shows no in-flight swap.
+4. `on` to `off` directly is forbidden while any swap is in flight: in `off`
+   the per-link lock is not checked, so checkout could rotate an order a
+   provider is still paying into, and the receipt guard is skipped, so an
+   underpaid XMR order would be settled in full under the normal tolerance.
+   Nothing enforces this in code (that would put a store read back on the hot
+   path); it is an ops rule.
+
+- Cost on the existing checkout path: `off` adds no Durable Object round
+  trip to create-invoice or TRON / TON; `on` / `draining` add 2 (a link with
+  no XMR history: the lease is committed against a guessed empty state, the
+  release deletes it) or 3 (a link with history: one conflict retry).
 - Limits are code constants in `src/routes/xmr-beta-pricing.ts`: $30 credits
   minimum (shown), $1,200 gross maximum (credits plus the 3% provider fee,
   never shown). `XMR_BETA_MIN_CREDITS_USD` / `XMR_BETA_MAX_GROSS_USD` may only
@@ -227,8 +251,8 @@ order for that link (created or reused through create-invoice, tagged
   create-invoice and the TRON / TON alpha option take a short checkout lease
   before touching the link's order; the XMR claim is refused while a lease is
   live, and a lease is refused (409 `XMR_SWAP_ACTIVE`) while a swap is being
-  created or is active. An unreadable record answers 503
-  `XMR_LOCK_UNVERIFIED`, whatever the switch says. A swap releases early only
+  created or is active. In `on` and `draining` an unreadable record answers
+  503 `XMR_LOCK_UNVERIFIED`. A swap releases early only
   when the provider reports `refunded` or the invoice is paid and the Rozo
   payout completed; otherwise at Rozo order expiry + 65 min.
 - Receipt guard (`xmrReceiptGuard` in `src/routes/webhook.ts`): the Rozo order
@@ -239,7 +263,8 @@ order for that link (created or reused through create-invoice, tagged
   (retryable, not terminal). Every other order is unchanged.
 - Shared-egress budgets (Wagyu limits per egress identity): 20 quote rounds
   per minute, 4 creates per minute, 3 Wagyu creates per 30 minutes. Over
-  budget = 429 `RATE_LIMITED`, no provider call.
+  budget = 429 `RATE_LIMITED`, no provider call. Without a Wagyu integrator
+  key this caps XMR Beta at about 3 Wagyu orders per 30 minutes overall.
 - Late, split, wrong-chain or wrong-token arrivals have no new automation:
   they fall into the existing manual reconciliation, and status shows
   `review` with hi@rozo.ai.
