@@ -566,7 +566,14 @@ async function run(req: Request, env: Env): Promise<any> {
     const p = handleRozoWebhook(req, env)
     let done = false
     p.then(() => (done = true), () => (done = true))
-    for (let i = 0; i < 200 && !done; i++) {
+    // Pump until the handler settles. The handler also awaits real async work
+    // (WebCrypto runs on the libuv threadpool), so a fixed iteration count can
+    // run out before it reaches a faked sleep (the presign retry delay) under
+    // CI load, leaving that timer unadvanced and the test hung. Bound by real
+    // time instead (Date is not faked here) and fail with a clear message.
+    const deadline = Date.now() + 4_000
+    while (!done) {
+      if (Date.now() > deadline) throw new Error('run(): webhook handler did not settle within 4 s of real time')
       await new Promise((r) => setImmediate(r))
       await vi.advanceTimersByTimeAsync(1_000)
     }
