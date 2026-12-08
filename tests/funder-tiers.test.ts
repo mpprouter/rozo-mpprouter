@@ -23,6 +23,7 @@ import {
   BASE_FUNDER_ADDRESS,
   FUNDER_COINBASE_ORDER_CAP_ATOMIC,
   FUNDER_ORDER_CAP_ATOMIC,
+  FUNDER_STABLE_ORDER_CAP_ATOMIC,
   funderOrderCapAtomic,
   RETIRED_FUNDER_ADDRESS_20261124,
   checksumFunderAddress,
@@ -135,9 +136,20 @@ describe('mirrored selector vs shared vectors', () => {
 
   it('order cap setting: ORDER_CAP_USD, coinbase kind FUNDER_COINBASE_ORDER_CAP_USD, garbage fails closed to $1,200, bands never move', () => {
     expect(FUNDER_ORDER_CAP_ATOMIC).toBe(orderCapAtomicFromUsd(ORDER_CAP_USD))
-    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(10700)
-    expect(FUNDER_COINBASE_ORDER_CAP_ATOMIC).toBe(10_700_000_000n)
+    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(5000)
+    expect(FUNDER_COINBASE_ORDER_CAP_ATOMIC).toBe(5_000_000_000n)
+    expect(FUNDER_STABLE_ORDER_CAP_ATOMIC).toBe(10_700_000_000n)
     expect(funderOrderCapAtomic('coinbase')).toBe(FUNDER_COINBASE_ORDER_CAP_ATOMIC)
+    // Coinbase: the stable ceiling only for an auto-return stablecoin source.
+    expect(funderOrderCapAtomic('coinbase', { chainId: '8453', tokenSymbol: 'USDC' })).toBe(FUNDER_STABLE_ORDER_CAP_ATOMIC)
+    expect(funderOrderCapAtomic('coinbase', { chainId: 900, tokenSymbol: 'usdt' })).toBe(FUNDER_STABLE_ORDER_CAP_ATOMIC)
+    for (const s of [{ chainId: '1500', tokenSymbol: 'USDC' }, { chainId: '728126428', tokenSymbol: 'USDT' }, { chainId: 'lightning', tokenSymbol: 'BTC' },
+      { chainId: '8453', tokenSymbol: 'ETH' }, { chainId: '9133', tokenSymbol: 'ZEC' }, { chainId: '8453' }, {}, null, undefined]) {
+      expect(funderOrderCapAtomic('coinbase', s as any), JSON.stringify(s)).toBe(FUNDER_COINBASE_ORDER_CAP_ATOMIC)
+    }
+    // Other kinds never take the stable ceiling, whatever the source.
+    expect(funderOrderCapAtomic('tron_ton_alpha', { chainId: '8453', tokenSymbol: 'USDC' })).toBe(FUNDER_ORDER_CAP_ATOMIC)
+    expect(funderOrderCapAtomic('stripe', { chainId: '8453', tokenSymbol: 'USDC' })).toBe(FUNDER_ORDER_CAP_ATOMIC)
     for (const k of ['tron_ton_alpha', 'stripe', 'bitrefill', 'other', 'x402', 'upi', '']) {
       expect(funderOrderCapAtomic(k), k).toBe(FUNDER_ORDER_CAP_ATOMIC)
     }

@@ -2333,7 +2333,9 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
   // check, byte-identical orders. On: the tier that will pay this Coinbase
   // invoice is the order's receiver; a refusal creates nothing. Checked
   // before any upstream operation (reuse, rotation or create).
-  const funder = resolveFunder(env, 'coinbase', invoiceAtomic)
+  // The ceiling depends on the requested source: STABLE_ORDER_CAP_USD only
+  // for an auto-return stablecoin, else FUNDER_COINBASE_ORDER_CAP_USD.
+  const funder = resolveFunder(env, 'coinbase', invoiceAtomic, source)
   if (!funder.ok) return funderRefusedResponse(funder.reason, { normalized_input: normalized, link_id_detected })
   // Per-source cap for non-native sources (stablecoins, Lightning): the
   // Coinbase funder ceiling is above ORDER_CAP_USD for transparent ZEC, so
@@ -2355,7 +2357,9 @@ async function handleCreateInvoiceTimed(request: Request, env: Env, timer: Stage
   const expectedReceiverFor = (row: any): string | undefined => {
     if (tierReceiver === undefined) return undefined
     const receiver = row?.destination?.receiverAddress ?? row?.destination_receiver_address
-    const payer = resolvePayingFunder(env, coinbaseOrderKind(row), invoiceAtomic, receiver)
+    // A reused order is (re)targeted to the requested source, so the cap is
+    // the requested source's (settlement re-checks the order's own source).
+    const payer = resolvePayingFunder(env, coinbaseOrderKind(row), invoiceAtomic, receiver, source)
     return payer.ok ? payer.address : 'not-a-paying-wallet'
   }
   // Shielded ZEC orders have their own cap (ZEC_SHIELDED_MAX_USD, default

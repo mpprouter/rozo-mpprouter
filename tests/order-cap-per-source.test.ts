@@ -20,10 +20,11 @@ import {
   STABLE_ORDER_CAP_USD,
   ZEC_MAX_USD,
   ZEC_SHIELDED_MAX_USD_DEFAULT,
+  isAutoReturnStableSource,
   nativeMaxUsdFor,
   orderCapUsdFor,
 } from '../src/routes/native-sources'
-import { FUNDER_COINBASE_ORDER_CAP_ATOMIC, FUNDER_ORDER_CAP_ATOMIC } from '../src/funder-address'
+import { FUNDER_COINBASE_ORDER_CAP_ATOMIC, FUNDER_ORDER_CAP_ATOMIC, FUNDER_STABLE_ORDER_CAP_ATOMIC } from '../src/funder-address'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 
@@ -180,11 +181,20 @@ describe('orderCapUsdFor: one customer-side cap per source', () => {
     expect(orderCapUsdFor('1500', 'USDC', '100')).toBe(ORDER_CAP_USD)
   })
 
-  it('the Coinbase funder ceiling is the largest customer-side cap; every other funder kind keeps ORDER_CAP_USD', () => {
-    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(10700)
-    expect(FUNDER_COINBASE_ORDER_CAP_ATOMIC).toBe(10_700_000_000n)
+  it('the Coinbase funder ceiling: stable ceiling = the stablecoin cap, else the largest non-stable cap; every other funder kind keeps ORDER_CAP_USD', () => {
+    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(5000)
+    expect(FUNDER_COINBASE_ORDER_CAP_ATOMIC).toBe(5_000_000_000n)
+    expect(FUNDER_STABLE_ORDER_CAP_ATOMIC).toBe(10_700_000_000n)
     expect(FUNDER_ORDER_CAP_ATOMIC).toBe(3_500_000_000n)
-    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(Math.max(ZEC_MAX_USD, ORDER_CAP_USD, ...Object.values(SOURCE_ORDER_CAP_USD)))
+    expect(STABLE_ORDER_CAP_USD).toBe(Math.max(...Object.values(SOURCE_ORDER_CAP_USD)))
+    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(Math.ceil(Math.max(ZEC_MAX_USD, ORDER_CAP_USD)))
+    for (const key of Object.keys(SOURCE_ORDER_CAP_USD)) {
+      const [t, c] = key.split('@')
+      expect(isAutoReturnStableSource(c, t), key).toBe(true)
+    }
+    for (const [c, t] of [['1500', 'USDC'], ['728126428', 'USDT'], ['-239', 'USDT'], ['42220', 'USDT'], ['5042', 'USDC'], ['lightning', 'BTC'], ['8453', 'ETH'], ['9133', 'ZEC'], ['8453', 'USDT'], [undefined, 'USDC'], ['8453', undefined]]) {
+      expect(isAutoReturnStableSource(c, t), `${t}@${c}`).toBe(false)
+    }
     expect(ZEC_MAX_USD).toBeLessThan(FUNDER_COINBASE_ORDER_CAP_USD)
     expect(ORDER_CAP_USD).toBeLessThanOrEqual(FUNDER_COINBASE_ORDER_CAP_USD)
     // Shielded ZEC never above the transparent cap.

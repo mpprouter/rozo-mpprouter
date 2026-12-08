@@ -740,6 +740,36 @@ describe('Coinbase settle: tiered funders', () => {
     }
   })
 
+  it('settle cap follows the order source: an auto-return stablecoin order up to 10,700 is paid by T3A; any other source above 5,000 is refused', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    for (const [source, amount] of [
+      // The stub funder balance is 10,000 USDC.
+      [{ chainId: '8453', tokenSymbol: 'USDC' }, '9990.00'],
+      [{ chainId: '900', tokenSymbol: 'USDT' }, '7000.00'],
+      [{ chainId: '1500', tokenSymbol: 'USDC' }, '4900.00'],
+    ] as const) {
+      const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { source: { amount, ...source }, destination: { amount, chainId: '8453', receiverAddress: T3A } }), amount)
+      const { env, kv } = makeEnv(TIERS)
+      await handleRozoWebhook(await signed(ev(amount)), env)
+      expect(seen.payBodies, JSON.stringify(source)).toEqual([{ payment_id: PL, expected_funder: T3A, rozo_payment_id: ROZO_ID }])
+      expect(rec(kv).status, JSON.stringify(source)).toBe('paid')
+    }
+    for (const [source, amount] of [
+      [{ chainId: '8453', tokenSymbol: 'USDC' }, '10700.01'],
+      [{ chainId: '1500', tokenSymbol: 'USDC' }, '5000.01'],
+      [{ chainId: '728126428', tokenSymbol: 'USDT' }, '6000.00'],
+      [{ chainId: 'lightning', tokenSymbol: 'BTC' }, '6000.00'],
+      [{ chainId: '8453', tokenSymbol: 'ETH' }, '6000.00'],
+      [{ chainId: '8453' }, '6000.00'],
+    ] as const) {
+      const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { source: { amount, ...source }, destination: { amount, chainId: '8453', receiverAddress: T3A } }), amount)
+      const { env, kv } = makeEnv(TIERS)
+      await handleRozoWebhook(await signed(ev(amount)), env)
+      expect(seen.payBodies, JSON.stringify(source)).toEqual([])
+      expect(rec(kv).status, JSON.stringify(source)).toBe('order_binding_failed')
+    }
+  })
+
   it('flag on: an order paid out to another wallet is refused, nothing paid', async () => {
     const other = '0x9999999999999999999999999999999999999999'
     const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { destination: { amount: '250.00', chainId: '8453', receiverAddress: other } }), '250.00')

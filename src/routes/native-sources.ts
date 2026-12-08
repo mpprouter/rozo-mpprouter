@@ -121,16 +121,18 @@ export const ORDER_CAP_USD = 3500
 export const ZEC_MAX_USD = 4999.99
 /**
  * Funder ceiling for an order-backed Coinbase invoice (funder-address.ts
- * funderOrderCapAtomic, kind 'coinbase'), on the invoice amount the funder
- * signs for. The largest customer-side cap of any source (the stablecoin
- * STABLE_ORDER_CAP_USD, 10,700); every other source stays at its own lower
- * cap through orderCapUsdFor. Must be <= the signer's ORDER_CAP_USD
- * (rozo-signer secret and KMS tier signer Lambda) and below the intents
- * merchant_destination_tiers T3A band. Every other funder kind (Stripe,
- * Bitrefill, TRON / TON alpha, no-order payments) keeps ORDER_CAP_USD.
- * History: 10700 (draft, stablecoins), 5000 (transparent ZEC 4,999.99).
+ * funderOrderCapAtomic, kind 'coinbase') whose pay-in source is NOT an
+ * auto-return stablecoin, on the invoice amount the funder signs for: the
+ * largest customer-side cap of those sources (transparent ZEC 4,999.99 on
+ * callerPays, so its invoice is below it); each stays at its own lower cap
+ * through orderCapUsdFor. Equal to the signer's COINBASE_ORDER_CAP_USD
+ * (rozo-signer secret and KMS tier signer Lambda). An order paid from an
+ * auto-return stablecoin (isAutoReturnStableSource) gets STABLE_ORDER_CAP_USD
+ * instead, at create and again at settle from the order's own source. Every
+ * other funder kind (Stripe, Bitrefill, TRON / TON alpha, no-order payments)
+ * keeps ORDER_CAP_USD.
  */
-export const FUNDER_COINBASE_ORDER_CAP_USD = 10700
+export const FUNDER_COINBASE_ORDER_CAP_USD = 5000
 
 export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
   '8453': { symbol: 'ETH', tokenAddress: '0x0000000000000000000000000000000000000000' },
@@ -667,6 +669,22 @@ export const SOURCE_ORDER_CAP_USD: Readonly<Record<string, number>> = {
   'USDT@56': STABLE_ORDER_CAP_USD,
   'USDC@900': STABLE_ORDER_CAP_USD, // Solana
   'USDT@900': STABLE_ORDER_CAP_USD,
+}
+
+/**
+ * True only for a source whose cap is STABLE_ORDER_CAP_USD (the auto-return
+ * stablecoins above). Missing or unknown chain / token is false. The funder
+ * ceiling for a Coinbase invoice is STABLE_ORDER_CAP_USD only for these
+ * (funder-address.ts funderOrderCapAtomic), so a Stellar, TRON, TON,
+ * Lightning or native order can never be signed above FUNDER_COINBASE_ORDER_CAP_USD
+ * even if it reached settlement with a larger invoice (e.g. an order rotated
+ * to another source directly through intents). Keep equal to the signer's
+ * AUTO_RETURN_STABLE_SOURCES (shawn-local-skills tier-signer refs.mjs and
+ * pay-invoice order-destination.ts).
+ */
+export function isAutoReturnStableSource(chainId: unknown, tokenSymbol: unknown): boolean {
+  if (chainId === undefined || chainId === null || typeof tokenSymbol !== 'string') return false
+  return SOURCE_ORDER_CAP_USD[`${tokenSymbol.toUpperCase()}@${String(chainId)}`] === STABLE_ORDER_CAP_USD
 }
 
 /**
