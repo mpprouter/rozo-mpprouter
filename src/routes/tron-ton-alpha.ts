@@ -44,7 +44,7 @@ import { forwardedClientHintHeader } from './client-hint-forward'
 import { readDeviceId } from './device-id-forward'
 import { attributionMetadata, buildOrderAttribution, forwardedAttributionField } from './order-attribution'
 import { BASE_FUNDER_ADDRESS } from '../funder-address'
-import { acquireCheckoutLease, releaseCheckoutLease, type LeaseHandle } from './xmr-beta-store'
+import { acquireCheckoutLease, fenceBeforeWrite, releaseCheckoutLease, writeFenceLostResponse, type LeaseHandle } from './xmr-beta-store'
 
 // Tiered funders: a new alpha order's business order (its payout destination)
 // is routed by routeFunder, kind tron_ton_alpha, exactly like a Coinbase
@@ -680,6 +680,16 @@ async function alphaOption(
     ? Promise.resolve(null)
     : resolveCoinbaseLinkExpiry(invoiceKey)
 
+  // XMR fencing (modes on / draining only): re-verify the lease right before
+  // the first write. Every write here (this allocation and the business order
+  // in tron-ton-alpha-order.ts) already carries an 8 s deadline, so the whole
+  // write phase (at most about 45 s) ends well inside the lease's 90 s write
+  // window (xmr-beta-store.ts).
+  if (lease.holder && lease.linkId) {
+    const ok = await fenceBeforeWrite(env, { kind: 'lease', linkId: lease.linkId, holder: lease.holder })
+    if (!ok) return writeFenceLostResponse(lease.linkId)
+  }
+
   let upstream: Response
   try {
     upstream = await fetch(TRON_TON_ALPHA_URL, {
@@ -689,6 +699,8 @@ async function alphaOption(
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     })
   } catch {
+    // Outcome unknown: release the lease into quarantine (no-op in mode off).
+    lease.tainted = true
     return fail(UPSTREAM_FALLBACK.status, UPSTREAM_FALLBACK.code, UPSTREAM_FALLBACK.message)
   }
   const data = (await upstream.json().catch(() => null)) as Record<string, any> | null

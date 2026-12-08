@@ -65,6 +65,7 @@ import { createSwap, fetchKrakenXmrBidE8, quoteProvider, readSwap, type Provider
 import {
   XMR_CLIENT_LABEL,
   XMR_CREATING_STALE_MS,
+  LAPSE_QUARANTINE_MS,
   XMR_LOCK_GRACE_MS,
   XMR_MAX_ATTEMPTS,
   attemptsInWindow,
@@ -457,7 +458,10 @@ function swapActive(a: XmrAttempt): Response {
 /** Decision for an existing record, before anything new is created. */
 function existingDecision(a: XmrAttempt | null, now: number): Response | 'proceed' {
   if (!a) return 'proceed'
-  if (a.state === 'creating' && now - a.claimedAt < XMR_CREATING_STALE_MS) return inProgress()
+  // A claim still owned, or lapsed but inside its quarantine, or a failed
+  // attempt whose Rozo-order write may still land: nobody else may start.
+  if (typeof a.quarantineUntil === 'number' && now < a.quarantineUntil) return inProgress()
+  if (a.state === 'creating' && now - a.claimedAt < XMR_CREATING_STALE_MS + LAPSE_QUARANTINE_MS) return inProgress()
   if (a.state === 'active') {
     const live = a.expiresAt ? Date.parse(a.expiresAt) > now : false
     if (live) return json(200, orderBody(a, true))
@@ -483,6 +487,7 @@ async function ensureRozoOrder(
   env: Env,
   link: ResolvedLink,
   chainId: XmrChainId,
+  orderId: string,
 ): Promise<{ ok: true; order: RozoOrder } | { ok: false; status: number; code: string; message: string }> {
   const secret = env.PAYINVOICE_ADMIN_SECRET
   if (!secret) return { ok: false, status: 500, code: 'SERVER_MISCONFIGURED', message: 'XMR Beta is not configured.' }
@@ -515,7 +520,12 @@ async function ensureRozoOrder(
   })
   let res: Response
   try {
-    res = await handleCreateInvoice(inner, env, undefined, { xmrBetaInternal: true })
+    // Every Rozo-order write inside is fenced on this attempt's claim
+    // (re-verified in the DO, deadline-bound; xmr-beta-store.ts).
+    res = await handleCreateInvoice(inner, env, undefined, {
+      xmrBetaInternal: true,
+      fence: { kind: 'claim', linkId: link.linkId, orderId },
+    })
   } catch {
     return { ok: false, status: 502, code: 'ROZO_ORDER_FAILED', message: 'Could not prepare the checkout order. Try again shortly.' }
   }
@@ -524,6 +534,9 @@ async function ensureRozoOrder(
     const code = body?.code ?? body?.error?.code ?? ''
     if (res.status === 409 && (code === 'ORDER_ALREADY_ACTIVE' || code === 'PAYMENT_ALREADY_PAID')) {
       return { ok: false, status: 409, code, message: 'This payment link already has a payment in progress or is paid. Do not pay again.' }
+    }
+    if (code === 'ORDER_IN_PROGRESS' || code === 'ORDER_UPDATE_TIMEOUT') {
+      return { ok: false, status: res.status, code, message: 'This payment link is being updated. Wait a minute and try again.' }
     }
     if (res.status === 429 || res.status === 503) {
       return { ok: false, status: res.status, code: 'RATE_LIMITED', message: 'Too many requests. Please try again later.' }
@@ -687,9 +700,15 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   }
 
   // 4. The Rozo order (created or reused), pinned to USDC on the chosen chain.
-  const rozo = await ensureRozoOrder(request, env, link, q.chosen.chainId)
+  const rozo = await ensureRozoOrder(request, env, link, q.chosen.chainId, orderId)
   if (!rozo.ok) {
-    await failAttempt('failed', `rozo_${rozo.code}`)
+    // A Rozo-order write may have been sent and may still land (aborted or
+    // unknown outcome), so the link stays blocked for the quarantine instead
+    // of being released at once.
+    const quarantineUntil = Date.now() + LAPSE_QUARANTINE_MS
+    await patchAttempt(env, link.linkId, orderId, () => ({ state: 'failed', failure: `rozo_${rozo.code}`, quarantineUntil })).catch(() => {
+      console.warn('[xmr-beta] could not record attempt outcome', orderId, 'failed')
+    })
     return fail(rozo.status, rozo.code, rozo.message)
   }
 
@@ -754,19 +773,35 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   const rozoExp = Date.parse(rozo.order.expiresAt)
   const providerExp = outcome.swap.expiresAt ? Date.parse(outcome.swap.expiresAt) : Infinity
   const expiresAt = new Date(Math.min(providerExp, rozoExp - ROZO_EXPIRY_MARGIN_MS)).toISOString()
-  const active = await patchAttempt(env, link.linkId, orderId, (a) =>
-    a.state === 'creating'
-      ? {
-          state: 'active',
-          providerOrderId: outcome.swap.providerOrderId,
-          credential: outcome.swap.credential,
-          depositAddress: outcome.swap.depositAddress,
-          extraId: outcome.swap.extraId,
-          expiresAt,
-          lockUntil: rozoExp + XMR_LOCK_GRACE_MS,
-        }
-      : null,
-  ).catch(() => null)
+  // Activate only while this attempt still OWNS its claim (latest attempt,
+  // still `creating`, claim not lapsed, no checkout lease taken since): a
+  // claim that lapsed during a slow provider call may already have let a
+  // checkout request in, so its address is never shown.
+  const activateAt = Date.now()
+  const active = await updateLinkRecord<XmrAttempt | null>(env, link.linkId, (rec) => {
+    const i = rec.attempts.findIndex((x) => x.orderId === orderId)
+    const cur = i >= 0 ? rec.attempts[i] : null
+    const owned =
+      cur !== null &&
+      i === rec.attempts.length - 1 &&
+      cur.state === 'creating' &&
+      activateAt - cur.claimedAt < XMR_CREATING_STALE_MS &&
+      Object.keys(liveLeases(rec, activateAt)).length === 0
+    if (!owned || !cur) return { next: null, result: null }
+    const next: XmrAttempt = {
+      ...cur,
+      state: 'active',
+      providerOrderId: outcome.swap.providerOrderId,
+      credential: outcome.swap.credential,
+      depositAddress: outcome.swap.depositAddress,
+      extraId: outcome.swap.extraId,
+      expiresAt,
+      lockUntil: rozoExp + XMR_LOCK_GRACE_MS,
+    }
+    const attempts = [...rec.attempts]
+    attempts[i] = next
+    return { next: { ...rec, attempts }, result: next }
+  }).catch(() => null)
   if (!active || active.state !== 'active' || active.depositAddress !== outcome.swap.depositAddress) {
     await alertOps(env, `provider order created but not recorded (${q.chosen.provider}, order ${orderId}). Address NOT shown.`)
     return fail(502, 'PROVIDER_CREATE_UNKNOWN', `The order could not be saved. Do not send XMR. Try again, or contact ${CONTACT}.`)

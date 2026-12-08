@@ -239,9 +239,10 @@ Operating rule:
    path); it is an ops rule.
 
 - Cost on the existing checkout path: `off` adds no Durable Object round
-  trip to create-invoice or TRON / TON; `on` / `draining` add 2 (a link with
-  no XMR history: the lease is committed against a guessed empty state, the
-  release deletes it) or 3 (a link with history: one conflict retry).
+  trip and no deadline to create-invoice or TRON / TON; `on` / `draining` add
+  2 (a link with no XMR history: the lease is committed against a guessed
+  empty state, the release deletes it) or 3 (a link with history: one
+  conflict retry), plus 1 read per order write (the fence check).
 - Limits are code constants in `src/routes/xmr-beta-pricing.ts`: $30 credits
   minimum (shown), $1,200 gross maximum (credits plus the 3% provider fee,
   never shown). `XMR_BETA_MIN_CREDITS_USD` / `XMR_BETA_MAX_GROSS_USD` may only
@@ -255,6 +256,22 @@ Operating rule:
   503 `XMR_LOCK_UNVERIFIED`. A swap releases early only
   when the provider reports `refunded` or the invoice is paid and the Rozo
   payout completed; otherwise at Rozo order expiry + 65 min.
+- Holder fencing (`on` / `draining` only; constants in
+  `src/routes/xmr-beta-store.ts`): a checkout lease lives 120 s and an XMR
+  `creating` claim 180 s. Right before every Rozo-order write (intents create,
+  `/checkout` rotation, the TRON / TON allocation) the holder re-verifies in
+  the Durable Object that it still owns its lock with at least 30 s left, and
+  the write is aborted after 15 s; otherwise it writes nothing and answers 409
+  `ORDER_IN_PROGRESS`. An aborted or failed-in-transit write answers 503
+  `ORDER_UPDATE_TIMEOUT` and the holder writes nothing more. A lock that
+  lapses, or a holder whose write had an unknown outcome, keeps blocking the
+  other side for a 30 s quarantine; a cleanly released lock has none. An XMR
+  attempt shows its address only if it still owns its claim at activation.
+  Residual risk: aborting a fetch does not prove the upstream did not apply
+  the write, and an upstream that applies it more than 30 s after the abort is
+  not covered. The XMR route's re-read of the Rozo order after the provider
+  create (address, chain, token unchanged) stays the last check before a
+  deposit address is shown; a write landing after that re-read is not caught.
 - Receipt guard (`xmrReceiptGuard` in `src/routes/webhook.ts`): the Rozo order
   that was shown as an XMR destination (by `rozoPaymentId`, from the record
   above) is never settled while its confirmed `amountReceived` is below the

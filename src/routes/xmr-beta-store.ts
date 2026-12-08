@@ -42,7 +42,35 @@ export const indexKey = (orderId: string) => `link:${orderId}`
 export const XMR_QUOTE_PREFIX = 'xmrb:quote:'
 const XMR_QUOTE_TTL_S = 90 * 24 * 3600
 
-/** A `creating` attempt older than this is stale (the request died mid-flight). */
+// ── Holder timing (fencing) ──────────────────────────────────────────────────
+//
+// A holder (checkout lease or XMR `creating` claim) may still be running when
+// its lock lapses. So, in modes "on" / "draining":
+//   - every Rozo-order write it makes is aborted after WRITE_DEADLINE_MS;
+//   - a write may START only while at least WRITE_START_MARGIN_MS of the
+//     holder's lock remain, re-verified in the Durable Object right before the
+//     write (fenceBeforeWrite). So every write is aborted at least
+//     WRITE_START_MARGIN_MS - WRITE_DEADLINE_MS = 15 s before the lock lapses;
+//   - a lock that LAPSES (not released) keeps blocking the other side for a
+//     further LAPSE_QUARANTINE_MS, so an aborted write that the upstream may
+//     still be finishing has time to land before anyone else starts. A cleanly
+//     released lock has no quarantine.
+// Budgets: a checkout lease lives 120 s, so its writes must start within the
+// first 90 s and are all aborted by 105 s; the XMR claim lives 180 s, so its
+// writes must start within 150 s and are aborted by 165 s. The other side may
+// proceed 30 s after the lapse at the earliest (150 s / 210 s).
+// Residual risk: aborting a fetch does not prove the upstream did not apply
+// the write; the XMR route's post-create re-read of the Rozo order stays the
+// last check before a deposit address is shown.
+
+/** Every Rozo-order write by a lock holder is aborted after this. */
+export const WRITE_DEADLINE_MS = 15_000
+/** A write may start only while at least this much of the holder's lock remains. */
+export const WRITE_START_MARGIN_MS = 30_000
+/** A lapsed (never released) lock keeps blocking the other side this much longer. */
+export const LAPSE_QUARANTINE_MS = 30_000
+
+/** A `creating` attempt is owned by its request for this long. */
 export const XMR_CREATING_STALE_MS = 3 * 60_000
 /**
  * After the Rozo order expires, an active swap keeps the link locked this
@@ -108,6 +136,8 @@ export interface XmrAttempt {
   expiresAt?: string
   lockUntil?: number
   failure?: string
+  /** Set when the attempt failed after a Rozo-order write may have been sent: blocks the link until then. */
+  quarantineUntil?: number
   lastView?: { state: string; providerState: string; at: number }
 }
 
@@ -131,18 +161,61 @@ export function latestAttempt(rec: XmrLinkRecord): XmrAttempt | null {
   return rec.attempts.length ? rec.attempts[rec.attempts.length - 1] : null
 }
 
-/** Whether this attempt locks the link against any other checkout path now. */
+/**
+ * Whether this attempt blocks the link for anyone else now (checkout and any
+ * other XMR attempt). A `creating` claim blocks while owned and for
+ * LAPSE_QUARANTINE_MS after it lapses.
+ */
 export function attemptLocks(a: XmrAttempt | null, now: number): boolean {
   if (!a) return false
-  if (a.state === 'creating') return now - a.claimedAt < XMR_CREATING_STALE_MS
+  if (typeof a.quarantineUntil === 'number' && now < a.quarantineUntil) return true
+  if (a.state === 'creating') return now - a.claimedAt < XMR_CREATING_STALE_MS + LAPSE_QUARANTINE_MS
   if (a.state === 'active') return typeof a.lockUntil === 'number' && now < a.lockUntil
   return false
 }
 
+/**
+ * Checkout leases that still block the XMR claim: owned ones and lapsed ones
+ * inside their quarantine. A released lease is removed from the record, so it
+ * never appears here.
+ */
 export function liveLeases(rec: XmrLinkRecord, now: number): Record<string, number> {
   const out: Record<string, number> = {}
-  for (const [k, until] of Object.entries(rec.leases ?? {})) if (typeof until === 'number' && until > now) out[k] = until
+  for (const [k, until] of Object.entries(rec.leases ?? {})) {
+    if (typeof until === 'number' && until + LAPSE_QUARANTINE_MS > now) out[k] = until
+  }
   return out
+}
+
+/** Who is about to write to a Rozo order while holding a lock on its link. */
+export type MutationFence =
+  | { kind: 'lease'; linkId: string; holder: string }
+  | { kind: 'claim'; linkId: string; orderId: string }
+
+export const WRITE_FENCE_LOST_CODE = 'ORDER_IN_PROGRESS'
+
+/**
+ * Re-verify, in the Durable Object, that the holder still owns its lock with
+ * at least WRITE_START_MARGIN_MS left, right before one Rozo-order write.
+ * Returns the AbortSignal (WRITE_DEADLINE_MS) the write must use, or null:
+ * then the holder must not write at all. Read errors return null.
+ */
+export async function fenceBeforeWrite(env: Env, fence: MutationFence, now = Date.now()): Promise<AbortSignal | null> {
+  try {
+    const rec = await readLinkRecord(env, fence.linkId)
+    let lapsesAt: number | null = null
+    if (fence.kind === 'lease') {
+      const until = rec.leases?.[fence.holder]
+      lapsesAt = typeof until === 'number' ? until : null
+    } else {
+      const a = latestAttempt(rec)
+      lapsesAt = a && a.orderId === fence.orderId && a.state === 'creating' ? a.claimedAt + XMR_CREATING_STALE_MS : null
+    }
+    if (lapsesAt === null || lapsesAt - now < WRITE_START_MARGIN_MS) return null
+    return AbortSignal.timeout(WRITE_DEADLINE_MS)
+  } catch {
+    return null
+  }
 }
 
 export function attemptsInWindow(rec: XmrLinkRecord, now: number): number {
@@ -285,7 +358,31 @@ async function casFromGuess<R>(
   throw new Error('xmr-beta cas exhausted retries')
 }
 
-export type LeaseHandle = { linkId: string | null; holder: string | null; version?: number; value?: string | null }
+export type LeaseHandle = {
+  linkId: string | null
+  holder: string | null
+  version?: number
+  value?: string | null
+  /** A fenced write was aborted or its outcome is unknown: release into quarantine. */
+  tainted?: boolean
+}
+
+function jsonError(status: number, code: string, message: string, linkId: string | null, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify({ ok: false, code, message, error: { code, message }, linkId }), {
+    status,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...extra },
+  })
+}
+
+/** The holder no longer owns its lock (or has too little of it left): nothing was written. */
+export function writeFenceLostResponse(linkId: string | null): Response {
+  return jsonError(409, WRITE_FENCE_LOST_CODE, 'This payment link is being updated by another checkout. Wait a few seconds and try again.', linkId, { 'retry-after': '30' })
+}
+
+/** A fenced write hit its deadline or failed in transit: its outcome is unknown, nothing more is written. */
+export function writeTimedOutResponse(linkId: string | null): Response {
+  return jsonError(503, 'ORDER_UPDATE_TIMEOUT', 'Updating the order took too long. Wait a minute and try again.', linkId, { 'retry-after': '60' })
+}
 
 /**
  * Take a checkout lease on `linkId` before any order read or write.
@@ -332,6 +429,17 @@ export async function releaseCheckoutLease(env: Env, lease: LeaseHandle): Promis
       const rec = parseRecord(current, linkId)
       if (!rec.leases || !(holder in rec.leases)) return { change: { op: 'noop' }, result: null }
       const leases = liveLeases(rec, now)
+      const until = rec.leases[holder]
+      if (lease.tainted || until <= now) {
+        // A write of this holder may still land upstream (aborted, unknown
+        // outcome, or the lease lapsed while it ran): do not release cleanly.
+        // Mark the lease lapsed now so it blocks the XMR claim for
+        // LAPSE_QUARANTINE_MS and then ages out.
+        if (until + LAPSE_QUARANTINE_MS <= now) delete leases[holder]
+        else leases[holder] = Math.min(until, now)
+        const next: XmrLinkRecord = { ...rec, leases }
+        return { change: { op: 'set', value: JSON.stringify(next) }, result: null }
+      }
       delete leases[holder]
       const next: XmrLinkRecord = { ...rec, leases }
       if (Object.keys(leases).length === 0) delete next.leases

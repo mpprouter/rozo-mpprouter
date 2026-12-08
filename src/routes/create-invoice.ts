@@ -98,7 +98,15 @@ import {
   type ZecRailMode,
 } from './native-sources'
 import { normalizeContactEmail } from './contact-email'
-import { acquireCheckoutLease, releaseCheckoutLease, type LeaseHandle } from './xmr-beta-store'
+import {
+  acquireCheckoutLease,
+  fenceBeforeWrite,
+  releaseCheckoutLease,
+  writeFenceLostResponse,
+  writeTimedOutResponse,
+  type LeaseHandle,
+  type MutationFence,
+} from './xmr-beta-store'
 import { isCeloChain } from './celo-finality'
 import {
   attributionMetadata,
@@ -1164,6 +1172,8 @@ async function rotateExistingSource(
   paymentId: string,
   source: ResolvedSource,
   timer?: StageTimer,
+  // XMR fencing deadline (modes on / draining only); absent = no deadline, as before.
+  signal?: AbortSignal,
 ): Promise<
   { ok: true; row: any } | { ok: false; code: string; message?: string; detected?: PaymentDetected }
 > {
@@ -1180,6 +1190,7 @@ async function rotateExistingSource(
         body: JSON.stringify({
           source: { chainId: source.chainId, tokenSymbol: source.tokenSymbol },
         }),
+        ...(signal ? { signal } : {}),
       },
     )
   } catch (err: any) {
@@ -1187,7 +1198,13 @@ async function rotateExistingSource(
     return { ok: false, code: `network_error (${err?.message ?? 'unknown error'})` }
   }
 
-  const text = await resp.text()
+  let text: string
+  try {
+    text = await resp.text()
+  } catch (err: any) {
+    if (!signal) throw err
+    return { ok: false, code: `network_error (${err?.message ?? 'body aborted'})` }
+  }
   if (timer) {
     timer.mark('upstream')
     timer.upstreamServerTiming = resp.headers.get('Server-Timing')
@@ -1646,7 +1663,8 @@ export async function handleCreateInvoice(
   ctx?: ExecutionContext,
   // Set only by the XMR Beta route (xmr-beta.ts), never from a request: that
   // caller holds the link's XMR lock itself, so the lock must not refuse it.
-  internal?: { xmrBetaInternal?: boolean },
+  // `fence` is the XMR claim this call writes under (fenceBeforeWrite).
+  internal?: { xmrBetaInternal?: boolean; fence?: MutationFence },
 ): Promise<Response> {
   const timer = new StageTimer()
   // Checkout lease (xmr-beta-store.ts) taken inside, released here whatever
@@ -1655,7 +1673,7 @@ export async function handleCreateInvoice(
   const lease: LeaseHandle = { linkId: null, holder: null }
   let res: Response
   try {
-    res = await handleCreateInvoiceTimed(request, env, timer, ctx, internal?.xmrBetaInternal === true, lease)
+    res = await handleCreateInvoiceTimed(request, env, timer, ctx, internal?.xmrBetaInternal === true, lease, internal?.fence)
   } finally {
     if (lease.holder) await releaseCheckoutLease(env, lease)
   }
@@ -1715,7 +1733,11 @@ async function handleCreateInvoiceTimed(
   ctx?: ExecutionContext,
   xmrBetaInternal = false,
   lease: LeaseHandle = { linkId: null, holder: null },
+  claimFence?: MutationFence,
 ): Promise<Response> {
+  // Set once a lock is held (lease below, or the XMR route's claim): every
+  // Rozo-order write is then re-verified and deadline-bound. Null in mode off.
+  let fence: MutationFence | null = claimFence ?? null
   if (request.method !== 'POST') {
     return json(405, { error: 'Method not allowed' })
   }
@@ -2258,6 +2280,7 @@ async function handleCreateInvoiceTimed(
     const taken = await acquireCheckoutLease(env, linkId)
     if (!taken.ok) return taken.response
     Object.assign(lease, { linkId: taken.linkId, holder: taken.holder, version: taken.version, value: taken.value })
+    if (taken.linkId && taken.holder) fence = { kind: 'lease', linkId: taken.linkId, holder: taken.holder }
   }
 
   // External link deadline for the checkout page (`linkExpiresAt`). Started
@@ -2821,8 +2844,16 @@ async function handleCreateInvoiceTimed(
         } else if (rowSource.chainId === 'lightning' && !lightningRotateOutEnabled(env)) {
           rotationFailure = 'lightning_not_rotatable'
         } else {
+          // XMR fencing (modes on / draining only; no fence otherwise).
+          const writeSignal = fence ? await fenceBeforeWrite(env, fence) : undefined
+          if (writeSignal === null) return writeFenceLostResponse(linkId)
           rotationAttempted = true
-          const rotated = await rotateExistingSource(env, String(existing.id), source, timer)
+          const rotated = await rotateExistingSource(env, String(existing.id), source, timer, writeSignal)
+          if (writeSignal && !rotated.ok && (writeSignal.aborted || /^network_error/.test(rotated.code))) {
+            // Outcome unknown: write nothing more, keep the lock quarantined.
+            lease.tainted = true
+            return writeTimedOutResponse(linkId)
+          }
           if (rotated.ok) {
             row = rotated.row
             rowSource = readRowSource(rotated.row)
@@ -3155,6 +3186,10 @@ async function handleCreateInvoiceTimed(
         },
   }
 
+  // XMR fencing (modes on / draining only; no fence otherwise).
+  const createSignal = fence ? await fenceBeforeWrite(env, fence) : undefined
+  if (createSignal === null) return writeFenceLostResponse(linkId)
+
   let intentsResp: Response
   try {
     intentsResp = await fetch(ROZO_INTENTS_URL, {
@@ -3167,9 +3202,15 @@ async function handleCreateInvoiceTimed(
         forwardedHint,
       ),
       body: JSON.stringify(intentsBody),
+      ...(createSignal ? { signal: createSignal } : {}),
     })
   } catch (err: any) {
     timer.mark('upstream')
+    if (createSignal) {
+      // Outcome unknown: write nothing more, keep the lock quarantined.
+      lease.tainted = true
+      return writeTimedOutResponse(linkId)
+    }
     return errorResponse(502, {
       code: 'INTENTS_API_FAILED',
       stage: 'create_unreachable',
@@ -3180,7 +3221,17 @@ async function handleCreateInvoiceTimed(
     })
   }
 
-  const intentsText = await intentsResp.text()
+  let intentsText: string
+  if (createSignal) {
+    try {
+      intentsText = await intentsResp.text()
+    } catch {
+      lease.tainted = true
+      return writeTimedOutResponse(linkId)
+    }
+  } else {
+    intentsText = await intentsResp.text()
+  }
   timer.mark('upstream')
   timer.upstreamServerTiming = intentsResp.headers.get('Server-Timing')
   if (!intentsResp.ok) {

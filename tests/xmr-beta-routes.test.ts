@@ -20,7 +20,14 @@ import {
 import { resetXmrProviderCaches } from '../src/routes/xmr-beta-providers'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { handleTronTonAlphaOption } from '../src/routes/tron-ton-alpha'
-import { readLinkRecord, xmrOriginOf } from '../src/routes/xmr-beta-store'
+import {
+  acquireCheckoutLease,
+  fenceBeforeWrite,
+  readLinkRecord,
+  releaseCheckoutLease,
+  updateLinkRecord,
+  xmrOriginOf,
+} from '../src/routes/xmr-beta-store'
 import { xmrReceiptGuard } from '../src/routes/webhook'
 import { createQuoteReceipt } from '../src/routes/quote-receipt'
 import { formatUsdcAtomic, parseUsdcAtomic, resolveCheckoutPricing } from '../src/routes/checkout-web-pricing'
@@ -54,6 +61,9 @@ interface World {
   providerCalls: number
   holdLookup: Gate | null
   holdWagyuCreate: Gate | null
+  createSignals: unknown[]
+  rotations: any[]
+  createThrows: boolean
 }
 
 interface Gate { p: Promise<void>; open: () => void; reached: Promise<void>; hit: () => void }
@@ -90,6 +100,9 @@ function resetWorld(): void {
     providerCalls: 0,
     holdLookup: null,
     holdWagyuCreate: null,
+    createSignals: [],
+    rotations: [],
+    createThrows: false,
   }
 }
 
@@ -212,6 +225,11 @@ function installFetch(): void {
         return row ? jsonRes(row) : jsonRes({ error: { code: 'paymentNotFound' } }, 404)
       }
       if (method === 'POST' && /payment-api\/?$/.test(url)) {
+        w.createSignals.push(init?.signal)
+        if (w.createThrows) {
+          w.createThrows = false
+          throw new DOMException('The operation timed out.', 'TimeoutError')
+        }
         w.intentsCreates.push(body)
         const id = `rozo-${w.intentsCreates.length}`
         const row = {
@@ -232,6 +250,20 @@ function installFetch(): void {
         }
         w.rows.set(id, row)
         w.byOrderId.set(body.orderId, row)
+        return jsonRes(row)
+      }
+      const rot = /\/payments\/([^/?]+)\/checkout$/.exec(url)
+      if (rot && method === 'POST') {
+        // Upstream rotation of an unpaid order onto another source.
+        w.rotations.push({ id: rot[1], source: body.source })
+        const row = w.rows.get(decodeURIComponent(rot[1]))
+        if (!row) return new Response('{}', { status: 404 })
+        row.source = {
+          ...row.source,
+          chainId: body.source.chainId,
+          tokenSymbol: body.source.tokenSymbol,
+          receiverAddress: body.source.chainId === '8453' ? RECEIVE_BASE : RECEIVE_ARB,
+        }
         return jsonRes(row)
       }
       const m = /\/payments\/([^/?]+)$/.exec(url)
@@ -394,15 +426,17 @@ describe('mode switch (XMR_BETA_MODE)', () => {
     expect(store.calls.every((n) => !n.startsWith('xmr-beta:'))).toBe(true)
   })
 
-  it('round trips per create-invoice: "off" 0; "on" 2 for a new link, 3 for a link with history', async () => {
+  it('round trips per create-invoice: "off" 0; "on" 2 + 1 per order write (fence re-check)', async () => {
     const store = countingStore()
     const on = makeEnv({ ATOMIC_STORE: store.ns })
     const receipt = await signedReceipt('50.00')
     await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: receipt }), on)
-    expect(store.xmrCalls()).toBe(2) // acquire (guessed empty, 1) + release (delete, 1)
+    // New link, fresh create: acquire (guessed empty, 1) + fence before the create (1) + release (delete, 1)
+    expect(store.xmrCalls()).toBe(3)
     const before = store.xmrCalls()
     await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: receipt }), on)
-    expect(store.xmrCalls() - before).toBe(3) // acquire (conflict, retry: 2) + release (1)
+    // Link with history, plain reuse (no write): acquire (conflict, retry: 2) + release (1)
+    expect(store.xmrCalls() - before).toBe(3)
     const draining = makeEnv({ ATOMIC_STORE: store.ns, XMR_BETA_MODE: 'draining' })
     const b2 = store.xmrCalls()
     await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: receipt }), draining)
@@ -891,5 +925,177 @@ describe('shared-egress provider budgets', () => {
     expect(ok).toEqual([200, 200, 200, 429])
     expect(w.wagyuCreates).toHaveLength(3)
     expect(w.intentsCreates).toHaveLength(3)
+  })
+})
+
+describe('holder fencing (round-2 review)', () => {
+  const S = 1_000
+  let t0 = 0
+  function at(ms: number): void {
+    vi.setSystemTime(t0 + ms)
+  }
+  beforeEach(() => {
+    t0 = Date.now()
+    vi.useFakeTimers({ now: t0, toFake: ['Date'] })
+  })
+
+  it('slow create-invoice past its lease budget cannot rotate after an XMR swap became active', async () => {
+    // An existing checkout order on Base.
+    const first = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), env)
+    expect(first.status).toBe(200)
+    // A second checkout tab asks for Arbitrum, takes its lease, then stalls.
+    w.holdLookup = makeGate()
+    const slow = handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, source: { chainId: '42161', tokenSymbol: 'USDC' }, quoteReceipt: await signedReceipt('50.00') }), env)
+    await w.holdLookup.reached
+    const gate = w.holdLookup
+    w.holdLookup = null
+    // Lease (120 s) lapsed and its quarantine (30 s) passed: XMR may start.
+    at(151 * S)
+    const xmr = await quotedOrder()
+    expect(xmr.status, JSON.stringify(xmr.body)).toBe(200)
+    expect(w.rows.get('rozo-1').source.chainId).toBe('8453')
+    // The stalled request resumes: its fence finds no lease and it writes nothing.
+    gate.open()
+    const r = await slow
+    expect(r.status).toBe(409)
+    expect(((await r.json()) as any).code).toBe('ORDER_IN_PROGRESS')
+    expect(w.rotations).toHaveLength(0)
+    expect(w.rows.get('rozo-1').source.chainId).toBe('8453')
+  })
+
+  it('slow XMR ensureRozoOrder past its claim budget cannot mutate after being superseded', async () => {
+    // Attempt A routes to Arbitrum; attempt B (later) to Base, so A would need a write (rotation).
+    w.wagyuLossBps = { 8453: 150, 42161: 100 }
+    w.holdLookup = makeGate()
+    const slowXmr = quotedOrder()
+    await w.holdLookup.reached // claim taken, internal create-invoice stalled before its write
+    const gate = w.holdLookup
+    w.holdLookup = null
+    // Claim (180 s) lapsed and its quarantine (30 s) passed: a new attempt may claim.
+    at(211 * S)
+    w.wagyuLossBps = { 8453: 100, 42161: 150 }
+    const fresh = await quotedOrder()
+    expect(fresh.status, JSON.stringify(fresh.body)).toBe(200)
+    expect(fresh.body.chainId).toBe(8453)
+    expect(w.intentsCreates).toHaveLength(1)
+    gate.open()
+    const old = await slowXmr
+    expect(old.status).toBe(409)
+    expect(old.body.code).toBe('ORDER_IN_PROGRESS')
+    // The superseded attempt neither created nor rotated anything.
+    expect(w.intentsCreates).toHaveLength(1)
+    expect(w.rotations).toHaveLength(0)
+    expect(w.rows.get('rozo-1').source.chainId).toBe('8453')
+    expect(w.wagyuCreates).toHaveLength(1)
+    const rec = await readLinkRecord(env, PL)
+    expect(rec.attempts[rec.attempts.length - 1].orderId).toBe(fresh.body.orderId)
+    expect(rec.attempts[rec.attempts.length - 1].state).toBe('active')
+  })
+
+  it('an XMR claim that lapsed during a slow provider create never shows its address', async () => {
+    w.holdWagyuCreate = makeGate()
+    const slow = quotedOrder()
+    await w.holdWagyuCreate.reached
+    at(211 * S) // claim (180 s) lapsed, quarantine (30 s) over
+    // Checkout gets in and rotates the order to Arbitrum.
+    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, source: { chainId: '42161', tokenSymbol: 'USDC' }, quoteReceipt: await signedReceipt('50.00') }), env)
+    expect(r.status).toBe(200)
+    expect(w.rows.get('rozo-1').source.chainId).toBe('42161')
+    w.holdWagyuCreate.open()
+    const o = await slow
+    expect(o.status).toBe(502)
+    expect(JSON.stringify(o.body)).not.toContain(DEPOSIT)
+  })
+
+  it('a lapsed claim with no rotation in between still does not activate', async () => {
+    w.holdWagyuCreate = makeGate()
+    const slow = quotedOrder()
+    await w.holdWagyuCreate.reached
+    at(181 * S)
+    w.holdWagyuCreate.open()
+    const o = await slow
+    expect(o.status).toBe(502)
+    expect(o.body.code).toBe('PROVIDER_CREATE_UNKNOWN')
+    expect(JSON.stringify(o.body)).not.toContain(DEPOSIT)
+  })
+
+  it('a lapsed checkout lease quarantines the XMR claim for 30 s; a tainted release too; a clean release does not', async () => {
+    const lapsed = await acquireCheckoutLease(env, PL)
+    expect(lapsed.ok).toBe(true)
+    at(125 * S) // lapsed, inside quarantine
+    expect((await quotedOrder()).body.code).toBe('ORDER_IN_PROGRESS')
+    at(151 * S)
+    expect((await quotedOrder()).status).toBe(200)
+  })
+
+  it('a tainted (aborted write) lease release quarantines; a clean release does not', async () => {
+    const PL2 = 'https://payments.coinbase.com/payment-links/pl_xmrFence02'
+    const quoteOrder = async (url: string) => {
+      const qq = await quote({ url })
+      return order({ url, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
+    }
+    const tainted = await acquireCheckoutLease(env, PL)
+    if (!tainted.ok) throw new Error('lease')
+    await releaseCheckoutLease(env, { linkId: PL, holder: tainted.holder, tainted: true })
+    expect((await quoteOrder(LINK)).body.code).toBe('ORDER_IN_PROGRESS')
+    at(31 * S)
+    expect((await quoteOrder(LINK)).status).toBe(200)
+    const clean = await acquireCheckoutLease(env, 'pl_xmrFence02')
+    if (!clean.ok) throw new Error('lease')
+    await releaseCheckoutLease(env, { linkId: 'pl_xmrFence02', holder: clean.holder, version: clean.version, value: clean.value })
+    expect((await quoteOrder(PL2)).status).toBe(200)
+  })
+
+  it('a lapsed XMR creating claim (and a failed attempt with an unknown write) quarantines checkout', async () => {
+    const receipt = await signedReceipt('50.00')
+    const ci = async () => {
+      const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: receipt }), env)
+      return { status: r.status, code: ((await r.json()) as any).code }
+    }
+    const base = { claimedAt: t0, providerCalled: false, provider: 'wagyu', chainId: 8453, xmrAtomic: '1', requiredAtomic: '1', estimatedAtomic: '1', creditsCents: '5000', grossCents: '5150', feeLabel: 'estimated_provider_fee', quoteId: null, merchant: 'OpenRouter, Inc' }
+    await updateLinkRecord(env, PL, (rec) => ({ next: { ...rec, attempts: [{ ...base, orderId: 'xmr_000000000000000000000001', state: 'creating' } as any] }, result: null }))
+    at(181 * S) // claim lapsed, inside quarantine
+    expect((await ci()).code).toBe('XMR_SWAP_ACTIVE')
+    at(211 * S)
+    expect((await ci()).status).toBe(200)
+    // A failed attempt whose Rozo write may still land blocks for its quarantine.
+    await updateLinkRecord(env, PL, (rec) => ({ next: { v: 1, linkId: PL, attempts: [{ ...base, orderId: 'xmr_000000000000000000000002', state: 'failed', quarantineUntil: Date.now() + 30 * S } as any] }, result: null }))
+    expect((await ci()).code).toBe('XMR_SWAP_ACTIVE')
+    at(242 * S)
+    expect((await ci()).status).toBe(200)
+  })
+
+  it('fence: a write may start only with >= 30 s of the lock left; superseded or missing holders never write', async () => {
+    const lease = await acquireCheckoutLease(env, PL)
+    if (!lease.ok || !lease.holder) throw new Error('lease')
+    const f = { kind: 'lease' as const, linkId: PL, holder: lease.holder }
+    expect(await fenceBeforeWrite(env, f)).toBeInstanceOf(AbortSignal)
+    at(89 * S)
+    expect(await fenceBeforeWrite(env, f)).toBeInstanceOf(AbortSignal)
+    at(91 * S) // 29 s left: too close to the lapse
+    expect(await fenceBeforeWrite(env, f)).toBeNull()
+    expect(await fenceBeforeWrite(env, { kind: 'lease', linkId: PL, holder: 'nobody' })).toBeNull()
+    expect(await fenceBeforeWrite(env, { kind: 'claim', linkId: PL, orderId: 'xmr_000000000000000000000009' })).toBeNull()
+  })
+
+  it('a fenced write that times out: error answer, no further write, and the lease is released into quarantine', async () => {
+    w.createThrows = true
+    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), env)
+    expect(r.status).toBe(503)
+    expect(((await r.json()) as any).code).toBe('ORDER_UPDATE_TIMEOUT')
+    expect(w.intentsCreates).toHaveLength(0)
+    // The upstream may still apply it: XMR waits out the quarantine.
+    expect((await quotedOrder()).body.code).toBe('ORDER_IN_PROGRESS')
+    at(31 * S)
+    expect((await quotedOrder()).status).toBe(200)
+  })
+
+  it('mode "off": no deadline is attached to the order write (byte-identical hot path)', async () => {
+    const off = makeEnv({ XMR_BETA_MODE: 'off' })
+    await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), off)
+    expect(w.createSignals).toEqual([undefined])
+    resetWorld()
+    await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), makeEnv())
+    expect(w.createSignals[0]).toBeInstanceOf(AbortSignal)
   })
 })
