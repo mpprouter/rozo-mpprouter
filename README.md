@@ -223,13 +223,23 @@ order for that link (created or reused through create-invoice, tagged
   never shown). `XMR_BETA_MIN_CREDITS_USD` / `XMR_BETA_MAX_GROSS_USD` may only
   make them stricter. The 10,700 / 3,500 caps above still apply underneath.
 - Secret `CHANGENOWAPI_KEY` (absent = ChangeNOW unavailable, Wagyu alone).
-- XMR lock: while a swap is active for a link (Durable Object
-  `xmr-beta:link:<linkId>`), create-invoice and the TRON / TON alpha route
-  answer 409 `XMR_SWAP_ACTIVE` for that link, even with the switch off.
-- Receipt guard (`xmrReceiptGuard` in `src/routes/webhook.ts`): an XMR order is
-  never settled while its confirmed `amountReceived` is below the invoice; it
-  is held as `order_binding_failed` with the usual failure alert. Every other
-  order is unchanged.
+- Per-link mutual exclusion (Durable Object `xmr-beta:link:<linkId>`):
+  create-invoice and the TRON / TON alpha option take a short checkout lease
+  before touching the link's order; the XMR claim is refused while a lease is
+  live, and a lease is refused (409 `XMR_SWAP_ACTIVE`) while a swap is being
+  created or is active. An unreadable record answers 503
+  `XMR_LOCK_UNVERIFIED`, whatever the switch says. A swap releases early only
+  when the provider reports `refunded` or the invoice is paid and the Rozo
+  payout completed; otherwise at Rozo order expiry + 65 min.
+- Receipt guard (`xmrReceiptGuard` in `src/routes/webhook.ts`): the Rozo order
+  that was shown as an XMR destination (by `rozoPaymentId`, from the record
+  above) is never settled while its confirmed `amountReceived` is below the
+  invoice; it is held as `order_binding_failed` with the usual failure alert.
+  If the record cannot be read, a Base or Arbitrum USDC order is deferred
+  (retryable, not terminal). Every other order is unchanged.
+- Shared-egress budgets (Wagyu limits per egress identity): 20 quote rounds
+  per minute, 4 creates per minute, 3 Wagyu creates per 30 minutes. Over
+  budget = 429 `RATE_LIMITED`, no provider call.
 - Late, split, wrong-chain or wrong-token arrivals have no new automation:
   they fall into the existing manual reconciliation, and status shows
   `review` with hi@rozo.ai.

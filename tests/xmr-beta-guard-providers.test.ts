@@ -24,7 +24,9 @@ import {
   wagyuView,
   type CreateRequest,
 } from '../src/routes/xmr-beta-providers'
-import { composeXmrState } from '../src/routes/xmr-beta'
+import { composeXmrState, shouldReleaseLock } from '../src/routes/xmr-beta'
+import { updateLinkRecord, type XmrAttempt, type XmrAttemptState } from '../src/routes/xmr-beta-store'
+import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 
 const PL = 'pl_xmrGuard01'
 const ROZO = 'rozo-guard-1'
@@ -37,11 +39,29 @@ function kv(entries: Record<string, string> = {}) {
   return { get: async (k: string) => m.get(k) ?? null, put: async (k: string, v: string) => { m.set(k, v) }, delete: async () => {} }
 }
 
-function env(tagged: boolean): Env {
-  return {
-    ROZO_INTENTS_API_KEY: 'k',
-    MPP_STORE: kv(tagged ? { [`xmrb:tag:${PL}`]: '{"orderId":"xmr_x"}' } : {}),
-  } as unknown as Env
+type Seed = { rozoPaymentId: string; state: XmrAttemptState }
+
+/** Env whose per-link record holds the given XMR attempts (strongly consistent DO mock). */
+async function env(seeds: Seed[] = []): Promise<Env> {
+  const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: makeAtomicStoreMock() } as unknown as Env
+  if (seeds.length) {
+    await updateLinkRecord(e, PL, (rec) => ({
+      next: {
+        ...rec,
+        attempts: seeds.map((s, i) => ({ orderId: `xmr_${String(i).padStart(24, '0')}`, claimedAt: Date.now(), providerCalled: true, ...s } as XmrAttempt)),
+      },
+      result: null,
+    }))
+  }
+  return e
+}
+
+const XMR_ACTIVE: Seed[] = [{ rozoPaymentId: ROZO, state: 'active' }]
+
+/** An ATOMIC_STORE that always fails (store outage). */
+const brokenStore = {
+  idFromName: () => ({}),
+  get: () => ({ fetch: async () => new Response('down', { status: 500 }) }),
 }
 
 afterEach(() => {
@@ -60,43 +80,78 @@ async function bind(e: Env, order: Record<string, unknown>, invoiceAmount = '50.
 describe('receipt guard (webhook binding)', () => {
   // In-band underpay: $49.50 received for a $50.00 invoice (short $0.50,
   // inside the existing tolerance band that pays non-XMR orders in full).
-  const inBand = { source: { amount: '50.50', amountReceived: '49.50', chainId: '8453' }, destination: { amount: '50.50' } }
+  const src = (amountReceived?: string, chainId = '8453') => ({
+    source: { amount: '50.50', chainId, tokenSymbol: 'USDC', ...(amountReceived ? { amountReceived } : {}) },
+    destination: { amount: '50.50' },
+  })
+  const inBand = src('49.50')
 
   it('non-XMR order: in-band underpay still binds exactly as before', async () => {
-    const r = await bind(env(false), inBand)
+    const r = await bind(await env(), inBand)
     expect(r.ok).toBe(true)
   })
 
-  it('XMR-tagged link: in-band underpay is held terminally (no pay, failure alert path)', async () => {
-    const r = await bind(env(true), inBand)
+  it('XMR order (address shown for this rozoPaymentId): in-band underpay is held terminally', async () => {
+    const r = await bind(await env(XMR_ACTIVE), inBand)
     expect(r.ok).toBe(false)
     if (!r.ok) {
       expect(r.terminal).toBe(true)
       expect(r.reason).toMatch(/XMR order: confirmed receipt 49500000 below invoice 50000000/)
     }
+    // Released swaps keep the binding for that same order.
+    const released = await bind(await env([{ rozoPaymentId: ROZO, state: 'released' }]), inBand)
+    expect(released.ok).toBe(false)
   })
 
-  it('XMR by order metadata alone (KV tag missing) is also held', async () => {
-    const r = await bind(env(false), { ...inBand, metadata: { client: 'xmr-beta' } })
-    expect(r.ok).toBe(false)
+  it('origin is bound to the rozoPaymentId: a later non-XMR order on the same link keeps normal tolerance', async () => {
+    // An earlier XMR swap on this link paid into another Rozo order.
+    const e = await env([{ rozoPaymentId: 'rozo-earlier-xmr', state: 'released' }])
+    const r = await bind(e, inBand)
+    expect(r.ok).toBe(true)
+  })
+
+  it('attempts that never showed an address do not make the order XMR', async () => {
+    for (const state of ['failed', 'mismatch', 'create_unknown', 'creating'] as const) {
+      const r = await bind(await env([{ rozoPaymentId: ROZO, state }]), inBand)
+      expect(r.ok, state).toBe(true)
+    }
+  })
+
+  it('metadata.client alone no longer decides (it is analytics only)', async () => {
+    const r = await bind(await env(), { ...inBand, metadata: { client: 'xmr-beta' } })
+    expect(r.ok).toBe(true)
   })
 
   it('XMR order with receipt >= invoice binds (overpay too)', async () => {
     for (const received of ['50.00', '50.50', '60.00']) {
-      const r = await bind(env(true), { source: { amount: '50.50', amountReceived: received }, destination: { amount: '50.50' } })
+      const r = await bind(await env(XMR_ACTIVE), src(received))
       expect(r.ok, received).toBe(true)
     }
   })
 
   it('XMR order with unreadable receipt is deferred, never paid', async () => {
-    const r = await bind(env(true), { source: { amount: '50.50' }, destination: { amount: '50.50' } })
+    const r = await bind(await env(XMR_ACTIVE), src())
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.terminal).toBe(false)
   })
 
-  it('guard alone: non-XMR returns null without reading the order amounts', async () => {
-    expect(await xmrReceiptGuard(env(false), PL, { source: {} }, 1n)).toBeNull()
-    expect(await xmrReceiptGuard({ MPP_STORE: { get: async () => { throw new Error('kv down') } } } as unknown as Env, PL, {}, 1n)).toBeNull()
+  it('store unreadable: a possible XMR destination (Base / Arbitrum USDC) is deferred (retryable), never paid, never terminal', async () => {
+    const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: brokenStore } as unknown as Env
+    for (const chain of ['8453', '42161']) {
+      const r = await bind(e, src('50.50', chain))
+      expect(r.ok, chain).toBe(false)
+      if (!r.ok) {
+        expect(r.terminal).toBe(false)
+        expect(r.reason).toMatch(/XMR origin unverifiable/)
+      }
+    }
+  })
+
+  it('store unreadable: orders that cannot be an XMR destination are unaffected (no read)', async () => {
+    const e = { ROZO_INTENTS_API_KEY: 'k', MPP_STORE: kv(), ATOMIC_STORE: brokenStore } as unknown as Env
+    expect(await xmrReceiptGuard(e, PL, { id: ROZO, source: { chainId: '137', tokenSymbol: 'USDC', amountReceived: '1' } }, 50_000_000n)).toBeNull()
+    expect(await xmrReceiptGuard(e, PL, { id: ROZO, source: { chainId: '8453', tokenSymbol: 'ETH' } }, 50_000_000n)).toBeNull()
+    expect(await xmrReceiptGuard(e, PL, { id: ROZO, source: { chainId: 'lightning', tokenSymbol: 'BTC' } }, 50_000_000n)).toBeNull()
   })
 })
 
@@ -211,6 +266,16 @@ describe('provider status mapping', () => {
     expect(changenowView({ status: 'refunded', refundHash: 'h' })).toMatchObject({ state: 'refunded', refund: { txHash: 'h' } })
     expect(changenowView({ status: 'failed', amountFrom: 0.1 }).state).toBe('review')
     expect(changenowView({ status: 'failed' }).state).toBe('failed')
+  })
+
+  it('lock release: only provider refunded (read now) or credits delivered', () => {
+    expect(shouldReleaseLock({ state: 'refunded', final: true }, 'refunded')).toBe(true)
+    expect(shouldReleaseLock(null, 'credits_delivered')).toBe(true)
+    expect(shouldReleaseLock(null, 'expired')).toBe(false)
+    expect(shouldReleaseLock(null, 'refunded')).toBe(false)
+    expect(shouldReleaseLock({ state: 'expired', final: false }, 'expired')).toBe(false)
+    expect(shouldReleaseLock({ state: 'failed', final: false }, 'failed')).toBe(false)
+    expect(shouldReleaseLock({ state: 'usdc_sent', final: true }, 'usdc_sent')).toBe(false)
   })
 
   it('public state: credits only from the router + Rozo payout, holds and late arrivals go to review', () => {

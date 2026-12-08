@@ -98,7 +98,7 @@ import {
   type ZecRailMode,
 } from './native-sources'
 import { normalizeContactEmail } from './contact-email'
-import { readXmrLock, xmrLockBlockResponse } from './xmr-beta-store'
+import { acquireCheckoutLease, releaseCheckoutLease } from './xmr-beta-store'
 import { isCeloChain } from './celo-finality'
 import {
   attributionMetadata,
@@ -1649,7 +1649,16 @@ export async function handleCreateInvoice(
   internal?: { xmrBetaInternal?: boolean },
 ): Promise<Response> {
   const timer = new StageTimer()
-  let res = await handleCreateInvoiceTimed(request, env, timer, ctx, internal?.xmrBetaInternal === true)
+  // Checkout lease (xmr-beta-store.ts) taken inside, released here whatever
+  // the answer, so an XMR swap can never start while this request mutates the
+  // link's order, and this request never mutates it while a swap is active.
+  const lease = { linkId: null as string | null, holder: null as string | null }
+  let res: Response
+  try {
+    res = await handleCreateInvoiceTimed(request, env, timer, ctx, internal?.xmrBetaInternal === true, lease)
+  } finally {
+    if (lease.holder) await releaseCheckoutLease(env, lease)
+  }
   const stages = timer.stages()
   // Everything between the upstream call and the response is the post-create
   // re-reads (status / slot re-checks) plus building the body.
@@ -1705,6 +1714,7 @@ async function handleCreateInvoiceTimed(
   timer: StageTimer,
   ctx?: ExecutionContext,
   xmrBetaInternal = false,
+  lease: { linkId: string | null; holder: string | null } = { linkId: null, holder: null },
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return json(405, { error: 'Method not allowed' })
@@ -2237,14 +2247,17 @@ async function handleCreateInvoiceTimed(
     })
   }
 
-  // XMR lock (xmr-beta-store.ts): while an XMR swap is active for this link,
-  // its provider is sending USDC to the order's current address, so no other
-  // checkout may reuse, rotate or replace that order. Checked right after the
-  // read-only quote, before any order read or write. No lock (the normal
-  // case) changes nothing.
+  // XMR mutual exclusion (xmr-beta-store.ts): take this link's checkout lease
+  // right after the read-only quote, before any order read or write. Refused
+  // while an XMR swap is being created or is active (its provider sends USDC
+  // to the order's current address, so no other checkout may reuse, rotate or
+  // replace that order), and 503 when the lock cannot be verified. The XMR
+  // route's own call already holds the link and skips this.
   if (!xmrBetaInternal) {
-    const xmrBlock = xmrLockBlockResponse(env, await readXmrLock(env, linkId), String(linkId))
-    if (xmrBlock) return xmrBlock
+    const taken = await acquireCheckoutLease(env, linkId)
+    if (!taken.ok) return taken.response
+    lease.linkId = taken.linkId
+    lease.holder = taken.holder
   }
 
   // External link deadline for the checkout page (`linkExpiresAt`). Started

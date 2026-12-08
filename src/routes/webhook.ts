@@ -33,7 +33,7 @@ import { claimInvoiceKey, readInvoiceClaim } from './invoice-claim'
 import { acquireCoinbaseExecGate, coinbaseExplicitlyUnsettled, readCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exec-gate'
 import { findExistingOrder } from './existing-order'
 import { lookupBudget } from './existing-order-endpoint'
-import { XMR_CLIENT_LABEL, isXmrTaggedLink } from './xmr-beta-store'
+import { xmrOriginOf } from './xmr-beta-store'
 import { checkoutDeliveryPaused, recordPausedDelivery } from './checkout-control'
 import { OPENROUTER_APP_ID, readPaymentStatus } from './existing-order'
 import {
@@ -1865,14 +1865,21 @@ async function verifyCoinbaseOrderBindingOnce(
 }
 
 /**
- * XMR Beta receipt guard. An order paid through a third-party XMR swap
- * (tagged by the XMR route, xmr-beta-store.ts, or carrying its
- * metadata.client label) is never settled while the Rozo order's confirmed
- * amountReceived is below the Coinbase invoice amount: the in-band underpay
- * tolerance that still pays other orders in full does not apply. Held
- * terminally (order_binding_failed + the existing failure alert) so a human
- * decides. Returns null, and reads nothing beyond one KV key, for every
- * other order.
+ * XMR Beta receipt guard. A Rozo order that was shown as the destination of
+ * a third-party XMR swap (decided per rozoPaymentId from the strongly
+ * consistent per-link record, xmr-beta-store.ts xmrOriginOf) is never settled
+ * while its confirmed amountReceived is below the Coinbase invoice amount:
+ * the in-band underpay tolerance that still pays other orders in full does
+ * not apply. Held terminally (order_binding_failed + the existing failure
+ * alert) so a human decides.
+ *
+ * Orders that cannot be an XMR destination (anything but native USDC on Base
+ * or Arbitrum) return null without a read. When the record cannot be read
+ * the origin is unknown and nothing is paid: the result is RETRYABLE
+ * (order_binding_deferred + the existing bounded re-drive, then a human
+ * alert), never terminal, so a store outage delays such orders instead of
+ * failing every non-XMR order for good. The same store outage already holds
+ * all settlements through the fail-closed checkout delivery switch.
  */
 export async function xmrReceiptGuard(
   env: Env,
@@ -1880,8 +1887,11 @@ export async function xmrReceiptGuard(
   order: any,
   invoiceAtomic: bigint,
 ): Promise<OrderBindingResult | null> {
-  const tagged = orderClientLabel(order) === XMR_CLIENT_LABEL || (await isXmrTaggedLink(env, plId))
-  if (!tagged) return null
+  const origin = await xmrOriginOf(env, plId, order)
+  if (origin === 'not_xmr') return null
+  if (origin === 'unknown') {
+    return { ok: false, terminal: false, reason: 'XMR origin unverifiable (swap record unreadable); not paid, retried' }
+  }
   const raw = order?.source?.amountReceived ?? order?.source_amount_received ?? null
   const received = raw === null || raw === undefined ? null : parseUsdcAtomic(String(raw))
   if (received === null) {
@@ -1896,18 +1906,6 @@ export async function xmrReceiptGuard(
     }
   }
   return null
-}
-
-function orderClientLabel(order: any): string | null {
-  let m = order?.metadata
-  if (typeof m === 'string') {
-    try {
-      m = JSON.parse(m)
-    } catch {
-      return null
-    }
-  }
-  return m && typeof m === 'object' && typeof m.client === 'string' ? m.client : null
 }
 
 // ── Fast capture confirmation after pay-invoice ────────────────────────────

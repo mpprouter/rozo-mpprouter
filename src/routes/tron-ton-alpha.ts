@@ -44,7 +44,7 @@ import { forwardedClientHintHeader } from './client-hint-forward'
 import { readDeviceId } from './device-id-forward'
 import { attributionMetadata, buildOrderAttribution, forwardedAttributionField } from './order-attribution'
 import { BASE_FUNDER_ADDRESS } from '../funder-address'
-import { readXmrLock, xmrLockBlockResponse } from './xmr-beta-store'
+import { acquireCheckoutLease, releaseCheckoutLease } from './xmr-beta-store'
 
 // Tiered funders: a new alpha order's business order (its payout destination)
 // is routed by routeFunder, kind tron_ton_alpha, exactly like a Coinbase
@@ -537,6 +537,22 @@ export async function handleTronTonAlphaOption(
   // changes the response.
   note: CreateFailureNote = {},
 ): Promise<Response> {
+  // Checkout lease (xmr-beta-store.ts), taken inside before the upstream
+  // allocation and released here whatever the answer.
+  const lease = { linkId: null as string | null, holder: null as string | null }
+  try {
+    return await alphaOption(request, env, note, lease)
+  } finally {
+    if (lease.holder) await releaseCheckoutLease(env, lease)
+  }
+}
+
+async function alphaOption(
+  request: Request,
+  env: Env,
+  note: CreateFailureNote,
+  lease: { linkId: string | null; holder: string | null },
+): Promise<Response> {
   if (request.method !== 'POST') return json(405, { error: 'Method not allowed' })
   if (!env.ROZO_INTENTS_API_KEY || !env.PAYINVOICE_ADMIN_SECRET) {
     return fail(500, 'SERVER_MISCONFIGURED', 'Router is not configured for TRON / TON payments.')
@@ -648,11 +664,14 @@ export async function handleTronTonAlphaOption(
   if (!keyOk || !merchant || !/^\d+(\.\d+)?$/.test(amount)) {
     return fail(502, 'QUOTE_FETCH_FAILED', 'Quote response is missing the invoice id, merchant or amount.')
   }
-  // XMR lock (xmr-beta-store.ts): no TRON / TON option for a link whose XMR
-  // swap is active. Checked before the upstream allocation.
+  // XMR mutual exclusion (xmr-beta-store.ts): no TRON / TON option for a link
+  // whose XMR swap is being created or is active, and no XMR swap may start
+  // while this request allocates. Taken before the upstream allocation.
   {
-    const xmrBlock = xmrLockBlockResponse(env, await readXmrLock(env, invoiceKey), invoiceKey)
-    if (xmrBlock) return xmrBlock
+    const taken = await acquireCheckoutLease(env, invoiceKey)
+    if (!taken.ok) return taken.response
+    lease.linkId = taken.linkId
+    lease.holder = taken.holder
   }
   const pricing = resolveCheckoutPricing(parseUsdcAtomic(amount), merchant, env.CHECKOUT_WEB_FEE_BPS)
   note.invoiceAtomic = pricing.originalAtomic

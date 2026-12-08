@@ -20,7 +20,7 @@ import {
 import { resetXmrProviderCaches } from '../src/routes/xmr-beta-providers'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { handleTronTonAlphaOption } from '../src/routes/tron-ton-alpha'
-import { readLinkRecord } from '../src/routes/xmr-beta-store'
+import { readLinkRecord, xmrOriginOf } from '../src/routes/xmr-beta-store'
 import { createQuoteReceipt } from '../src/routes/quote-receipt'
 import { formatUsdcAtomic, parseUsdcAtomic, resolveCheckoutPricing } from '../src/routes/checkout-web-pricing'
 
@@ -49,6 +49,19 @@ interface World {
   byOrderId: Map<string, any>
   linkLifeMs: number
   rotateOnCreate: boolean
+  wagyuReadDown: boolean
+  providerCalls: number
+  holdLookup: Gate | null
+  holdWagyuCreate: Gate | null
+}
+
+interface Gate { p: Promise<void>; open: () => void; reached: Promise<void>; hit: () => void }
+function makeGate(): Gate {
+  let open!: () => void
+  let hit!: () => void
+  const p = new Promise<void>((r) => { open = r })
+  const reached = new Promise<void>((r) => { hit = r })
+  return { p, open, reached, hit }
 }
 
 let w: World
@@ -72,6 +85,10 @@ function resetWorld(): void {
     byOrderId: new Map(),
     linkLifeMs: 24 * 3600_000,
     rotateOnCreate: false,
+    wagyuReadDown: false,
+    providerCalls: 0,
+    holdLookup: null,
+    holdWagyuCreate: null,
   }
 }
 
@@ -90,11 +107,14 @@ function installFetch(): void {
     const body = init?.body ? JSON.parse(String(init.body)) : null
     const price = w.price === null ? null : Number(w.price)
 
+    w.providerCalls += /wagyu|changenow|kraken/.test(url) ? 1 : 0
     if (url.includes('agentapi.rozo.ai/quote-invoice')) {
-      return jsonRes({ invoice: { amount: w.linkAmount }, merchant: 'OpenRouter, Inc', linkId: PL })
+      const id = /pl_[A-Za-z0-9]+/.exec(String(body?.url ?? body?.payment_id ?? ''))?.[0] ?? PL
+      return jsonRes({ invoice: { amount: w.linkAmount }, merchant: 'OpenRouter, Inc', linkId: id })
     }
     if (url.includes('payments.coinbase.com/next-api/')) {
-      return jsonRes(boundCoinbaseLink(PL, w.linkAmount, {
+      const id = /pl_[A-Za-z0-9]+/.exec(url)?.[0] ?? PL
+      return jsonRes(boundCoinbaseLink(id, w.linkAmount, {
         preApprovalExpiry: String(Math.floor((Date.now() + w.linkLifeMs) / 1000)),
       }))
     }
@@ -116,6 +136,10 @@ function installFetch(): void {
     }
     if (url === 'https://api.wagyu.xyz/v2/swaps' && method === 'POST') {
       w.wagyuCreates.push(body)
+      if (w.holdWagyuCreate) {
+        w.holdWagyuCreate.hit()
+        await w.holdWagyuCreate.p
+      }
       if (w.rotateOnCreate) {
         // Another checkout tab rotated the order to ETH meanwhile.
         for (const row of w.rows.values()) row.source = { ...row.source, chainId: '1', tokenSymbol: 'ETH' }
@@ -148,6 +172,7 @@ function installFetch(): void {
     if (url.startsWith('https://api.wagyu.xyz/v2/swaps/') && method === 'GET') {
       const headers = new Headers(init?.headers)
       if (headers.get('X-Session-ID') !== '0123456789abcdef0123') return new Response('{}', { status: 404 })
+      if (w.wagyuReadDown) return new Response('down', { status: 503 })
       return jsonRes({ orderId: url.split('/').pop(), ...w.wagyuStatus })
     }
     if (url.startsWith('https://api.changenow.io/v2/exchange/estimated-amount')) {
@@ -177,6 +202,10 @@ function installFetch(): void {
     // Rozo intents (payment-api)
     if (url.includes('intentapiv4.rozo.ai')) {
       if (url.includes('/payments/order/')) {
+        if (w.holdLookup) {
+          w.holdLookup.hit()
+          await w.holdLookup.p
+        }
         const orderId = decodeURIComponent(url.split('/').pop() ?? '')
         const row = w.byOrderId.get(orderId)
         return row ? jsonRes(row) : jsonRes({ error: { code: 'paymentNotFound' } }, 404)
@@ -472,7 +501,8 @@ describe('order', () => {
     expect(w.intentsCreates).toHaveLength(1)
     expect(w.intentsCreates[0]).toMatchObject({ orderId: PL, source: { chainId: '8453', tokenSymbol: 'USDC', amount: '50.5' } })
     expect(w.intentsCreates[0].metadata.client).toBe('xmr-beta')
-    expect((env.MPP_STORE as any).map.has(`xmrb:tag:${PL}`)).toBe(true)
+    // XMR origin is bound to this Rozo order in the strongly consistent record.
+    expect(await xmrOriginOf(env, PL, w.rows.get('rozo-1'))).toBe('xmr')
     // Expiry: min(provider 60 min, Rozo expiry - 5 min)
     expect(Date.parse(o.body.expiresAt)).toBeLessThanOrEqual(Date.now() + 55 * 60_000 + 1_000)
   })
@@ -538,7 +568,8 @@ describe('order', () => {
       expect(JSON.stringify(o.body)).not.toContain(DEPOSIT)
       const rec = await readLinkRecord(env, PL)
       expect(rec.attempts[0].state).toBe('mismatch')
-      expect((env.MPP_STORE as any).map.has(`xmrb:tag:${PL}`)).toBe(false)
+      // No address shown: the order is not treated as XMR by the receipt guard.
+      expect(await xmrOriginOf(env, PL, w.rows.get('rozo-1'))).toBe('not_xmr')
     }
   })
 
@@ -631,7 +662,7 @@ describe('XMR lock', () => {
     expect(b).toMatchObject({ reused: true, rozoPaymentId: 'rozo-1' })
   })
 
-  it('unreadable lock: fail closed while on, open while off', async () => {
+  it('unreadable lock: fail closed whether the switch is on or off (the switch only gates new swaps)', async () => {
     // Only the XMR instances fail; the gate and checkout-control keep working.
     const real = makeAtomicStoreMock()
     const broken = {
@@ -646,7 +677,58 @@ describe('XMR lock', () => {
     expect(((await r1.json()) as any).code).toBe('XMR_LOCK_UNVERIFIED')
     const off = makeEnv({ ATOMIC_STORE: broken, XMR_BETA_ENABLED: undefined })
     const r2 = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), off)
-    expect(r2.status).toBe(200)
+    expect(r2.status).toBe(503)
+    expect(((await r2.json()) as any).code).toBe('XMR_LOCK_UNVERIFIED')
+    const alpha = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), off)
+    expect(alpha.status).toBe(503)
+    expect(w.intentsCreates).toHaveLength(0)
+  })
+
+  it('a normal checkout leaves no per-link record behind (lease released and record dropped)', async () => {
+    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), env)
+    expect(r.status).toBe(200)
+    const rec = await readLinkRecord(env, PL)
+    expect(rec.attempts).toHaveLength(0)
+    expect(rec.leases).toBeUndefined()
+  })
+
+  it('interleave A: checkout mid-flight first, then XMR order -> XMR waits; afterwards XMR proceeds', async () => {
+    w.holdLookup = makeGate()
+    const normal = handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), env)
+    await w.holdLookup.reached // the checkout holds its lease and is reading the order
+    const gate = w.holdLookup
+    w.holdLookup = null
+    const xmr = await quotedOrder()
+    expect(xmr.status).toBe(409)
+    expect(xmr.body.code).toBe('ORDER_IN_PROGRESS')
+    expect(w.wagyuCreates).toHaveLength(0)
+    gate.open()
+    const n = await normal
+    expect(n.status).toBe(200)
+    // Lease released: the XMR order now goes through and reuses the same Rozo order.
+    const again = await quotedOrder()
+    expect(again.status).toBe(200)
+    expect(again.body.rozoPaymentId).toBe('rozo-1')
+    expect(w.wagyuCreates).toHaveLength(1)
+  })
+
+  it('interleave B: XMR swap mid-creation first, then checkout -> checkout refused before touching the order', async () => {
+    w.holdWagyuCreate = makeGate()
+    const xmr = quotedOrder()
+    await w.holdWagyuCreate.reached // XMR attempt claimed, Rozo order pinned, provider call in flight
+    const creates = w.intentsCreates.length
+    for (const source of [{ chainId: '42161', tokenSymbol: 'USDC' }, { chainId: '137', tokenSymbol: 'USDT' }, { chainId: '8453', tokenSymbol: 'USDC' }]) {
+      const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, source, quoteReceipt: await signedReceipt('50.00') }), env)
+      expect(r.status).toBe(409)
+      expect(((await r.json()) as any).code).toBe('XMR_SWAP_ACTIVE')
+    }
+    const alpha = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), env)
+    expect(alpha.status).toBe(409)
+    expect(w.intentsCreates.length).toBe(creates)
+    w.holdWagyuCreate.open()
+    const done = await xmr
+    expect(done.status).toBe(200)
+    expect(w.rows.get('rozo-1').source.chainId).toBe('8453')
   })
 })
 
@@ -686,5 +768,74 @@ describe('status', () => {
     expect(JSON.stringify(s.body)).not.toContain('0123456789abcdef0123')
     const missing = await status('xmr_000000000000000000000000')
     expect(missing.status).toBe(404)
+  })
+})
+
+describe('lock release only on a trusted final state', () => {
+  async function createInvoiceCode(): Promise<string | undefined> {
+    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), env)
+    return ((await r.json()) as any).code
+  }
+
+  it('provider unreadable after the displayed deadline: shown expired, lock KEPT', async () => {
+    const o = await quotedOrder()
+    w.wagyuReadDown = true
+    vi.useFakeTimers({ now: Date.now() + 70 * 60_000, toFake: ['Date'] })
+    const s = await status(o.body.orderId)
+    expect(s.body.state).toBe('expired')
+    expect((await readLinkRecord(env, PL)).attempts[0].state).toBe('active')
+    expect(await createInvoiceCode()).toBe('XMR_SWAP_ACTIVE')
+    // A retry of /order cannot open a second deposit address either.
+    const again = await order({ url: LINK, refundAddress: REFUND })
+    expect(again.body.code).toBe('XMR_SWAP_ACTIVE')
+    expect(w.wagyuCreates).toHaveLength(1)
+  })
+
+  it('provider expired / failed (not final at Wagyu): lock KEPT until Rozo expiry + 65 min, then it lapses', async () => {
+    const o = await quotedOrder()
+    for (const st of ['expired', 'failed']) {
+      resetXmrStatusCache()
+      w.wagyuStatus = { status: st, customerState: { kind: st } }
+      vi.useFakeTimers({ now: Date.now() + 70 * 60_000, toFake: ['Date'] })
+      await status(o.body.orderId)
+      expect((await readLinkRecord(env, PL)).attempts[0].state).toBe('active')
+      expect(await createInvoiceCode()).toBe('XMR_SWAP_ACTIVE')
+      vi.useRealTimers()
+    }
+    // Rozo order expiry (+60 min) + 65 min grace has passed: the lock lapses on its own.
+    vi.useFakeTimers({ now: Date.now() + 126 * 60_000, toFake: ['Date'] })
+    expect(await createInvoiceCode()).not.toBe('XMR_SWAP_ACTIVE')
+  })
+
+  it('provider refunded (read now) releases', async () => {
+    const o = await quotedOrder()
+    w.wagyuStatus = { status: 'refunded', customerState: { kind: 'refunded' } }
+    await status(o.body.orderId)
+    expect((await readLinkRecord(env, PL)).attempts[0].state).toBe('released')
+  })
+})
+
+describe('shared-egress provider budgets', () => {
+  it('quote rounds: the 21st within a minute is RATE_LIMITED with no provider or price call', async () => {
+    for (let i = 0; i < 20; i++) expect((await quote({ amountUsd: '50.00' })).status).toBe(200)
+    const before = w.providerCalls
+    const r = await quote({ amountUsd: '50.00' })
+    expect(r.status).toBe(429)
+    expect(r.body.code).toBe('RATE_LIMITED')
+    expect(w.providerCalls).toBe(before)
+  })
+
+  it('Wagyu creates: at most 3 per 30 minutes across links; the 4th never reaches the provider or the Rozo order', async () => {
+    const ok: number[] = []
+    for (let i = 1; i <= 4; i++) {
+      const link = `https://payments.coinbase.com/payment-links/pl_xmrBudget0${i}`
+      const qq = await quote({ url: link })
+      const o = await order({ url: link, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
+      ok.push(o.status)
+      if (i === 4) expect(o.body.code).toBe('RATE_LIMITED')
+    }
+    expect(ok).toEqual([200, 200, 200, 429])
+    expect(w.wagyuCreates).toHaveLength(3)
+    expect(w.intentsCreates).toHaveLength(3)
   })
 })

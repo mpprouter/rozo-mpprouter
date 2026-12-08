@@ -116,11 +116,11 @@ export async function casCommit(env: Env, key: string, expectedVersion: number, 
  * compared per attempt). true = deleted, false = the value changed or the key
  * is gone.
  */
-export async function casDeleteIfValue(env: Env, key: string, expectedValue: string): Promise<boolean> {
+export async function casDeleteIfValue(env: Env, key: string, expectedValue: string, instance?: string): Promise<boolean> {
   for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
-    const { value, version } = await casRead(env, key)
+    const { value, version } = await casRead(env, key, instance)
     if (value !== expectedValue) return false
-    const commit = await doPost<CommitResponse>(env, '/commit', { key, expectedVersion: version, op: 'delete' })
+    const commit = await doPost<CommitResponse>(env, '/commit', { key, expectedVersion: version, op: 'delete' }, instance)
     if (commit.ok) return true
   }
   throw new Error(`stripe-atomic casDeleteIfValue exhausted ${MAX_CAS_RETRIES} retries for key ${key}`)

@@ -75,8 +75,11 @@ import {
   updateLinkRecord,
   writeOrderIndex,
   writeQuoteLog,
-  writeXmrTag,
+  XMR_BUDGETS,
+  liveLeases,
+  takeBudgets,
   xmrBetaEnabled,
+  type Budget,
   type XmrAttempt,
   type XmrQuoteLog,
 } from './xmr-beta-store'
@@ -119,6 +122,20 @@ const NO_ROUTE_MESSAGE = 'XMR Beta is temporarily unavailable for this amount.'
 
 function disabled(): Response {
   return fail(503, 'XMR_BETA_DISABLED', 'XMR Beta is not available right now.')
+}
+
+/**
+ * Take one unit of each shared-egress budget (all or nothing). null = taken;
+ * otherwise the refusal to return. A store error refuses too: never a
+ * provider call without the budget.
+ */
+async function spendBudgets(env: Env, budgets: readonly Budget[]): Promise<Response | null> {
+  try {
+    if (await takeBudgets(env, budgets)) return null
+    return fail(429, 'RATE_LIMITED', 'XMR Beta is busy right now. Please try again in a minute.', { retryAfterSeconds: 60 })
+  } catch {
+    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+  }
 }
 
 async function gated(request: Request, env: Env, scope: GateScope): Promise<Response | null> {
@@ -261,6 +278,11 @@ export async function computeQuote(env: Env, creditsCents: bigint, merchant: str
     outcome,
     extraLog,
   })
+
+  // Shared-egress budget (Wagyu 60 quotes/min per egress identity): refused
+  // before any provider call, never queued.
+  const budgetRes = await spendBudgets(env, [XMR_BUDGETS.quoteRounds])
+  if (budgetRes) return { ok: false, res: budgetRes }
 
   const priceE8 = await fetchKrakenXmrBidE8()
   if (priceE8 === null) {
@@ -625,6 +647,11 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
       if (attemptsInWindow(r, now) >= XMR_MAX_ATTEMPTS) {
         return { next: null, result: fail(429, 'TOO_MANY_ATTEMPTS', `Too many attempts for this payment link. Try again later or contact ${CONTACT}.`) }
       }
+      // Another checkout request (create-invoice, TRON / TON) is mutating
+      // this link's order right now: same atomic domain, so never both.
+      if (Object.keys(liveLeases(r, now)).length > 0) {
+        return { next: null, result: fail(409, 'ORDER_IN_PROGRESS', 'This payment link is being updated by another checkout. Wait a few seconds and try again.', { retryAfterSeconds: 5 }) }
+      }
       // A stale `creating` attempt died mid-flight: its outcome is unknown
       // (no address was shown, so nothing can have been paid into it).
       const attempts = r.attempts.map((a) => (a.state === 'creating' ? { ...a, state: 'create_unknown' as const, failure: 'stale' } : a))
@@ -646,6 +673,16 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   } catch {
     await failAttempt('failed', 'order_index')
     return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+  }
+
+  // Shared-egress create budgets (Wagyu: 6 creates/min, 5 open orders per
+  // 30 min), taken before the Rozo order and the provider are touched.
+  {
+    const refused = await spendBudgets(env, q.chosen.provider === 'wagyu' ? [XMR_BUDGETS.creates, XMR_BUDGETS.wagyuOpen] : [XMR_BUDGETS.creates])
+    if (refused) {
+      await failAttempt('failed', 'provider_budget')
+      return refused
+    }
   }
 
   // 4. The Rozo order (created or reused), pinned to USDC on the chosen chain.
@@ -689,10 +726,11 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
     return fail(502, 'PROVIDER_RESPONSE_MISMATCH', `The swap provider returned an order we could not verify. Do not send XMR. Contact ${CONTACT}.`)
   }
 
-  // 7. Verified against the request. Re-read the Rozo order once more: a
-  // checkout request that passed the lock check just before this attempt
-  // claimed the link could still have rotated it meanwhile. Any change and
-  // the address is never shown.
+  // 7. Verified against the request. Re-read the Rozo order once more
+  // (defense in depth: the per-link claim already excludes every checkout
+  // path that mutates it, but anything outside this router, such as an
+  // operator, could still change it). Any change and the address is never
+  // shown.
   {
     const row = await fetchRozoPaymentById(env, rozo.order.rozoPaymentId)
     const rs = row?.source ?? {}
@@ -709,13 +747,9 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
     }
   }
 
-  // 8. Tag the link for the receipt guard, then persist the mapping.
-  try {
-    await writeXmrTag(env, link.linkId, orderId)
-  } catch {
-    await failAttempt('failed', 'tag_write')
-    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
-  }
+  // 8. Persist the mapping. Reaching `active` with this rozoPaymentId is what
+  // makes the receipt guard (webhook.ts) treat that order as XMR, so the
+  // address is shown only after this write is confirmed.
   const rozoExp = Date.parse(rozo.order.expiresAt)
   const providerExp = outcome.swap.expiresAt ? Date.parse(outcome.swap.expiresAt) : Infinity
   const expiresAt = new Date(Math.min(providerExp, rozoExp - ROZO_EXPIRY_MARGIN_MS)).toISOString()
@@ -802,6 +836,23 @@ export function composeXmrState(input: {
   return s
 }
 
+/**
+ * Early lock release, only on a trusted "nothing more will be paid out" state
+ * (pure, exported for tests):
+ *   - the provider, read NOW, reports `refunded` (final at both providers), or
+ *   - the invoice was paid and the Rozo order reports its payout completed.
+ * Never on the locally displayed deadline, never on an unreadable provider
+ * (view null), and never on provider `expired` / `failed`: those are not
+ * final at Wagyu (support can still recover a late deposit). Otherwise the
+ * lock ends on its own at lockUntil = Rozo order expiry + XMR_LOCK_GRACE_MS
+ * (65 min), i.e. at least 70 min after the provider's own deposit window,
+ * when the Rozo order can no longer be paid or rotated anyway.
+ */
+export function shouldReleaseLock(view: Pick<ProviderOrderView, 'state' | 'final'> | null, state: XmrPublicState): boolean {
+  if (state === 'credits_delivered') return true
+  return view !== null && view.final === true && view.state === 'refunded'
+}
+
 const statusCache = new Map<string, { at: number; body: Record<string, unknown> }>()
 
 /** Test hook. */
@@ -881,11 +932,8 @@ export async function handleXmrBetaStatus(request: Request, env: Env): Promise<R
     now,
   })
 
-  // Release the lock once nothing more can arrive through this swap.
-  const release = a.state === 'active' && (
-    state === 'credits_delivered' || state === 'refunded' ||
-    ((state === 'expired' || state === 'failed') && !view?.xmrReceived)
-  )
+  // Release the lock early only on a trusted final state; see shouldReleaseLock.
+  const release = a.state === 'active' && shouldReleaseLock(view, state)
   if (view || release) {
     await patchAttempt(env, linkId, orderId, (cur) => ({
       ...(view ? { lastView: { state: view.state, providerState: view.providerState, at: now } } : {}),
