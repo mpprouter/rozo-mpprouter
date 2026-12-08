@@ -387,6 +387,34 @@ export function describeShape(j, depth = 2) {
   return `shape=${walk(j, depth)}`.slice(0, 240)
 }
 
+/**
+ * The decisive part of a router 5xx for the result row. The router wraps the
+ * merchant's own error as a JSON string in `detail` (proxy.ts "Merchant
+ * payment failed"), and a problem+json merchant body puts its reason after
+ * ~190 characters of envelope, so a plain 200-character prefix cut it off
+ * (2026-12-07 14:33 UTC firecrawl row ended at "Payment verif"). Pull the
+ * merchant's status, title and detail out instead; fall back to the prefix.
+ */
+export function summarizeRouterFailure(json, text) {
+  const flat = (s, n) => redactSecrets(String(s).replace(/\s+/g, ' ').trim()).slice(0, n)
+  const fallback = flat(text ?? '', 200)
+  if (!json || typeof json !== 'object' || typeof json.error !== 'string') return fallback
+  const parts = [json.error]
+  if (json.status != null) parts.push(`merchant ${json.status}`)
+  let inner = null
+  if (typeof json.detail === 'string') {
+    try { inner = JSON.parse(json.detail) } catch {}
+  }
+  if (inner && typeof inner === 'object') {
+    if (typeof inner.title === 'string') parts.push(inner.title)
+    const reason = inner.detail ?? inner.error?.message ?? inner.error ?? inner.message
+    if (reason != null) parts.push(typeof reason === 'string' ? reason : JSON.stringify(reason))
+  } else if (json.detail != null) {
+    parts.push(typeof json.detail === 'string' ? json.detail : JSON.stringify(json.detail))
+  }
+  return flat(parts.join(': '), 300)
+}
+
 function unwrapRouterBody(j) {
   return j && j.success === true && j.data !== undefined ? j.data : j
 }
@@ -539,7 +567,7 @@ export async function payX402Once({
     return { ...common, verdict: 'OUTCOME_UNKNOWN', blame: 'us', detail: `router answered the paid request with redirect ${res.status} (not followed); not retried; check the ledger by payer` }
   }
   if (res.status === 402) return { ...common, verdict: 'FAIL', blame: 'us', detail: `router rejected payment (402, not settled): ${snippet}` }
-  if (res.status >= 500) return { ...common, verdict: 'FAIL', blame: res.status === 502 ? 'merchant' : 'us', detail: `${res.status} (router does not settle on merchant failure): ${snippet}` }
+  if (res.status >= 500) return { ...common, verdict: 'FAIL', blame: res.status === 502 ? 'merchant' : 'us', detail: `${res.status} (router does not settle on merchant failure): ${summarizeRouterFailure(out.json, out.text)}` }
   return { ...common, verdict: 'FAIL', blame: 'unknown', detail: `${res.status}: ${snippet}` }
 }
 
