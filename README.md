@@ -221,7 +221,7 @@ Mode switch `XMR_BETA_MODE` in `ROUTER_CONFIG_JSON` (missing or unknown =
 
 | Mode | quote / order | status | lease and lock in create-invoice, TRON / TON | receipt guard |
 | --- | --- | --- | --- | --- |
-| `off` (shipped) | 503 `XMR_BETA_DISABLED` | answers | not run: no store access, pre-XMR behaviour | not run |
+| `off` (shipped) | 503 `XMR_BETA_DISABLED` | 503 `XMR_BETA_DISABLED` | not run: no store access, pre-XMR behaviour | not run |
 | `draining` | 503 `XMR_BETA_DISABLED` | answers | active, fail closed | active, unreadable = deferred |
 | `on` | active | answers | active, fail closed | active, unreadable = deferred |
 
@@ -230,7 +230,10 @@ Operating rule:
 2. Launch = `on` (after the deploy steps in the PR are done).
 3. Rollback = `draining`, never `off`. Go from `draining` to `off` only after
    no attempt has been `active` for at least (Rozo order expiry + 65 min) and
-   `status` shows no in-flight swap.
+   `status` (still answering in `draining`) shows no in-flight swap. In `off`
+   all three XMR routes, `status` included, answer 503 `XMR_BETA_DISABLED`
+   without any store, provider or intents access, so check status before
+   leaving `draining`.
 4. `on` to `off` directly is forbidden while any swap is in flight: in `off`
    the per-link lock is not checked, so checkout could rotate an order a
    provider is still paying into, and the receipt guard is skipped, so an

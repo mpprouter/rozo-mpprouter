@@ -17,8 +17,9 @@
  * never settled while its confirmed receipt is below the invoice amount.
  *
  * Switch XMR_BETA_MODE ("off" | "draining" | "on", missing = "off"): quote
- * and order only in "on"; status always answers for orders already created.
- * "off" does no XMR work anywhere else either (xmr-beta-store.ts xmrBetaMode).
+ * and order only in "on"; status answers in "on" and "draining" (rollback).
+ * "off" does no XMR work anywhere: all three routes answer 503 at once
+ * (xmr-beta-store.ts xmrBetaMode).
  */
 
 import type { Env } from '../index'
@@ -82,6 +83,7 @@ import {
   liveLeases,
   takeBudgets,
   xmrBetaEnabled,
+  xmrBetaMode,
   type Budget,
   type XmrAttempt,
   type XmrQuoteLog,
@@ -919,6 +921,9 @@ function readAmountAtomic(v: unknown): bigint | null {
 
 export async function handleXmrBetaStatus(request: Request, env: Env): Promise<Response> {
   if (request.method !== 'GET') return json(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Use GET.' })
+  // Mode "off": no XMR work at all (no gate, store, provider or intents read).
+  // Status keeps answering in "draining", the rollback state.
+  if (xmrBetaMode(env) === 'off') return disabled()
   const orderId = new URL(request.url).searchParams.get('orderId') ?? ''
   if (!/^xmr_[0-9a-f]{24}$/.test(orderId)) return fail(400, 'INVALID_INPUT', 'Missing or invalid orderId.')
   const cached = statusCache.get(orderId)

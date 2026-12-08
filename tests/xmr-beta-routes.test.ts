@@ -441,14 +441,30 @@ describe('mode switch (XMR_BETA_MODE)', () => {
     }
   })
 
-  it('status still answers in "off" and "draining" for an order created while "on"', async () => {
+  it('status still answers in "draining" (rollback) for an order created while "on"', async () => {
     const o = await quotedOrder()
     expect(o.status).toBe(200)
-    for (const mode of ['off', 'draining']) {
-      resetXmrStatusCache()
-      const s = await status(o.body.orderId, { ...env, XMR_BETA_MODE: mode } as Env)
-      expect(s.status).toBe(200)
-      expect(s.body.state).toBe('awaiting_deposit')
+    resetXmrStatusCache()
+    const s = await status(o.body.orderId, { ...env, XMR_BETA_MODE: 'draining' } as Env)
+    expect(s.status).toBe(200)
+    expect(s.body.state).toBe('awaiting_deposit')
+  })
+
+  it('"off": status answers 503 at once with zero store, provider or intents access', async () => {
+    const store = countingStore()
+    const on = makeEnv({ ATOMIC_STORE: store.ns })
+    const o = await quotedOrder({}, on)
+    expect(o.status).toBe(200)
+    resetXmrStatusCache()
+    for (const v of ['off', undefined, 'bogus']) {
+      const before = store.calls.length
+      const fetchSpy = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+      fetchSpy.mockClear()
+      const s = await status(o.body.orderId, { ...on, XMR_BETA_MODE: v } as Env)
+      expect(s.status).toBe(503)
+      expect(s.body.code).toBe('XMR_BETA_DISABLED')
+      expect(store.calls.length).toBe(before) // no gate, no XMR record read
+      expect(fetchSpy).not.toHaveBeenCalled() // no provider or intents read
     }
   })
 
