@@ -143,9 +143,14 @@ describe('mirrored selector vs shared vectors', () => {
     // Coinbase: the stable ceiling only for an auto-return stablecoin source.
     expect(funderOrderCapAtomic('coinbase', { chainId: '8453', tokenSymbol: 'USDC' })).toBe(FUNDER_STABLE_ORDER_CAP_ATOMIC)
     expect(funderOrderCapAtomic('coinbase', { chainId: 900, tokenSymbol: 'usdt' })).toBe(FUNDER_STABLE_ORDER_CAP_ATOMIC)
+    // ZEC (either mode) and a caller that does not pass a source: the Coinbase cap.
+    expect(funderOrderCapAtomic('coinbase', { chainId: '9133', tokenSymbol: 'ZEC' })).toBe(FUNDER_COINBASE_ORDER_CAP_ATOMIC)
+    expect(funderOrderCapAtomic('coinbase', undefined)).toBe(FUNDER_COINBASE_ORDER_CAP_ATOMIC)
+    // Any other given source, or a given but empty / null one: ORDER_CAP_USD.
     for (const s of [{ chainId: '1500', tokenSymbol: 'USDC' }, { chainId: '728126428', tokenSymbol: 'USDT' }, { chainId: 'lightning', tokenSymbol: 'BTC' },
-      { chainId: '8453', tokenSymbol: 'ETH' }, { chainId: '9133', tokenSymbol: 'ZEC' }, { chainId: '8453' }, {}, null, undefined]) {
-      expect(funderOrderCapAtomic('coinbase', s as any), JSON.stringify(s)).toBe(FUNDER_COINBASE_ORDER_CAP_ATOMIC)
+      { chainId: '8453', tokenSymbol: 'ETH' }, { chainId: '9000', tokenSymbol: 'BTC' }, { chainId: '42220', tokenSymbol: 'USDT' },
+      { chainId: '8453' }, {}, null]) {
+      expect(funderOrderCapAtomic('coinbase', s as any), JSON.stringify(s)).toBe(FUNDER_ORDER_CAP_ATOMIC)
     }
     // Other kinds never take the stable ceiling, whatever the source.
     expect(funderOrderCapAtomic('tron_ton_alpha', { chainId: '8453', tokenSymbol: 'USDC' })).toBe(FUNDER_ORDER_CAP_ATOMIC)

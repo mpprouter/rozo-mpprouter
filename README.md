@@ -184,9 +184,10 @@ The funder ceiling sits above these and follows the order's pay-in source
 (`funderOrderCapAtomic(kind, source)`), at create from the requested source
 and again at settle from the intents order's own `source`: order-backed
 Coinbase invoices paid from an auto-return stablecoin
-(`isAutoReturnStableSource`) get `STABLE_ORDER_CAP_USD` (10,700); every other
-source `FUNDER_COINBASE_ORDER_CAP_USD` (5,000, transparent ZEC); every other
-funder kind `ORDER_CAP_USD`. The signer mirrors this with
+(`isAutoReturnStableSource`) get `STABLE_ORDER_CAP_USD` (10,700); ZEC
+`FUNDER_COINBASE_ORDER_CAP_USD` (5,000); at settle every other source, or a
+missing one, `ORDER_CAP_USD` (at create those keep the 5,000 ceiling and
+answer their own lower cap); every other funder kind `ORDER_CAP_USD`. The signer mirrors this with
 `STABLE_ORDER_CAP_USD` / `COINBASE_ORDER_CAP_USD`. Raising a source's cap above
 the funder ceiling also needs `FUNDER_COINBASE_ORDER_CAP_USD`, the signer's
 `ORDER_CAP_USD` (rozo-signer secret and KMS tier signer Lambda) and the

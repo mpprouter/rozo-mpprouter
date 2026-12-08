@@ -69,15 +69,29 @@ export type FunderSource = { chainId?: unknown; tokenSymbol?: unknown } | null |
 
 /**
  * The order cap resolveFunder / resolvePayingFunder apply to `kind` paid from
- * `source`. Coinbase: STABLE only for an auto-return stablecoin source, else
- * the Coinbase cap (missing source = the Coinbase cap, never the stable one).
+ * `source`, on the invoice amount. Kind 'coinbase':
+ *   - `source` not given (a caller that does not know it): the Coinbase cap
+ *     (FUNDER_COINBASE_ORDER_CAP_USD), as before 2026-12-08;
+ *   - an auto-return stablecoin (isAutoReturnStableSource): STABLE_ORDER_CAP_USD;
+ *   - transparent or shielded ZEC (chain 9133): the Coinbase cap (ZEC's own
+ *     lower caps are enforced at create and by intents);
+ *   - anything else, including a given but null / unreadable source
+ *     (Stellar, Celo, Arc, Lightning, TRON / TON, other native coins,
+ *     on-chain BTC): ORDER_CAP_USD, so an order that reached settlement on
+ *     one of them (e.g. rotated directly through intents after a larger
+ *     stablecoin create) is never paid above that source's cap.
+ * Every other kind: ORDER_CAP_USD.
  */
 export function funderOrderCapAtomic(kind: string, source?: FunderSource): bigint {
   if (kind !== 'coinbase') return FUNDER_ORDER_CAP_ATOMIC
-  return isAutoReturnStableSource(source?.chainId, source?.tokenSymbol)
-    ? FUNDER_STABLE_ORDER_CAP_ATOMIC
-    : FUNDER_COINBASE_ORDER_CAP_ATOMIC
+  if (source === undefined) return FUNDER_COINBASE_ORDER_CAP_ATOMIC
+  if (isAutoReturnStableSource(source?.chainId, source?.tokenSymbol)) return FUNDER_STABLE_ORDER_CAP_ATOMIC
+  if (String(source?.chainId ?? '') === ZEC_CHAIN_ID) return FUNDER_COINBASE_ORDER_CAP_ATOMIC
+  return FUNDER_ORDER_CAP_ATOMIC
 }
+
+/** Zcash's chain id in source.chainId (NATIVE_SOURCE_DEFS '9133'). */
+const ZEC_CHAIN_ID = '9133'
 
 /**
  * The order-backed T2 boundary (exclusive), in USDC atomic units, from the

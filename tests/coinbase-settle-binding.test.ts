@@ -719,7 +719,7 @@ describe('Coinbase settle: tiered funders', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     const amount = '4900.00'
     expect(Number(amount)).toBeGreaterThan(ORDER_CAP_USD)
-    const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { destination: { amount, chainId: '8453', receiverAddress: T3A } }), amount)
+    const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { source: { amount, chainId: '9133', tokenSymbol: 'ZEC' }, destination: { amount, chainId: '8453', receiverAddress: T3A } }), amount)
     const { env, kv } = makeEnv(TIERS)
     await handleRozoWebhook(await signed(ev(amount)), env)
     expect(seen.payBodies).toEqual([{ payment_id: PL, expected_funder: T3A, rozo_payment_id: ROZO_ID }])
@@ -740,13 +740,15 @@ describe('Coinbase settle: tiered funders', () => {
     }
   })
 
-  it('settle cap follows the order source: an auto-return stablecoin order up to 10,700 is paid by T3A; any other source above 5,000 is refused', async () => {
+  it('settle cap follows the order source: auto-return stablecoin up to 10,700, ZEC up to 5,000, anything else up to 3,500', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     for (const [source, amount] of [
       // The stub funder balance is 10,000 USDC.
       [{ chainId: '8453', tokenSymbol: 'USDC' }, '9990.00'],
       [{ chainId: '900', tokenSymbol: 'USDT' }, '7000.00'],
-      [{ chainId: '1500', tokenSymbol: 'USDC' }, '4900.00'],
+      [{ chainId: '9133', tokenSymbol: 'ZEC' }, '5000.00'],
+      [{ chainId: '1500', tokenSymbol: 'USDC' }, '3500.00'],
+      [{ chainId: 'lightning', tokenSymbol: 'BTC' }, '3500.00'],
     ] as const) {
       const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { source: { amount, ...source }, destination: { amount, chainId: '8453', receiverAddress: T3A } }), amount)
       const { env, kv } = makeEnv(TIERS)
@@ -756,17 +758,20 @@ describe('Coinbase settle: tiered funders', () => {
     }
     for (const [source, amount] of [
       [{ chainId: '8453', tokenSymbol: 'USDC' }, '10700.01'],
-      [{ chainId: '1500', tokenSymbol: 'USDC' }, '5000.01'],
-      [{ chainId: '728126428', tokenSymbol: 'USDT' }, '6000.00'],
-      [{ chainId: 'lightning', tokenSymbol: 'BTC' }, '6000.00'],
-      [{ chainId: '8453', tokenSymbol: 'ETH' }, '6000.00'],
-      [{ chainId: '8453' }, '6000.00'],
+      [{ chainId: '9133', tokenSymbol: 'ZEC' }, '5000.01'],
+      [{ chainId: '1500', tokenSymbol: 'USDC' }, '3500.01'],
+      [{ chainId: '728126428', tokenSymbol: 'USDT' }, '3500.01'],
+      [{ chainId: 'lightning', tokenSymbol: 'BTC' }, '3500.01'],
+      [{ chainId: '8453', tokenSymbol: 'ETH' }, '3500.01'],
+      [{ chainId: '8453' }, '3500.01'],
+      [null, '3500.01'],
     ] as const) {
-      const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { source: { amount, ...source }, destination: { amount, chainId: '8453', receiverAddress: T3A } }), amount)
+      const seen = tierStub(boundRozoOrder(ROZO_ID, PL, { source: source === null ? null : { amount, ...source }, destination: { amount, chainId: '8453', receiverAddress: T3A } }), amount)
       const { env, kv } = makeEnv(TIERS)
       await handleRozoWebhook(await signed(ev(amount)), env)
       expect(seen.payBodies, JSON.stringify(source)).toEqual([])
-      expect(rec(kv).status, JSON.stringify(source)).toBe('order_binding_failed')
+      // A row without a source object stops earlier (binding), still nothing paid.
+      if (source !== null) expect(rec(kv).status, JSON.stringify(source)).toBe('order_binding_failed')
     }
   })
 
