@@ -26,6 +26,13 @@ export const XMR_BETA_MIN_CREDITS_CENTS = 3_000n
  * send (credits plus the 3% provider fee). Internal: never shown to users.
  */
 export const XMR_BETA_MAX_GROSS_CENTS = 120_000n
+/**
+ * Global daily cap during the Beta (founder 2026-12-09: "max 3k per day for
+ * xmr ... during beta"): the summed gross of XMR orders created per UTC day.
+ * Internal: never shown to users. Config may only lower it.
+ */
+export const XMR_DAILY_CAP_USD = 3000
+export const XMR_DAILY_CAP_CENTS = BigInt(XMR_DAILY_CAP_USD) * 100n
 /** The whole XMR surcharge. Provider fees already inside a quote are not added again. */
 export const XMR_PROVIDER_FEE_BPS = 300
 /** A merchant link must have at least this much life left (contract: 100 minutes). */
@@ -68,19 +75,22 @@ function parsePositiveCents(raw: unknown): bigint | null {
 export interface XmrLimits {
   minCreditsCents: bigint
   maxGrossCents: bigint
+  dailyCapCents: bigint
 }
 
 /**
- * Effective limits. XMR_BETA_MIN_CREDITS_USD may only RAISE the minimum and
- * XMR_BETA_MAX_GROSS_USD may only LOWER the maximum; a malformed or looser
- * value is ignored (the code constant stands).
+ * Effective limits. XMR_BETA_MIN_CREDITS_USD may only RAISE the minimum;
+ * XMR_BETA_MAX_GROSS_USD and XMR_BETA_DAILY_CAP_USD may only LOWER their
+ * maximum. A malformed or looser value is ignored (the code constant stands).
  */
-export function xmrLimits(env: { XMR_BETA_MIN_CREDITS_USD?: string; XMR_BETA_MAX_GROSS_USD?: string }): XmrLimits {
+export function xmrLimits(env: { XMR_BETA_MIN_CREDITS_USD?: string; XMR_BETA_MAX_GROSS_USD?: string; XMR_BETA_DAILY_CAP_USD?: string }): XmrLimits {
   const min = parsePositiveCents(env.XMR_BETA_MIN_CREDITS_USD)
   const max = parsePositiveCents(env.XMR_BETA_MAX_GROSS_USD)
+  const daily = parsePositiveCents(env.XMR_BETA_DAILY_CAP_USD)
   return {
     minCreditsCents: min !== null && min > XMR_BETA_MIN_CREDITS_CENTS ? min : XMR_BETA_MIN_CREDITS_CENTS,
     maxGrossCents: max !== null && max < XMR_BETA_MAX_GROSS_CENTS ? max : XMR_BETA_MAX_GROSS_CENTS,
+    dailyCapCents: daily !== null && daily < XMR_DAILY_CAP_CENTS ? daily : XMR_DAILY_CAP_CENTS,
   }
 }
 

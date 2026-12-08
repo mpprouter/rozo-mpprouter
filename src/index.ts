@@ -491,6 +491,8 @@ export interface Env extends GiftEnv {
   // $1,200 gross): a looser or malformed value is ignored. Individual vars only.
   XMR_BETA_MIN_CREDITS_USD?: string
   XMR_BETA_MAX_GROSS_USD?: string
+  // Optional, may only LOWER the $3,000 per-UTC-day XMR cap.
+  XMR_BETA_DAILY_CAP_USD?: string
   // "true" accepts signed rozotest_ links (internal end-to-end tests only).
   XMR_BETA_ALLOW_TEST_LINKS?: string
 

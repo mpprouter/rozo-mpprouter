@@ -25,6 +25,7 @@ import {
   fenceBeforeWrite,
   readLinkRecord,
   releaseCheckoutLease,
+  takeBudgets,
   updateLinkRecord,
   xmrOriginOf,
 } from '../src/routes/xmr-beta-store'
@@ -1255,5 +1256,153 @@ describe('holder fencing (round-2 review)', () => {
     resetWorld()
     await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), makeEnv())
     expect(w.createSignals[0]).toBeInstanceOf(AbortSignal)
+  })
+})
+
+describe('daily XMR cap (founder 2026-12-09: 3,000 USD per UTC day during the Beta)', () => {
+  const linkN = (n: number) => `https://payments.coinbase.com/payment-links/pl_xmrDaily0${n}`
+  const quoteOrderAt = async (url: string) => {
+    const qq = await quote({ url })
+    if (qq.status !== 200) return qq
+    return order({ url, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
+  }
+  /** Reserve `usd` of today's room directly (as earlier orders would have). */
+  const preReserve = async (usd: string, id = 'xmr_pre') => {
+    const cents = BigInt(Math.round(Number(usd) * 100))
+    return takeBudgets(env, [], { id, cents, capCents: 300_000n })
+  }
+  const NO_FIGURES = /3,?000|1,?200|remaining|room/i
+
+  it('boundary: exactly 3,000.00 of the day fits, one more cent does not (exact cents)', async () => {
+    expect((await preReserve('1200.00', 'a')).ok).toBe(true)
+    expect((await preReserve('1200.00', 'b')).ok).toBe(true)
+    expect((await preReserve('600.00', 'c')).ok).toBe(true) // 3,000.00 exactly
+    const over = await preReserve('0.01', 'd')
+    expect(over).toMatchObject({ ok: false, reason: 'daily' })
+    resetWorld()
+    env = makeEnv()
+    expect((await preReserve('1200.00', 'a')).ok).toBe(true)
+    expect((await preReserve('1200.00', 'b')).ok).toBe(true)
+    expect(await preReserve('600.01', 'c')).toMatchObject({ ok: false, reason: 'daily' }) // 3,000.01
+  })
+
+  it('/quote: no room for this gross = 503 DAILY_LIMIT_REACHED, no provider or price call, no figures', async () => {
+    await preReserve('2950.00')
+    const before = w.providerCalls
+    const r = await quote({ amountUsd: '50.00' }) // gross 51.50
+    expect(r.status).toBe(503)
+    expect(r.body.code).toBe('DAILY_LIMIT_REACHED')
+    expect(r.body.message).toBe("XMR Beta has reached today's limit, please try again tomorrow (UTC)")
+    expect(JSON.stringify(r.body)).not.toMatch(NO_FIGURES)
+    expect(w.providerCalls).toBe(before)
+    // A smaller order that still fits is quoted.
+    expect((await quote({ amountUsd: '30.00' })).status).toBe(200) // gross 30.90 <= 50.00
+  })
+
+  it('/order: the authoritative reservation refuses when the room went meanwhile; nothing is created', async () => {
+    const qq = await quote({ url: LINK })
+    expect(qq.status).toBe(200)
+    await preReserve('2950.00') // taken by other orders after this quote
+    const o = await order({ url: LINK, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
+    expect(o.status).toBe(503)
+    expect(o.body.code).toBe('DAILY_LIMIT_REACHED')
+    expect(JSON.stringify(o.body)).not.toMatch(NO_FIGURES)
+    expect(w.intentsCreates).toHaveLength(0)
+    expect(w.wagyuCreates).toHaveLength(0)
+  })
+
+  it('two concurrent orders racing for the last room: exactly one wins', async () => {
+    await preReserve('2940.00') // room 60.00, each order needs 51.50
+    const q1 = await quote({ url: linkN(1) })
+    const q2 = await quote({ url: linkN(2) })
+    const body = (url: string, qq: any) => ({ url, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
+    const [a, b] = await Promise.all([order(body(linkN(1), q1)), order(body(linkN(2), q2))])
+    const statuses = [a.status, b.status].sort()
+    expect(statuses).toEqual([200, 503])
+    expect([a.body.code, b.body.code]).toContain('DAILY_LIMIT_REACHED')
+    expect(w.wagyuCreates).toHaveLength(1)
+  })
+
+  it('a failed attempt (provider refusal, no address shown) releases its reservation', async () => {
+    await preReserve('2940.00')
+    w.wagyuCreate = 'http400'
+    expect((await quoteOrderAt(linkN(1))).body.code).toBe('PROVIDER_CREATE_FAILED')
+    w.wagyuCreate = 'ok'
+    const second = await quoteOrderAt(linkN(2))
+    expect(second.status, JSON.stringify(second.body)).toBe(200)
+  })
+
+  it('create_unknown keeps its reservation (the provider may hold a live order)', async () => {
+    await preReserve('2940.00')
+    w.wagyuCreate = 'timeout'
+    expect((await quoteOrderAt(linkN(1))).body.code).toBe('PROVIDER_CREATE_UNKNOWN')
+    w.wagyuCreate = 'ok'
+    const second = await quoteOrderAt(linkN(2))
+    expect(second.status).toBe(503)
+    expect(second.body.code).toBe('DAILY_LIMIT_REACHED')
+  })
+
+  it('an order that showed an address keeps its reservation after a refund', async () => {
+    await preReserve('2940.00')
+    const o = await quoteOrderAt(linkN(1))
+    expect(o.status).toBe(200)
+    w.wagyuStatus = { status: 'refunded', customerState: { kind: 'refunded' } }
+    await status(o.body.orderId)
+    expect((await quoteOrderAt(linkN(2))).body.code).toBe('DAILY_LIMIT_REACHED')
+  })
+
+  it('UTC day rollover starts a fresh day', async () => {
+    const lateUtc = Date.UTC(2026, 11, 9, 23, 59, 0)
+    vi.useFakeTimers({ now: lateUtc, toFake: ['Date'] })
+    await preReserve('3000.00')
+    expect((await quote({ amountUsd: '30.00' })).body.code).toBe('DAILY_LIMIT_REACHED')
+    vi.setSystemTime(Date.UTC(2026, 11, 10, 0, 0, 1))
+    expect((await quote({ amountUsd: '30.00' })).status).toBe(200)
+    expect((await preReserve('3000.00', 'next-day')).ok).toBe(true)
+  })
+
+  it('config can lower the cap (XMR_BETA_DAILY_CAP_USD) but never raise it', async () => {
+    env = makeEnv({ XMR_BETA_DAILY_CAP_USD: '100' })
+    expect((await quoteOrderAt(linkN(1))).status).toBe(200) // 51.50
+    expect((await quoteOrderAt(linkN(2))).body.code).toBe('DAILY_LIMIT_REACHED') // 103.00 > 100
+    resetWorld()
+    env = makeEnv({ XMR_BETA_DAILY_CAP_USD: '5000' })
+    await takeBudgets(env, [], { id: 'big', cents: 295_000n, capCents: 300_000n })
+    expect((await quote({ amountUsd: '50.00' })).body.code).toBe('DAILY_LIMIT_REACHED') // still capped at 3,000
+  })
+
+  it('alerts once per day: crossing 80% and the first refusal', async () => {
+    const warn = vi.spyOn(console, 'warn')
+    await preReserve('2350.00')
+    expect((await quoteOrderAt(linkN(1))).status).toBe(200) // 2,401.50: crosses 80% (2,400)
+    expect((await quoteOrderAt(linkN(2))).status).toBe(200) // 2,453.00: no second alert
+    await preReserve('540.00', 'filler') // 2,993.00
+    expect((await quoteOrderAt(linkN(3))).body.code).toBe('DAILY_LIMIT_REACHED') // quote-time refusal, no alert
+    // Order-time refusals: let the quote pass, then fill the room.
+    resetXmrStatusCache()
+    const msgs = () => warn.mock.calls.map((c) => String(c[0]))
+    expect(msgs().filter((m) => m.includes('passed 80%')).length).toBe(1)
+    const take = async (id: string) => takeBudgets(env, [], { id, cents: 10_000n, capCents: 300_000n })
+    expect(await take('x1')).toMatchObject({ ok: false, reason: 'daily', firstRefusalToday: true })
+    for (const id of ['x2', 'x3']) expect(await take(id)).toMatchObject({ ok: false, reason: 'daily', firstRefusalToday: false })
+  })
+
+  it('order-level refusal alerts once per day', async () => {
+    const warn = vi.spyOn(console, 'warn')
+    const q1 = await quote({ url: linkN(1) })
+    const q2 = await quote({ url: linkN(2) })
+    await preReserve('2990.00') // the room goes after both quotes
+    const body = (url: string, qq: any) => ({ url, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
+    expect((await order(body(linkN(1), q1))).body.code).toBe('DAILY_LIMIT_REACHED')
+    expect((await order(body(linkN(2), q2))).body.code).toBe('DAILY_LIMIT_REACHED')
+    expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("today's daily cap")).length).toBe(1)
+  })
+
+  it('mode "off": quote and order make zero store calls', async () => {
+    const store = countingStore()
+    const off = makeEnv({ XMR_BETA_MODE: 'off', ATOMIC_STORE: store.ns })
+    expect((await quote({ amountUsd: '50.00' }, off)).status).toBe(503)
+    expect((await order({ url: LINK, refundAddress: REFUND }, off)).status).toBe(503)
+    expect(store.calls).toHaveLength(0)
   })
 })

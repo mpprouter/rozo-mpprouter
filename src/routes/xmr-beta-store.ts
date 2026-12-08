@@ -552,26 +552,140 @@ export const XMR_BUDGETS = {
   wagyuOpen: { name: 'wagyu-creates-30m', windowMs: 30 * 60_000, limit: 3 }, // Wagyu 5 open / 30 min
 } as const satisfies Record<string, Budget>
 
+// Budget state in ONE key of the budget instance, so the egress windows and
+// the daily XMR cap are decided in the same all-or-nothing CAS:
+//   w: sliding-window timestamps per budget name
+//   d: the current UTC day's reservations (orderId -> exact cents), plus
+//      one-shot alert flags. A new UTC day starts empty.
+const BUDGET_KEY = 'budgets'
+
+interface DailyState {
+  day: string
+  res: Record<string, string>
+  alerted80?: boolean
+  alertedFull?: boolean
+}
+interface BudgetState {
+  w: Record<string, number[]>
+  d?: DailyState
+}
+
+/** UTC calendar day of a timestamp, "YYYY-MM-DD". */
+export function utcDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10)
+}
+
+function parseBudgetState(raw: string | null): BudgetState {
+  if (!raw) return { w: {} }
+  const s = JSON.parse(raw) as BudgetState
+  if (!s || typeof s !== 'object' || typeof s.w !== 'object' || s.w === null) throw new Error('budget state unreadable')
+  return s
+}
+
+function dayTotalCents(d: DailyState | undefined, day: string): bigint {
+  if (!d || d.day !== day) return 0n
+  let total = 0n
+  for (const v of Object.values(d.res)) if (/^\d+$/.test(v)) total += BigInt(v)
+  return total
+}
+
+/** A daily-cap reservation to take together with the budgets. */
+export interface DailyReservation {
+  /** Reservation id (the XMR orderId). */
+  id: string
+  /** Exact gross cents of this order. */
+  cents: bigint
+  /** Effective cap in cents (code constant, config may only lower it). */
+  capCents: bigint
+}
+
+export type BudgetResult =
+  | { ok: true; day: string | null; crossed80: boolean }
+  | { ok: false; reason: 'budget' }
+  | { ok: false; reason: 'daily'; firstRefusalToday: boolean }
+
 /**
- * Take one unit from every budget, all or nothing, atomically. true = taken;
- * false = a budget is spent (nothing taken). Throws when the store is
- * unreadable (callers then refuse without calling the provider).
+ * Take one unit from every budget and, when given, reserve the order's gross
+ * cents against today's (UTC) XMR cap: all or nothing, atomically, in one
+ * CAS. Nothing is taken on a refusal (except a one-shot "refused today" alert
+ * flag). Throws when the store is unreadable: callers then refuse without
+ * calling the provider (fail closed).
  */
-export async function takeBudgets(env: Env, budgets: readonly Budget[]): Promise<boolean> {
-  const key = 'budgets'
-  return casUpdate<boolean>(env, key, (current) => {
+export async function takeBudgets(env: Env, budgets: readonly Budget[], daily?: DailyReservation): Promise<BudgetResult> {
+  return casUpdate<BudgetResult>(env, BUDGET_KEY, (current) => {
     // Clock read inside the CAS step, after the read it decides on.
     const now = Date.now()
-    const state = current ? (JSON.parse(current) as Record<string, number[]>) : {}
-    const next: Record<string, number[]> = {}
-    for (const [name, ts] of Object.entries(state)) next[name] = Array.isArray(ts) ? ts.filter((t) => typeof t === 'number' && t > now - 30 * 60_000) : []
+    const day = utcDay(now)
+    const state = parseBudgetState(current)
+    const w: Record<string, number[]> = {}
+    for (const [name, ts] of Object.entries(state.w)) w[name] = Array.isArray(ts) ? ts.filter((t) => typeof t === 'number' && t > now - 30 * 60_000) : []
     for (const b of budgets) {
-      const used = (next[b.name] ?? []).filter((t) => t > now - b.windowMs).length
-      if (used >= b.limit) return { op: 'noop', result: false }
+      const used = (w[b.name] ?? []).filter((t) => t > now - b.windowMs).length
+      if (used >= b.limit) return { op: 'noop', result: { ok: false, reason: 'budget' } }
     }
-    for (const b of budgets) next[b.name] = [...(next[b.name] ?? []), now]
-    return { op: 'set', value: JSON.stringify(next), result: true }
+    let d: DailyState | undefined = state.d && state.d.day === day ? { ...state.d, res: { ...state.d.res } } : undefined
+    let crossed80 = false
+    if (daily) {
+      const before = dayTotalCents(d, day)
+      const after = before + daily.cents
+      if (after > daily.capCents) {
+        if (d?.alertedFull) return { op: 'noop', result: { ok: false, reason: 'daily', firstRefusalToday: false } }
+        const flagged: DailyState = { ...(d ?? { day, res: {} }), alertedFull: true }
+        return { op: 'set', value: JSON.stringify({ w: state.w, d: flagged }), result: { ok: false, reason: 'daily', firstRefusalToday: true } }
+      }
+      d = d ?? { day, res: {} }
+      d.res[daily.id] = daily.cents.toString()
+      if (!d.alerted80 && after * 5n >= daily.capCents * 4n) {
+        d.alerted80 = true
+        crossed80 = true
+      }
+    }
+    for (const b of budgets) w[b.name] = [...(w[b.name] ?? []), now]
+    const next: BudgetState = { w, ...(d ? { d } : state.d && state.d.day === day ? { d: state.d } : {}) }
+    return { op: 'set', value: JSON.stringify(next), result: { ok: true, day: daily ? day : null, crossed80 } }
   }, BUDGET_INSTANCE)
+}
+
+/**
+ * Release an order's daily reservation (an attempt that ended without ever
+ * showing a deposit address). Only the reservation of `day` is touched; a
+ * reservation from a previous UTC day is already gone. Throws on store error
+ * (the reservation then stays: conservative).
+ */
+export async function releaseDailyReservation(env: Env, day: string, id: string): Promise<void> {
+  await casUpdate<null>(env, BUDGET_KEY, (current) => {
+    const state = parseBudgetState(current)
+    if (!state.d || state.d.day !== day || !(id in state.d.res)) return { op: 'noop', result: null }
+    const res = { ...state.d.res }
+    delete res[id]
+    return { op: 'set', value: JSON.stringify({ ...state, d: { ...state.d, res } }), result: null }
+  }, BUDGET_INSTANCE)
+}
+
+/**
+ * Record that an order was refused for the daily cap; true only for the first
+ * refusal of the UTC day (the same one-shot flag the reservation step sets),
+ * so the alert fires once per day. Throws on store error.
+ */
+export async function noteDailyRefusal(env: Env): Promise<boolean> {
+  return casUpdate<boolean>(env, BUDGET_KEY, (current) => {
+    const state = parseBudgetState(current)
+    const day = utcDay(Date.now())
+    const d: DailyState = state.d && state.d.day === day ? state.d : { day, res: {} }
+    if (d.alertedFull) return { op: 'noop', result: false }
+    return { op: 'set', value: JSON.stringify({ ...state, d: { ...d, alertedFull: true } }), result: true }
+  }, BUDGET_INSTANCE)
+}
+
+/**
+ * Cheap read for /quote: whether `cents` still fits today's room. The clock is
+ * read after the store read. Throws on store error (caller fails closed).
+ */
+export async function dailyRoomFits(env: Env, cents: bigint, capCents: bigint): Promise<boolean> {
+  const { value } = await casRead(env, BUDGET_KEY, BUDGET_INSTANCE)
+  const state = parseBudgetState(value)
+  const day = utcDay(Date.now())
+  return dayTotalCents(state.d, day) + cents <= capCents
 }
 
 // ── Quote log ────────────────────────────────────────────────────────────────

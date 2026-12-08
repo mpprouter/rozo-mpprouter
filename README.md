@@ -250,6 +250,18 @@ Operating rule:
   minimum (shown), $1,200 gross maximum (credits plus the 3% provider fee,
   never shown). `XMR_BETA_MIN_CREDITS_USD` / `XMR_BETA_MAX_GROSS_USD` may only
   make them stricter. The 10,700 / 3,500 caps above still apply underneath.
+- Daily cap during the Beta (founder 2026-12-09: "max 3k per day for xmr ...
+  during beta"): the summed gross of XMR orders created per UTC day may not
+  exceed `XMR_DAILY_CAP_USD` = 3,000 (code constant; `XMR_BETA_DAILY_CAP_USD`
+  may only lower it). `/order` reserves the order's exact gross cents in the
+  same atomic step as the egress budgets, before the Rozo order and the
+  provider create; `/quote` does a cheap read. Over the cap: 503
+  `DAILY_LIMIT_REACHED` ("XMR Beta has reached today's limit, please try again
+  tomorrow (UTC)"); no response states the cap or the room left. An attempt
+  that ends without showing a deposit address releases its reservation;
+  `create_unknown` and any order that showed an address keep it. A store
+  error fails closed. Ops alert once per day at 80% and at the first refused
+  order.
 - Secret `CHANGENOWAPI_KEY` (absent = ChangeNOW unavailable, Wagyu alone).
 - Per-link mutual exclusion (Durable Object `xmr-beta:link:<linkId>`):
   create-invoice and the TRON / TON alpha option take a short checkout lease

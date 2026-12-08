@@ -49,14 +49,14 @@ describe('limits', () => {
   it('code constants are $30 credits min and $1,200 gross max', () => {
     expect(XMR_BETA_MIN_CREDITS_CENTS).toBe(3_000n)
     expect(XMR_BETA_MAX_GROSS_CENTS).toBe(120_000n)
-    expect(xmrLimits({})).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n })
+    expect(xmrLimits({})).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n, dailyCapCents: 300_000n })
   })
 
-  it('config may only raise the minimum and lower the maximum', () => {
-    expect(xmrLimits({ XMR_BETA_MIN_CREDITS_USD: '50', XMR_BETA_MAX_GROSS_USD: '500' })).toEqual({ minCreditsCents: 5_000n, maxGrossCents: 50_000n })
-    expect(xmrLimits({ XMR_BETA_MIN_CREDITS_USD: '10', XMR_BETA_MAX_GROSS_USD: '5000' })).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n })
-    expect(xmrLimits({ XMR_BETA_MIN_CREDITS_USD: 'abc', XMR_BETA_MAX_GROSS_USD: '-1' })).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n })
-    expect(xmrLimits({ XMR_BETA_MAX_GROSS_USD: '0' })).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n })
+  it('config may only raise the minimum and lower the per-order and daily maximums', () => {
+    expect(xmrLimits({ XMR_BETA_MIN_CREDITS_USD: '50', XMR_BETA_MAX_GROSS_USD: '500', XMR_BETA_DAILY_CAP_USD: '1000' })).toEqual({ minCreditsCents: 5_000n, maxGrossCents: 50_000n, dailyCapCents: 100_000n })
+    expect(xmrLimits({ XMR_BETA_MIN_CREDITS_USD: '10', XMR_BETA_MAX_GROSS_USD: '5000', XMR_BETA_DAILY_CAP_USD: '3000.01' })).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n, dailyCapCents: 300_000n })
+    expect(xmrLimits({ XMR_BETA_MIN_CREDITS_USD: 'abc', XMR_BETA_MAX_GROSS_USD: '-1', XMR_BETA_DAILY_CAP_USD: 'lots' })).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n, dailyCapCents: 300_000n })
+    expect(xmrLimits({ XMR_BETA_MAX_GROSS_USD: '0', XMR_BETA_DAILY_CAP_USD: '0' })).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n, dailyCapCents: 300_000n })
   })
 
   it('gross boundary: $1,165.04 credits is $1,200.00 gross, $1,165.05 is $1,200.01', () => {

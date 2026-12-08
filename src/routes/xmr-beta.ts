@@ -82,6 +82,10 @@ import {
   XMR_BUDGETS,
   liveLeases,
   takeBudgets,
+  dailyRoomFits,
+  noteDailyRefusal,
+  releaseDailyReservation,
+  type DailyReservation,
   xmrBetaEnabled,
   xmrBetaMode,
   type Budget,
@@ -134,13 +138,31 @@ function disabled(): Response {
  * otherwise the refusal to return. A store error refuses too: never a
  * provider call without the budget.
  */
-async function spendBudgets(env: Env, budgets: readonly Budget[]): Promise<Response | null> {
+async function spendBudgets(
+  env: Env,
+  budgets: readonly Budget[],
+  daily?: DailyReservation,
+): Promise<{ ok: true; day: string | null } | { ok: false; res: Response }> {
+  let r
   try {
-    if (await takeBudgets(env, budgets)) return null
-    return fail(429, 'RATE_LIMITED', 'XMR Beta is busy right now. Please try again in a minute.', { retryAfterSeconds: 60 })
+    r = await takeBudgets(env, budgets, daily)
   } catch {
-    return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
+    return { ok: false, res: fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.') }
   }
+  if (r.ok) {
+    if (r.crossed80) await alertOps(env, `today's XMR Beta volume (UTC ${r.day}) passed 80% of the daily cap.`)
+    return { ok: true, day: r.day }
+  }
+  if (r.reason === 'daily') {
+    if (r.firstRefusalToday) await alertOps(env, `an XMR Beta order was refused: today's daily cap (UTC) is reached.`)
+    return { ok: false, res: dailyLimitReached() }
+  }
+  return { ok: false, res: fail(429, 'RATE_LIMITED', 'XMR Beta is busy right now. Please try again in a minute.', { retryAfterSeconds: 60 }) }
+}
+
+/** Same answer for the cheap /quote check and the authoritative /order reservation. Never states the cap or the room left. */
+function dailyLimitReached(): Response {
+  return fail(503, 'DAILY_LIMIT_REACHED', "XMR Beta has reached today's limit, please try again tomorrow (UTC)")
 }
 
 async function gated(request: Request, env: Env, scope: GateScope): Promise<Response | null> {
@@ -260,7 +282,7 @@ export interface XmrQuote {
   quotedAt: number
 }
 
-type QuoteResult = { ok: true; quote: XmrQuote } | { ok: false; res: Response }
+type QuoteResult = { ok: true; quote: XmrQuote } | { ok: false; res: Response; dailyLimit?: true }
 
 /** One quote round: same XMR input to both providers on both chains, logged. */
 export async function computeQuote(env: Env, creditsCents: bigint, merchant: string, linkId: string | null): Promise<QuoteResult> {
@@ -284,10 +306,18 @@ export async function computeQuote(env: Env, creditsCents: bigint, merchant: str
     extraLog,
   })
 
+  // Daily cap, cheap read (clock read after it): no room for this gross today
+  // = no provider call. /order makes the authoritative atomic reservation.
+  try {
+    if (!(await dailyRoomFits(env, grossCents, limits.dailyCapCents))) return { ok: false, res: dailyLimitReached(), dailyLimit: true }
+  } catch {
+    return { ok: false, res: fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.') }
+  }
+
   // Shared-egress budget (Wagyu 60 quotes/min per egress identity): refused
   // before any provider call, never queued.
   const budgetRes = await spendBudgets(env, [XMR_BUDGETS.quoteRounds])
-  if (budgetRes) return { ok: false, res: budgetRes }
+  if (!budgetRes.ok) return { ok: false, res: budgetRes.res }
 
   const priceE8 = await fetchKrakenXmrBidE8()
   if (priceE8 === null) {
@@ -621,7 +651,13 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
 
   // 2. Fresh server-side quote; the client must re-confirm any material change.
   const fresh = await computeQuote(env, link.creditsCents, link.merchant, link.linkId)
-  if (!fresh.ok) return fresh.res
+  if (!fresh.ok) {
+    // An ORDER refused for the daily cap alerts once per UTC day.
+    if (fresh.dailyLimit && (await noteDailyRefusal(env).catch(() => false))) {
+      await alertOps(env, `an XMR Beta order was refused: today's daily cap (UTC) is reached.`)
+    }
+    return fresh.res
+  }
   const q = fresh.quote
   const accepted = quoteId ? await readQuoteLog(env, quoteId) : null
   const changed =
@@ -681,10 +717,24 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   }
   if (claim !== 'claimed') return claim
 
+  // UTC day of this attempt's daily-cap reservation, once taken.
+  let reservedDay: string | null = null
+  // An attempt that ends without ever showing a deposit address gives its
+  // daily reservation back. `create_unknown` keeps it (the provider may hold
+  // a live order). A store error keeps it too (conservative).
+  const releaseDaily = async () => {
+    if (!reservedDay) return
+    const day = reservedDay
+    reservedDay = null
+    await releaseDailyReservation(env, day, orderId).catch(() => {
+      console.warn('[xmr-beta] daily reservation not released (kept, conservative)', orderId)
+    })
+  }
   const failAttempt = async (state: XmrAttempt['state'], failure: string) => {
     await patchAttempt(env, link.linkId, orderId, () => ({ state, failure })).catch(() => {
       console.warn('[xmr-beta] could not record attempt outcome', orderId, state)
     })
+    if (state === 'failed' || state === 'mismatch') await releaseDaily()
   }
 
   try {
@@ -695,13 +745,20 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   }
 
   // Shared-egress create budgets (Wagyu: 6 creates/min, 5 open orders per
-  // 30 min), taken before the Rozo order and the provider are touched.
+  // 30 min) and the daily XMR cap (exact gross cents, per UTC day), taken in
+  // ONE atomic all-or-nothing step before the Rozo order and the provider are
+  // touched, so two concurrent orders can never both squeeze under the cap.
   {
-    const refused = await spendBudgets(env, q.chosen.provider === 'wagyu' ? [XMR_BUDGETS.creates, XMR_BUDGETS.wagyuOpen] : [XMR_BUDGETS.creates])
-    if (refused) {
-      await failAttempt('failed', 'provider_budget')
-      return refused
+    const taken = await spendBudgets(
+      env,
+      q.chosen.provider === 'wagyu' ? [XMR_BUDGETS.creates, XMR_BUDGETS.wagyuOpen] : [XMR_BUDGETS.creates],
+      { id: orderId, cents: q.grossCents, capCents: xmrLimits(env).dailyCapCents },
+    )
+    if (!taken.ok) {
+      await failAttempt('failed', 'provider_budget_or_daily_cap')
+      return taken.res
     }
+    reservedDay = taken.day
   }
 
   // 4. The Rozo order (created or reused), pinned to USDC on the chosen chain.
@@ -714,6 +771,8 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
     await patchAttempt(env, link.linkId, orderId, () => ({ state: 'failed', failure: `rozo_${rozo.code}`, quarantineUntil: Date.now() + LAPSE_QUARANTINE_MS })).catch(() => {
       console.warn('[xmr-beta] could not record attempt outcome', orderId, 'failed')
     })
+    // No provider order, no address: the daily reservation goes back.
+    await releaseDaily()
     return fail(rozo.status, rozo.code, rozo.message)
   }
 
