@@ -16,6 +16,7 @@ import {
   handleXmrBetaQuote,
   handleXmrBetaStatus,
   resetXmrStatusCache,
+  resetXmrCorruptAlertThrottle,
 } from '../src/routes/xmr-beta'
 import { resetXmrProviderCaches } from '../src/routes/xmr-beta-providers'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
@@ -26,10 +27,13 @@ import {
   readLinkRecord,
   releaseCheckoutLease,
   takeBudgets,
+  parseBudgetState,
+  BudgetStateCorruptError,
   updateLinkRecord,
   xmrOriginOf,
 } from '../src/routes/xmr-beta-store'
 import { xmrReceiptGuard } from '../src/routes/webhook'
+import { casRead, casUpdate } from '../src/routes/stripe-atomic'
 import { createQuoteReceipt } from '../src/routes/quote-receipt'
 import { formatUsdcAtomic, parseUsdcAtomic, resolveCheckoutPricing } from '../src/routes/checkout-web-pricing'
 
@@ -1396,6 +1400,49 @@ describe('daily XMR cap (founder 2026-12-09: 3,000 USD per UTC day during the Be
     expect((await order(body(linkN(1), q1))).body.code).toBe('DAILY_LIMIT_REACHED')
     expect((await order(body(linkN(2), q2))).body.code).toBe('DAILY_LIMIT_REACHED')
     expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("today's daily cap")).length).toBe(1)
+  })
+
+  /** Write a raw `budgets` record as an earlier build (or corruption) would have. */
+  const writeRawBudgets = (raw: string) =>
+    casUpdate(env, 'budgets', () => ({ op: 'set', value: raw, result: null }), 'xmr-beta:budget')
+  const readRawBudgets = async () => (await casRead(env, 'budgets', 'xmr-beta:budget')).value
+
+  it('legacy top-level window map is migrated into `w`, keeping unexpired windows', async () => {
+    const now = Date.now()
+    await writeRawBudgets(JSON.stringify({
+      'creates-1m': [now - 10_000],
+      'wagyu-creates-30m': [now - 60_000, now - 120_000, now - 180_000], // 3 unexpired: Wagyu budget full
+      'quote-rounds-1m': [now - 120_000], // expired
+    }))
+    expect((await quote({ amountUsd: '50.00' })).status).toBe(200)
+    const refused = await quoteOrderAt(linkN(1))
+    expect(refused.status).toBe(429)
+    expect(refused.body.code).toBe('RATE_LIMITED') // the migrated windows still count
+    vi.useFakeTimers({ now: now + 31 * 60_000, toFake: ['Date'] })
+    const ok = await quoteOrderAt(linkN(2))
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+    const migrated = JSON.parse((await readRawBudgets()) as string)
+    expect(Object.keys(migrated).sort()).toEqual(['d', 'w'])
+    expect(migrated.d.res[ok.body.orderId]).toBe('5150')
+  })
+
+  it('a structurally invalid record is a hard failure: 503, ops alert, never silently reset', async () => {
+    resetXmrCorruptAlertThrottle()
+    const warn = vi.spyOn(console, 'warn')
+    for (const raw of ['{"w":5}', '{"w":{},"d":{"day":"2026-12-09","res":{"a":"12x"}}}', '[1,2]', '{"foo":"bar"}', 'not json']) {
+      expect(() => parseBudgetState(raw), raw).toThrow(BudgetStateCorruptError)
+    }
+    const bad = '{"w":{},"d":{"day":"2026-12-09","res":{"xmr_a":"oops"}}}'
+    await writeRawBudgets(bad)
+    const q = await quote({ amountUsd: '50.00' })
+    expect(q.status).toBe(503)
+    expect(q.body.code).toBe('SERVICE_UNAVAILABLE')
+    const o = await quoteOrderAt(linkN(1))
+    expect(o.status).toBe(503)
+    expect(w.wagyuCreates).toHaveLength(0)
+    expect(await readRawBudgets()).toBe(bad) // untouched, not reset
+    expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('budget / daily-cap record is unreadable')).length).toBe(1)
+    expect(parseBudgetState('{}')).toEqual({ w: {} }) // empty legacy map is fine
   })
 
   it('mode "off": quote and order make zero store calls', async () => {

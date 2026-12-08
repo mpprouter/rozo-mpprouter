@@ -575,11 +575,57 @@ export function utcDay(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10)
 }
 
-function parseBudgetState(raw: string | null): BudgetState {
+/**
+ * The budget record exists but is not a shape this code can read. Never
+ * treated as empty: that would silently reset the day's total and could let
+ * the day exceed the cap. Callers fail closed and alert.
+ */
+export class BudgetStateCorruptError extends Error {
+  constructor(detail: string) {
+    super(`xmr budget state corrupt: ${detail}`)
+    this.name = 'BudgetStateCorruptError'
+  }
+}
+
+function isTimestampList(v: unknown): v is number[] {
+  return Array.isArray(v) && v.every((t) => typeof t === 'number' && Number.isFinite(t))
+}
+
+function isDailyState(v: unknown): v is DailyState {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false
+  const d = v as Record<string, unknown>
+  if (typeof d.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d.day)) return false
+  if (!d.res || typeof d.res !== 'object' || Array.isArray(d.res)) return false
+  return Object.values(d.res as Record<string, unknown>).every((c) => typeof c === 'string' && /^\d+$/.test(c))
+}
+
+/**
+ * Read the budget record. Accepts the current shape ({ w, d? }) and the
+ * earlier top-level map of window timestamps (migrated into `w`, unexpired
+ * entries kept by the caller's pruning; it never carried a daily total).
+ * Anything else throws BudgetStateCorruptError.
+ */
+export function parseBudgetState(raw: string | null): BudgetState {
   if (!raw) return { w: {} }
-  const s = JSON.parse(raw) as BudgetState
-  if (!s || typeof s !== 'object' || typeof s.w !== 'object' || s.w === null) throw new Error('budget state unreadable')
-  return s
+  let s: unknown
+  try {
+    s = JSON.parse(raw)
+  } catch {
+    throw new BudgetStateCorruptError('not JSON')
+  }
+  if (!s || typeof s !== 'object' || Array.isArray(s)) throw new BudgetStateCorruptError('not an object')
+  const o = s as Record<string, unknown>
+  if ('w' in o) {
+    if (!o.w || typeof o.w !== 'object' || Array.isArray(o.w)) throw new BudgetStateCorruptError('w')
+    for (const v of Object.values(o.w as Record<string, unknown>)) if (!isTimestampList(v)) throw new BudgetStateCorruptError('w entry')
+    if (o.d !== undefined && !isDailyState(o.d)) throw new BudgetStateCorruptError('d')
+    for (const k of Object.keys(o)) if (k !== 'w' && k !== 'd') throw new BudgetStateCorruptError(`unknown key ${k}`)
+    return o as unknown as BudgetState
+  }
+  // Legacy shape: { "<budget name>": number[] , ... }
+  const entries = Object.entries(o)
+  if (entries.every(([, v]) => isTimestampList(v))) return { w: Object.fromEntries(entries) as Record<string, number[]> }
+  throw new BudgetStateCorruptError('unknown shape')
 }
 
 function dayTotalCents(d: DailyState | undefined, day: string): bigint {

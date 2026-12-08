@@ -84,6 +84,7 @@ import {
   takeBudgets,
   dailyRoomFits,
   noteDailyRefusal,
+  BudgetStateCorruptError,
   releaseDailyReservation,
   type DailyReservation,
   xmrBetaEnabled,
@@ -146,7 +147,8 @@ async function spendBudgets(
   let r
   try {
     r = await takeBudgets(env, budgets, daily)
-  } catch {
+  } catch (e) {
+    await alertIfBudgetCorrupt(env, e)
     return { ok: false, res: fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.') }
   }
   if (r.ok) {
@@ -158,6 +160,27 @@ async function spendBudgets(
     return { ok: false, res: dailyLimitReached() }
   }
   return { ok: false, res: fail(429, 'RATE_LIMITED', 'XMR Beta is busy right now. Please try again in a minute.', { retryAfterSeconds: 60 }) }
+}
+
+let lastCorruptAlertAt = 0
+const CORRUPT_ALERT_EVERY_MS = 10 * 60_000
+
+/**
+ * A structurally invalid budget record is a hard failure: every quote and
+ * order fails closed (503) until someone repairs it, and ops is alerted (at
+ * most every 10 minutes per isolate). It is never reset silently.
+ */
+async function alertIfBudgetCorrupt(env: Env, e: unknown): Promise<void> {
+  if (!(e instanceof BudgetStateCorruptError)) return
+  const now = Date.now()
+  if (now - lastCorruptAlertAt < CORRUPT_ALERT_EVERY_MS) return
+  lastCorruptAlertAt = now
+  await alertOps(env, `budget / daily-cap record is unreadable (${e.message}); XMR quotes and orders are refused until it is repaired.`)
+}
+
+/** Test hook. */
+export function resetXmrCorruptAlertThrottle(): void {
+  lastCorruptAlertAt = 0
 }
 
 /** Same answer for the cheap /quote check and the authoritative /order reservation. Never states the cap or the room left. */
@@ -310,7 +333,8 @@ export async function computeQuote(env: Env, creditsCents: bigint, merchant: str
   // = no provider call. /order makes the authoritative atomic reservation.
   try {
     if (!(await dailyRoomFits(env, grossCents, limits.dailyCapCents))) return { ok: false, res: dailyLimitReached(), dailyLimit: true }
-  } catch {
+  } catch (e) {
+    await alertIfBudgetCorrupt(env, e)
     return { ok: false, res: fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.') }
   }
 
