@@ -205,6 +205,107 @@ than the backend takes):
 4. rozo-rescue-landing `site/assets/js/caps.js` `ORDER_CAP_USD`, `npm run build`.
 5. ainative ops-patrol W42 `CAP_DECIDED`.
 
+## XMR Beta (pay an OpenRouter invoice with Monero)
+
+`src/routes/xmr-beta.ts`, base `/v1/services/rozo-agent-api/xmr-beta`:
+`POST /quote` (read-only), `POST /order` (at most one swap per payment link),
+`GET /status?orderId=`. The user's XMR goes to a third-party swap provider
+(Wagyu or ChangeNOW, auto-routed by the best eligible estimate), which sends
+native USDC on Base or Arbitrum to the receive address of the ordinary Rozo
+order for that link (created or reused through create-invoice, labelled
+`metadata.client = "xmr-beta"` for analytics). Settlement is the existing
+pipeline.
+
+Mode switch `XMR_BETA_MODE` in `ROUTER_CONFIG_JSON` (missing or unknown =
+`off`):
+
+| Mode | quote / order | status | lease and lock in create-invoice, TRON / TON | receipt guard |
+| --- | --- | --- | --- | --- |
+| `off` (shipped) | 503 `XMR_BETA_DISABLED` | 503 `XMR_BETA_DISABLED` | not run: no store access, pre-XMR behaviour | not run |
+| `draining` | 503 `XMR_BETA_DISABLED` | answers | active, fail closed | active, unreadable = deferred |
+| `on` | active | answers | active, fail closed | active, unreadable = deferred |
+
+Operating rule:
+1. First deploy ships `off`.
+2. Launch = `on` (after the deploy steps in the PR are done).
+3. Rollback = `draining`, never `off`. Go from `draining` to `off` only after
+   no attempt has been `active` for at least (Rozo order expiry + 65 min) and
+   `status` (still answering in `draining`) shows no in-flight swap. In `off`
+   all three XMR routes, `status` included, answer 503 `XMR_BETA_DISABLED`
+   without any store, provider or intents access, so check status before
+   leaving `draining`.
+4. `on` to `off` directly is forbidden while any swap is in flight: in `off`
+   the per-link lock is not checked, so checkout could rotate an order a
+   provider is still paying into, and the receipt guard is skipped, so an
+   underpaid XMR order would be settled in full under the normal tolerance.
+   Nothing enforces this in code (that would put a store read back on the hot
+   path); it is an ops rule.
+
+- Cost on the existing checkout path: `off` adds no Durable Object round
+  trip and no deadline to create-invoice or TRON / TON; `on` / `draining` add
+  2 (a link with no XMR history: the lease is committed against a guessed
+  empty state, the release deletes it) or 3 (a link with history: one
+  conflict retry), plus 1 read per order write (the fence check).
+- Limits are code constants in `src/routes/xmr-beta-pricing.ts`: $30 credits
+  minimum (shown), $1,200 gross maximum (credits plus the 3% provider fee,
+  never shown). `XMR_BETA_MIN_CREDITS_USD` / `XMR_BETA_MAX_GROSS_USD` may only
+  make them stricter. The 10,700 / 3,500 caps above still apply underneath.
+- Daily cap during the Beta (founder 2026-12-09: "max 3k per day for xmr ...
+  during beta"): the summed gross of XMR orders created per UTC day may not
+  exceed `XMR_DAILY_CAP_USD` = 3,000 (code constant; `XMR_BETA_DAILY_CAP_USD`
+  may only lower it). `/order` reserves the order's exact gross cents in the
+  same atomic step as the egress budgets, before the Rozo order and the
+  provider create; `/quote` does a cheap read. Over the cap: 503
+  `DAILY_LIMIT_REACHED` ("XMR Beta has reached today's limit, please try again
+  tomorrow (UTC)"); no response states the cap or the room left. An attempt
+  that ends without showing a deposit address releases its reservation;
+  `create_unknown` and any order that showed an address keep it. A store
+  error fails closed. Ops alert once per day at 80% and at the first refused
+  order.
+- Secret `CHANGENOWAPI_KEY` (absent = ChangeNOW unavailable, Wagyu alone).
+- Per-link mutual exclusion (Durable Object `xmr-beta:link:<linkId>`):
+  create-invoice and the TRON / TON alpha option take a short checkout lease
+  before touching the link's order; the XMR claim is refused while a lease is
+  live, and a lease is refused (409 `XMR_SWAP_ACTIVE`) while a swap is being
+  created or is active. In `on` and `draining` an unreadable record answers
+  503 `XMR_LOCK_UNVERIFIED`. A swap releases early only
+  when the provider reports `refunded` or the invoice is paid and the Rozo
+  payout completed; otherwise at Rozo order expiry + 65 min.
+- Holder fencing (`on` / `draining` only; constants in
+  `src/routes/xmr-beta-store.ts`): a checkout lease lives 120 s and an XMR
+  `creating` claim 180 s. Immediately before every upstream write made while
+  holding one (intents create, `/checkout` rotation, the TRON / TON
+  allocation, the TRON / TON business-order create, the XMR provider create)
+  the holder re-verifies in the Durable Object that it still owns its lock
+  with at least 30 s left. That read has its own 2 s deadline (no answer = no
+  write), and the clock is read after it, never before an await. Writes are
+  aborted after 15 s (8 s on the TRON / TON writes); otherwise the holder
+  writes nothing and answers 409 `ORDER_IN_PROGRESS`. An aborted write, a
+  failed-in-transit write, or a response body that cannot be read after the
+  headers is an unknown outcome: 503 `ORDER_UPDATE_TIMEOUT` (or the route's
+  usual failure answer) and the holder writes nothing more. A lock that
+  lapses, or a holder whose write had an unknown outcome, keeps blocking the
+  other side for a 30 s quarantine; a cleanly released lock has none. An XMR
+  attempt shows its address only if it still owns its claim at activation.
+  Residual risk: aborting a fetch does not prove the upstream did not apply
+  the write, and an upstream that applies it more than 30 s after the abort is
+  not covered. The XMR route's re-read of the Rozo order after the provider
+  create (address, chain, token unchanged) stays the last check before a
+  deposit address is shown; a write landing after that re-read is not caught.
+- Receipt guard (`xmrReceiptGuard` in `src/routes/webhook.ts`): the Rozo order
+  that was shown as an XMR destination (by `rozoPaymentId`, from the record
+  above) is never settled while its confirmed `amountReceived` is below the
+  invoice; it is held as `order_binding_failed` with the usual failure alert.
+  If the record cannot be read, a Base or Arbitrum USDC order is deferred
+  (retryable, not terminal). Every other order is unchanged.
+- Shared-egress budgets (Wagyu limits per egress identity): 20 quote rounds
+  per minute, 4 creates per minute, 3 Wagyu creates per 30 minutes. Over
+  budget = 429 `RATE_LIMITED`, no provider call. Without a Wagyu integrator
+  key this caps XMR Beta at about 3 Wagyu orders per 30 minutes overall.
+- Late, split, wrong-chain or wrong-token arrivals have no new automation:
+  they fall into the existing manual reconciliation, and status shows
+  `review` with hi@rozo.ai.
+
 ## Secret scanning
 
 Enable the local gitleaks pre-commit hook once per clone: `brew install gitleaks pre-commit && pre-commit install` (config in `.pre-commit-config.yaml`). CI scans PR and main changes. Secret findings remain advisory; scanner failures fail the job. The weekly default-branch workflows scan Git history reachable from all remote branch heads with Gitleaks and all regular JS/TS source blobs at those tips with Semgrep CE. Each workflow run downloads the official Semgrep rule packs once, records their SHA-256 digests, and reuses the same TypeScript and Node.js files for both scans. The regular scan also loads Semgrep secrets rules. Identical path/blob pairs share a result. Incomplete source coverage fails the job. Public summaries contain counts, error categories and immutable coverage identifiers. The source scan is per-file and never builds, checks out or runs the target branches.

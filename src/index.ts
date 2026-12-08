@@ -131,6 +131,14 @@ import {
   handleTronTonAlphaOption,
 } from './routes/tron-ton-alpha'
 import {
+  XMR_BETA_ORDER_PATH,
+  XMR_BETA_QUOTE_PATH,
+  XMR_BETA_STATUS_PATH,
+  handleXmrBetaOrder,
+  handleXmrBetaQuote,
+  handleXmrBetaStatus,
+} from './routes/xmr-beta'
+import {
   handleUpiResolve,
   handleUpiVerifiedPayIn,
   handleUpiVerifiedFunding,
@@ -471,6 +479,22 @@ export interface Env extends GiftEnv {
   // with agent-beta's server; browser client/Host/Origin never select a rate.
   CHECKOUT_AGENT_BETA_CHANNEL_SECRET?: string
   CHECKOUT_AGENT_BETA_FEE_BPS?: string
+
+  // XMR Beta (routes/xmr-beta.ts). Tri-state "off" | "draining" | "on"
+  // (missing or unknown = "off"): see xmrBetaMode in routes/xmr-beta-store.ts
+  // and the README operating rule. Low-risk config, lives in ROUTER_CONFIG_JSON.
+  XMR_BETA_MODE?: string
+  // ChangeNOW partner API key (Worker secret of exactly this name). Absent =
+  // ChangeNOW is simply unavailable and Wagyu alone is quoted.
+  CHANGENOWAPI_KEY?: string
+  // Optional, may only make the code limits stricter (min $30 credits, max
+  // $1,200 gross): a looser or malformed value is ignored. Individual vars only.
+  XMR_BETA_MIN_CREDITS_USD?: string
+  XMR_BETA_MAX_GROSS_USD?: string
+  // Optional, may only LOWER the $3,000 per-UTC-day XMR cap.
+  XMR_BETA_DAILY_CAP_USD?: string
+  // "true" accepts signed rozotest_ links (internal end-to-end tests only).
+  XMR_BETA_ALLOW_TEST_LINKS?: string
 
   // Rozo webhook signing secret. Used to verify HMAC-SHA256 on
   // POST /v1/services/rozo-agent-api/webhook.
@@ -1435,6 +1459,13 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
         scheduleCreateFailureAlert(env, ctx, 'tron-ton-alpha', res, note)
         return res
       }
+
+      // XMR Beta (third-party XMR swap into the link's ordinary Rozo order).
+      // quote and order are off unless XMR_BETA_MODE is "on"; status
+      // always answers for orders already created.
+      if (url.pathname === XMR_BETA_QUOTE_PATH) return handleXmrBetaQuote(request, env)
+      if (url.pathname === XMR_BETA_ORDER_PATH) return handleXmrBetaOrder(request, env)
+      if (url.pathname === XMR_BETA_STATUS_PATH) return handleXmrBetaStatus(request, env)
 
       // Public create-invoice endpoint — quotes a Coinbase Payment Link,
       // applies the router's discount (max $5 off, capped at ~4.76%), and

@@ -44,6 +44,14 @@ import { forwardedClientHintHeader } from './client-hint-forward'
 import { readDeviceId } from './device-id-forward'
 import { attributionMetadata, buildOrderAttribution, forwardedAttributionField } from './order-attribution'
 import { BASE_FUNDER_ADDRESS } from '../funder-address'
+import {
+  acquireCheckoutLease,
+  fenceBeforeWrite,
+  releaseCheckoutLease,
+  writeFenceLostResponse,
+  type LeaseHandle,
+  type MutationFence,
+} from './xmr-beta-store'
 
 // Tiered funders: a new alpha order's business order (its payout destination)
 // is routed by routeFunder, kind tron_ton_alpha, exactly like a Coinbase
@@ -536,6 +544,22 @@ export async function handleTronTonAlphaOption(
   // changes the response.
   note: CreateFailureNote = {},
 ): Promise<Response> {
+  // Checkout lease (xmr-beta-store.ts), taken inside before the upstream
+  // allocation and released here whatever the answer.
+  const lease: LeaseHandle = { linkId: null, holder: null }
+  try {
+    return await alphaOption(request, env, note, lease)
+  } finally {
+    if (lease.holder) await releaseCheckoutLease(env, lease)
+  }
+}
+
+async function alphaOption(
+  request: Request,
+  env: Env,
+  note: CreateFailureNote,
+  lease: LeaseHandle,
+): Promise<Response> {
   if (request.method !== 'POST') return json(405, { error: 'Method not allowed' })
   if (!env.ROZO_INTENTS_API_KEY || !env.PAYINVOICE_ADMIN_SECRET) {
     return fail(500, 'SERVER_MISCONFIGURED', 'Router is not configured for TRON / TON payments.')
@@ -647,6 +671,14 @@ export async function handleTronTonAlphaOption(
   if (!keyOk || !merchant || !/^\d+(\.\d+)?$/.test(amount)) {
     return fail(502, 'QUOTE_FETCH_FAILED', 'Quote response is missing the invoice id, merchant or amount.')
   }
+  // XMR mutual exclusion (xmr-beta-store.ts): no TRON / TON option for a link
+  // whose XMR swap is being created or is active, and no XMR swap may start
+  // while this request allocates. Taken before the upstream allocation.
+  {
+    const taken = await acquireCheckoutLease(env, invoiceKey)
+    if (!taken.ok) return taken.response
+    Object.assign(lease, { linkId: taken.linkId, holder: taken.holder, version: taken.version, value: taken.value })
+  }
   const pricing = resolveCheckoutPricing(parseUsdcAtomic(amount), merchant, env.CHECKOUT_WEB_FEE_BPS)
   note.invoiceAtomic = pricing.originalAtomic
   const upstreamBody = buildAlphaUpstreamBody(invoiceKey, pricing.originalAtomic, pricing.serviceFeeAtomic, option)
@@ -654,6 +686,19 @@ export async function handleTronTonAlphaOption(
   const linkExpiresAtPromise: Promise<string | null> = testId !== null
     ? Promise.resolve(null)
     : resolveCoinbaseLinkExpiry(invoiceKey)
+
+  // XMR fencing (modes on / draining only): the lease is re-verified (DO read
+  // with its own deadline, clock read after it) immediately before EACH
+  // upstream write: this allocation, and the business-order create inside
+  // ensureAlphaBusinessOrder. Both writes carry an 8 s deadline (under the
+  // 15 s write deadline), and the reads in between have deadlines too.
+  const fenceHolder: MutationFence | null = lease.holder && lease.linkId
+    ? { kind: 'lease', linkId: lease.linkId, holder: lease.holder }
+    : null
+  if (fenceHolder) {
+    const ok = await fenceBeforeWrite(env, fenceHolder)
+    if (!ok) return writeFenceLostResponse(fenceHolder.linkId)
+  }
 
   let upstream: Response
   try {
@@ -664,9 +709,25 @@ export async function handleTronTonAlphaOption(
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     })
   } catch {
+    // Outcome unknown: release the lease into quarantine (no-op in mode off).
+    lease.tainted = true
     return fail(UPSTREAM_FALLBACK.status, UPSTREAM_FALLBACK.code, UPSTREAM_FALLBACK.message)
   }
-  const data = (await upstream.json().catch(() => null)) as Record<string, any> | null
+  let data: Record<string, any> | null
+  if (lease.holder) {
+    // Fenced: a body that cannot be read after the headers (timeout, reset)
+    // leaves the allocation's outcome unknown, exactly like a fetch timeout.
+    // A body that reads but is not JSON is a known answer (no taint).
+    try {
+      const raw = await upstream.text()
+      try { data = JSON.parse(raw) as Record<string, any> } catch { data = null }
+    } catch {
+      lease.tainted = true
+      data = null
+    }
+  } else {
+    data = (await upstream.json().catch(() => null)) as Record<string, any> | null
+  }
   if (!upstream.ok || !data || data.alpha !== true) {
     const reason = typeof data?.error === 'string' ? data.error : ''
     const mapped = (native ? NATIVE_UPSTREAM_ERRORS[reason] : undefined) ?? UPSTREAM_ERRORS[reason] ?? UPSTREAM_FALLBACK
@@ -714,7 +775,23 @@ export async function handleTronTonAlphaOption(
       attributionField: forwardedAttributionField(parsed.attribution),
     },
     forwardedClientHintHeader(request, null),
-  ).catch(() => ({ ok: false as const, reason: 'create_failed' as const }))
+    fetch,
+    // Fenced (modes on / draining): the lease is re-verified immediately
+    // before the business-order create, and an unknown outcome taints it.
+    fenceHolder
+      ? {
+          beforeWrite: async () => (await fenceBeforeWrite(env, fenceHolder)) !== null,
+          taint: () => { lease.tainted = true },
+        }
+      : undefined,
+  ).catch(() => {
+    // Threw mid-way: whatever it wrote has an unknown outcome.
+    if (fenceHolder) lease.tainted = true
+    return { ok: false as const, reason: 'create_failed' as const }
+  })
+  if (!order.ok && order.reason === 'fence_lost' && fenceHolder) {
+    return writeFenceLostResponse(fenceHolder.linkId)
+  }
   if (!order.ok) {
     console.warn('[tron-ton-alpha] business order not ensured', order.reason)
     note.detail = `business_order_${order.reason}${'upstreamStatus' in order && order.upstreamStatus ? `_${order.upstreamStatus}` : ''}`
