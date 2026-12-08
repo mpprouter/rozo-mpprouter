@@ -363,6 +363,10 @@ describe('payX402Once', () => {
     expect(summarizeRouterFailure(null, 'x'.repeat(400))).toHaveLength(200)
     expect(summarizeRouterFailure({ error: 'Merchant payment failed', detail: 'timeout' }, '')).toBe('Merchant payment failed: timeout')
     expect(summarizeRouterFailure({ error: 'E', status: 500, detail: '{"error":{"message":"boom"}}' }, '')).toBe('E: merchant 500: boom')
+    // Odd bodies never throw; they fall back to the prefix or skip the field.
+    expect(summarizeRouterFailure({ error: 'E', status: { toString: null } }, 'raw')).toBe('E')
+    const throwing = { toJSON() { throw new RangeError('Maximum call stack size exceeded') } }
+    expect(summarizeRouterFailure({ error: 'E', detail: throwing }, 'raw body')).toBe('raw body')
   })
 
   it('a router 402 after paying is a FAIL, a 200 with failed settlement is not a PASS', async () => {

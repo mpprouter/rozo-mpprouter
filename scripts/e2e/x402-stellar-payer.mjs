@@ -398,9 +398,18 @@ export function describeShape(j, depth = 2) {
 export function summarizeRouterFailure(json, text) {
   const flat = (s, n) => redactSecrets(String(s).replace(/\s+/g, ' ').trim()).slice(0, n)
   const fallback = flat(text ?? '', 200)
-  if (!json || typeof json !== 'object' || typeof json.error !== 'string') return fallback
+  // Never throw: a hostile or odd body must still yield the FAIL row.
+  try {
+    return summarizeEnvelope(json, flat) ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+function summarizeEnvelope(json, flat) {
+  if (!json || typeof json !== 'object' || typeof json.error !== 'string') return null
   const parts = [json.error]
-  if (json.status != null) parts.push(`merchant ${json.status}`)
+  if (typeof json.status === 'number' || typeof json.status === 'string') parts.push(`merchant ${json.status}`)
   let inner = null
   if (typeof json.detail === 'string') {
     try { inner = JSON.parse(json.detail) } catch {}
