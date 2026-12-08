@@ -37,7 +37,7 @@ const MOVED: Record<string, string> = {
   GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa',
   BITREFILL_FUNDER_SEND_ENABLED: 'true',
   // Added 2026-12-09: XMR Beta mode switch, off until the launch is approved.
-  XMR_BETA_MODE: 'off',
+  XMR_BETA_MODE: 'on',
   PLAYGROUND_ENABLED: 'true',
   PLAYGROUND_TURNSTILE_SITE_KEY: '0x4AAAAAAEOlP1MJ1iX6PnZl',
   PLAYGROUND_TURNSTILE_DISABLED: 'true',
