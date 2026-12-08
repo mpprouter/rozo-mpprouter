@@ -168,7 +168,11 @@ tokenSymbol)` in `src/routes/native-sources.ts`:
   change it.
 - every non-native source (stablecoins on every chain, Stellar, Celo, Arc,
   Lightning): `SOURCE_ORDER_CAP_USD["TOKEN@chainId"]`, else `ORDER_CAP_USD`,
-  on the invoice amount. Over the cap, create-invoice answers 400
+  on the invoice amount. `SOURCE_ORDER_CAP_USD` lists the stablecoins whose
+  payins return to the Base hub automatically at `STABLE_ORDER_CAP_USD`
+  (10,700 since 2026-12-08): Base USDC; Ethereum, Arbitrum, Polygon, BSC and
+  Solana USDC and USDT. Stellar USDC, Celo, Arc, Lightning and TRON / TON
+  stay at `ORDER_CAP_USD`. Over the cap, create-invoice answers 400
   `FUNDER_TIER_REFUSED` / `over_order_cap`, the answer the checkout shows as
   the over-the-limit message.
 
@@ -176,9 +180,15 @@ quote-invoice returns the native caps per coin as `nativeMaxUsd`; there is no
 quote field for the stablecoin caps yet (the checkout reads its own
 `caps.js`).
 
-The funder ceiling sits above these: `FUNDER_COINBASE_ORDER_CAP_USD` (5,000,
-order-backed Coinbase invoices, the largest customer-side cap of any source)
-and `ORDER_CAP_USD` for every other funder kind. Raising a source's cap above
+The funder ceiling sits above these and follows the order's pay-in source
+(`funderOrderCapAtomic(kind, source)`), at create from the requested source
+and again at settle from the intents order's own `source`: order-backed
+Coinbase invoices paid from an auto-return stablecoin
+(`isAutoReturnStableSource`) get `STABLE_ORDER_CAP_USD` (10,700); ZEC
+`FUNDER_COINBASE_ORDER_CAP_USD` (5,000); at settle every other source, or a
+missing one, `ORDER_CAP_USD` (at create those keep the 5,000 ceiling and
+answer their own lower cap); every other funder kind `ORDER_CAP_USD`. The signer mirrors this with
+`STABLE_ORDER_CAP_USD` / `COINBASE_ORDER_CAP_USD`. Raising a source's cap above
 the funder ceiling also needs `FUNDER_COINBASE_ORDER_CAP_USD`, the signer's
 `ORDER_CAP_USD` (rozo-signer secret and KMS tier signer Lambda) and the
 intents `merchant_destination_tiers` T3A band.

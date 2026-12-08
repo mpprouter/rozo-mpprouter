@@ -47,8 +47,13 @@ Tier bands have no upper bound (founder 2026-11-24). The order cap is a
 separate refuse-check (`over_order_cap`) applied after the band to every
 non-x402 payment. The router applies it per kind (`funderOrderCapAtomic` in
 `src/funder-address.ts`): order-backed Coinbase invoices (kind `coinbase`)
-use `FUNDER_COINBASE_ORDER_CAP_USD` ($5,000 since 2026-12-07, the largest
-customer-side cap of any source: transparent ZEC up to $4,999.99); every
+use `FUNDER_COINBASE_ORDER_CAP_USD` ($5,000 since 2026-12-07: transparent ZEC
+up to $4,999.99), except that an order paid from an auto-return stablecoin
+(`isAutoReturnStableSource`: Base USDC; Ethereum, Arbitrum, Polygon, BSC,
+Solana USDC and USDT) uses `STABLE_ORDER_CAP_USD` ($10,700 since 2026-12-08);
+the source is the requested one at create and the intents order's own
+`source` at settle, where every source other than those stablecoins and ZEC
+(or a missing source) is held to `ORDER_CAP_USD`; every
 other kind (Stripe, Bitrefill, TRON / TON alpha) and every no-order payment
 (coupon, UPI, admin pay) uses `ORDER_CAP_USD` ($3,500 since 2026-11-24,
 $1,200 before). Both live in `src/routes/native-sources.ts`. Stablecoins,

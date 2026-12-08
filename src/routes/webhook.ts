@@ -1319,11 +1319,19 @@ export async function settleCoinbaseEvent(
   // kind) fails. An order the TRON / TON alpha route created is kind
   // tron_ton_alpha; every other order on this line is a plain Coinbase invoice.
   const payKind = coinbaseOrderKind(binding.order)
+  // The cap follows the order's CURRENT pay-in source as intents reports it
+  // (funderOrderCapAtomic: 10,700 auto-return stablecoins, 5,000 ZEC, 3,500
+  // anything else), so an order that reached settlement on Stellar, TRON,
+  // TON, Lightning or a native coin with an invoice above its cap (e.g.
+  // rotated through intents directly) is refused here, before any signature.
   const funder = resolvePayingFunder(
     env,
     payKind,
     invoiceAtomic,
     binding.order?.destination?.receiverAddress ?? binding.order?.destination_receiver_address,
+    // Always given (null when the order carries none): an unreadable source
+    // is held to ORDER_CAP_USD, never the larger caps.
+    binding.order?.source ?? null,
   )
   const tierRefusal = !funder.ok
     ? funder.reason === 'receiver_not_tier_wallet'

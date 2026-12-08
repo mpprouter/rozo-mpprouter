@@ -121,13 +121,16 @@ export const ORDER_CAP_USD = 3500
 export const ZEC_MAX_USD = 4999.99
 /**
  * Funder ceiling for an order-backed Coinbase invoice (funder-address.ts
- * funderOrderCapAtomic, kind 'coinbase'), on the invoice amount the funder
- * signs for. The largest customer-side cap of any source (ZEC_MAX_USD on
- * callerPays, so its invoice is below it); every other source stays at its
- * own lower cap through orderCapUsdFor. Must be <= the signer's
- * ORDER_CAP_USD (rozo-signer secret and KMS tier signer Lambda) and below the
- * intents merchant_destination_tiers T3A band. Every other funder kind
- * (Stripe, Bitrefill, TRON / TON alpha, no-order payments) keeps ORDER_CAP_USD.
+ * funderOrderCapAtomic, kind 'coinbase') whose pay-in source is NOT an
+ * auto-return stablecoin, on the invoice amount the funder signs for: the
+ * largest customer-side cap of those sources (transparent ZEC 4,999.99 on
+ * callerPays, so its invoice is below it); each stays at its own lower cap
+ * through orderCapUsdFor. Equal to the signer's COINBASE_ORDER_CAP_USD
+ * (rozo-signer secret and KMS tier signer Lambda). An order paid from an
+ * auto-return stablecoin (isAutoReturnStableSource) gets STABLE_ORDER_CAP_USD
+ * instead, at create and again at settle from the order's own source. Every
+ * other funder kind (Stripe, Bitrefill, TRON / TON alpha, no-order payments)
+ * keeps ORDER_CAP_USD.
  */
 export const FUNDER_COINBASE_ORDER_CAP_USD = 5000
 
@@ -638,15 +641,51 @@ export function nativeMaxUsdFor(chainId: string, raw: string | undefined, zecRai
 }
 
 /**
+ * Stablecoin per-order cap for the sources whose payins return to the Base
+ * hub automatically (founder 2026-12-07 "提额 10700", about a 10,000-credit
+ * invoice: invoice 10,500, callerPays 10,605 with the 1% fee). On the invoice
+ * amount, like every non-native cap (SOURCE_ORDER_CAP_USD).
+ */
+export const STABLE_ORDER_CAP_USD = 10700
+
+/**
  * Per-order cap in USD for a NON-native source, keyed "TOKEN@chainId"
  * (stablecoins, "BTC@lightning"). Compared to the Coinbase invoice amount,
  * the same quantity the funder ceiling has always used for these sources, so
  * an order whose invoice is within the cap but whose callerPays is a fee
- * above it stays accepted. Any source not listed here gets ORDER_CAP_USD.
- * Empty today: every stablecoin, Stellar, Celo, Arc and Lightning source is
- * at ORDER_CAP_USD.
+ * above it stays accepted. Any source not listed here gets ORDER_CAP_USD:
+ * Stellar USDC, Celo, Arc, Lightning, and TRON / TON USDT (alpha route) stay
+ * at 3,500.
  */
-export const SOURCE_ORDER_CAP_USD: Readonly<Record<string, number>> = {}
+export const SOURCE_ORDER_CAP_USD: Readonly<Record<string, number>> = {
+  'USDC@8453': STABLE_ORDER_CAP_USD, // Base
+  'USDC@1': STABLE_ORDER_CAP_USD, // Ethereum
+  'USDT@1': STABLE_ORDER_CAP_USD,
+  'USDC@42161': STABLE_ORDER_CAP_USD, // Arbitrum
+  'USDT@42161': STABLE_ORDER_CAP_USD,
+  'USDC@137': STABLE_ORDER_CAP_USD, // Polygon
+  'USDT@137': STABLE_ORDER_CAP_USD,
+  'USDC@56': STABLE_ORDER_CAP_USD, // BSC
+  'USDT@56': STABLE_ORDER_CAP_USD,
+  'USDC@900': STABLE_ORDER_CAP_USD, // Solana
+  'USDT@900': STABLE_ORDER_CAP_USD,
+}
+
+/**
+ * True only for a source whose cap is STABLE_ORDER_CAP_USD (the auto-return
+ * stablecoins above). Missing or unknown chain / token is false. The funder
+ * ceiling for a Coinbase invoice is STABLE_ORDER_CAP_USD only for these
+ * (funder-address.ts funderOrderCapAtomic), so a Stellar, TRON, TON,
+ * Lightning or native order can never be signed above FUNDER_COINBASE_ORDER_CAP_USD
+ * even if it reached settlement with a larger invoice (e.g. an order rotated
+ * to another source directly through intents). Keep equal to the signer's
+ * AUTO_RETURN_STABLE_SOURCES (shawn-local-skills tier-signer refs.mjs and
+ * pay-invoice order-destination.ts).
+ */
+export function isAutoReturnStableSource(chainId: unknown, tokenSymbol: unknown): boolean {
+  if (chainId === undefined || chainId === null || typeof tokenSymbol !== 'string') return false
+  return SOURCE_ORDER_CAP_USD[`${tokenSymbol.toUpperCase()}@${String(chainId)}`] === STABLE_ORDER_CAP_USD
+}
 
 /**
  * The customer-side per-order cap for ANY payment source, in USD.

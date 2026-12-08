@@ -15,7 +15,12 @@
  */
 import { getAddress } from 'viem'
 import { EVM_BLOCKED_ADDRESSES } from './evm-blocked-addresses'
-import { FUNDER_COINBASE_ORDER_CAP_USD, ORDER_CAP_USD } from './routes/native-sources'
+import {
+  FUNDER_COINBASE_ORDER_CAP_USD,
+  isAutoReturnStableSource,
+  ORDER_CAP_USD,
+  STABLE_ORDER_CAP_USD,
+} from './routes/native-sources'
 import {
   ALPHA_KIND,
   FUNDER_TIERS,
@@ -41,21 +46,52 @@ export const BASE_FUNDER_ADDRESS = '0x282bE0C42E5c944b0285CEc363117AB077cC084A'
 export const FUNDER_ORDER_CAP_ATOMIC: bigint = orderCapAtomicFromUsd(ORDER_CAP_USD)
 
 /**
- * The order cap for an order-backed Coinbase invoice (kind 'coinbase'), in
- * USDC atomic units: FUNDER_COINBASE_ORDER_CAP_USD (5,000), the largest
- * customer-side cap of any source (transparent ZEC). It is a ceiling only:
- * create-invoice still refuses every source above its own cap
- * (orderCapUsdFor), so stablecoins, Lightning and every other native coin
- * stay at ORDER_CAP_USD. Every other kind (Stripe, Bitrefill, TRON / TON
- * alpha) and every no-order payment (coupon, UPI, admin pay) keeps
+ * The order cap for an order-backed Coinbase invoice (kind 'coinbase') whose
+ * pay-in source is not an auto-return stablecoin, in USDC atomic units:
+ * FUNDER_COINBASE_ORDER_CAP_USD (5,000, transparent ZEC). It is a ceiling
+ * only: create-invoice still refuses every source above its own cap
+ * (orderCapUsdFor), so Stellar, Lightning and every other native coin keep
+ * their own caps. Every other kind (Stripe, Bitrefill, TRON / TON alpha) and
+ * every no-order payment (coupon, UPI, admin pay) keeps
  * FUNDER_ORDER_CAP_ATOMIC.
  */
 export const FUNDER_COINBASE_ORDER_CAP_ATOMIC: bigint = orderCapAtomicFromUsd(FUNDER_COINBASE_ORDER_CAP_USD)
 
-/** The order cap resolveFunder / resolvePayingFunder apply to `kind`. */
-export function funderOrderCapAtomic(kind: string): bigint {
-  return kind === 'coinbase' ? FUNDER_COINBASE_ORDER_CAP_ATOMIC : FUNDER_ORDER_CAP_ATOMIC
+/**
+ * The order cap for an order-backed Coinbase invoice paid from an
+ * auto-return stablecoin (isAutoReturnStableSource): STABLE_ORDER_CAP_USD
+ * (10,700, founder 2026-12-08). Equal to the signer's STABLE_ORDER_CAP_USD.
+ */
+export const FUNDER_STABLE_ORDER_CAP_ATOMIC: bigint = orderCapAtomicFromUsd(STABLE_ORDER_CAP_USD)
+
+/** A payment source as an intents order or a create request carries it. */
+export type FunderSource = { chainId?: unknown; tokenSymbol?: unknown } | null | undefined
+
+/**
+ * The order cap resolveFunder / resolvePayingFunder apply to `kind` paid from
+ * `source`, on the invoice amount. Kind 'coinbase':
+ *   - `source` not given (a caller that does not know it): the Coinbase cap
+ *     (FUNDER_COINBASE_ORDER_CAP_USD), as before 2026-12-08;
+ *   - an auto-return stablecoin (isAutoReturnStableSource): STABLE_ORDER_CAP_USD;
+ *   - transparent or shielded ZEC (chain 9133): the Coinbase cap (ZEC's own
+ *     lower caps are enforced at create and by intents);
+ *   - anything else, including a given but null / unreadable source
+ *     (Stellar, Celo, Arc, Lightning, TRON / TON, other native coins,
+ *     on-chain BTC): ORDER_CAP_USD, so an order that reached settlement on
+ *     one of them (e.g. rotated directly through intents after a larger
+ *     stablecoin create) is never paid above that source's cap.
+ * Every other kind: ORDER_CAP_USD.
+ */
+export function funderOrderCapAtomic(kind: string, source?: FunderSource): bigint {
+  if (kind !== 'coinbase') return FUNDER_ORDER_CAP_ATOMIC
+  if (source === undefined) return FUNDER_COINBASE_ORDER_CAP_ATOMIC
+  if (isAutoReturnStableSource(source?.chainId, source?.tokenSymbol)) return FUNDER_STABLE_ORDER_CAP_ATOMIC
+  if (String(source?.chainId ?? '') === ZEC_CHAIN_ID) return FUNDER_COINBASE_ORDER_CAP_ATOMIC
+  return FUNDER_ORDER_CAP_ATOMIC
 }
+
+/** Zcash's chain id in source.chainId (NATIVE_SOURCE_DEFS '9133'). */
+const ZEC_CHAIN_ID = '9133'
 
 /**
  * The order-backed T2 boundary (exclusive), in USDC atomic units, from the
@@ -224,6 +260,7 @@ export function resolveFunder(
   env: FunderTierEnv | null | undefined,
   kind: string,
   amountAtomic: bigint,
+  source?: FunderSource,
 ): FunderResolution {
   if (!funderTiersEnabled(env)) {
     return { ok: true, tier: 'legacy', address: BASE_FUNDER_ADDRESS, expectedFunder: undefined }
@@ -236,7 +273,7 @@ export function resolveFunder(
   // Alpha orders below the boundary route to T2 like plain Coinbase ones.
   // FUNDER_T3A_ADDRESS / FUNDER_T3B_ADDRESS are not read then. The boundary
   // is FUNDER_T2_MAX_USD (funderT2MaxAtomic, default $200).
-  const route = routeFunder(kind, amountAtomic, env?.FUNDER_T3_BACKEND, funderOrderCapAtomic(kind), funderT2MaxAtomic(env))
+  const route = routeFunder(kind, amountAtomic, env?.FUNDER_T3_BACKEND, funderOrderCapAtomic(kind, source), funderT2MaxAtomic(env))
   if (!route.ok) return { ok: false, reason: route.reason, tier: null }
   if (route.wallet === 'LEGACY') {
     return { ok: true, tier: 'legacy', address: BASE_FUNDER_ADDRESS, expectedFunder: BASE_FUNDER_ADDRESS }
@@ -336,6 +373,7 @@ export function resolvePayingFunder(
   kind: string,
   amountAtomic: bigint,
   receiver: unknown,
+  source?: FunderSource,
 ): PayingFunderResolution {
   if (!funderTiersEnabled(env)) {
     return { ok: true, tier: 'legacy', address: BASE_FUNDER_ADDRESS, expectedFunder: undefined, nominal: null, warning: null }
@@ -348,7 +386,7 @@ export function resolvePayingFunder(
     amountAtomic,
     recv.wallet,
     env?.FUNDER_T3_BACKEND,
-    funderOrderCapAtomic(kind),
+    funderOrderCapAtomic(kind, source),
     funderT2MaxAtomic(env),
   )
   if (!d.ok) return { ok: false, reason: d.reason, tier: null }

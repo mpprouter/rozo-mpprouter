@@ -1,12 +1,12 @@
 /**
  * Per-source customer cap (orderCapUsdFor) with the Coinbase funder ceiling
- * above ORDER_CAP_USD (FUNDER_COINBASE_ORDER_CAP_USD = 5,000).
+ * above ORDER_CAP_USD (FUNDER_COINBASE_ORDER_CAP_USD = 10,700 in this draft).
  *
- * Transparent ZEC goes to 4,999.99 (callerPays, fee included). Every other
- * source keeps its present limit: stablecoins and Lightning ORDER_CAP_USD on
- * the invoice amount (the quantity the funder cap always compared, so an
- * invoice <= 3,500 whose callerPays is a fee above 3,500 is still accepted),
- * other native coins ORDER_CAP_USD on callerPays. Production-like env:
+ * Auto-return stablecoins (Base USDC; Ethereum / Arbitrum / Polygon / BSC /
+ * Solana USDC and USDT) go to 10,700 on the invoice amount. Transparent ZEC
+ * stays at 4,999.99 (callerPays). Stellar USDC, Celo, Arc, Lightning and
+ * TRON / TON stay at ORDER_CAP_USD on the invoice amount; other native coins
+ * at ORDER_CAP_USD on callerPays. Production-like env:
  * FUNDER_TIERS_ENABLED on, CHECKOUT_WEB_FEE_BPS 100.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -17,12 +17,14 @@ import {
   ORDER_CAP_USD,
   SOURCE_ORDER_CAP_USD,
   STABLE_SOURCES,
+  STABLE_ORDER_CAP_USD,
   ZEC_MAX_USD,
   ZEC_SHIELDED_MAX_USD_DEFAULT,
+  isAutoReturnStableSource,
   nativeMaxUsdFor,
   orderCapUsdFor,
 } from '../src/routes/native-sources'
-import { FUNDER_COINBASE_ORDER_CAP_ATOMIC, FUNDER_ORDER_CAP_ATOMIC } from '../src/funder-address'
+import { FUNDER_COINBASE_ORDER_CAP_ATOMIC, FUNDER_ORDER_CAP_ATOMIC, FUNDER_STABLE_ORDER_CAP_ATOMIC } from '../src/funder-address'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 
@@ -145,15 +147,23 @@ const ETH = { chainId: '8453', tokenSymbol: 'ETH' }
 const ZEC = { chainId: '9133', tokenSymbol: 'ZEC' }
 
 describe('orderCapUsdFor: one customer-side cap per source', () => {
-  it('stablecoins on every chain, Lightning, TRON / TON and unknown sources: ORDER_CAP_USD; no per-source overrides yet', () => {
-    expect(SOURCE_ORDER_CAP_USD).toEqual({})
+  it('auto-return stablecoins (Base USDC; Ethereum / Arbitrum / Polygon / BSC / Solana USDC and USDT) at 10,700; Stellar, Celo, Arc, Lightning, TRON / TON at ORDER_CAP_USD', () => {
+    const RAISED = ['USDC@8453', 'USDC@1', 'USDT@1', 'USDC@42161', 'USDT@42161', 'USDC@137', 'USDT@137', 'USDC@56', 'USDT@56', 'USDC@900', 'USDT@900']
+    expect(STABLE_ORDER_CAP_USD).toBe(10700)
+    expect(Object.keys(SOURCE_ORDER_CAP_USD).sort()).toEqual([...RAISED].sort())
     for (const [chainId, tokens] of Object.entries(STABLE_SOURCES)) {
-      for (const t of tokens) expect(orderCapUsdFor(chainId, t), `${t}@${chainId}`).toBe(ORDER_CAP_USD)
+      for (const t of tokens) {
+        const key = `${t}@${chainId}`
+        expect(orderCapUsdFor(chainId, t), key).toBe(RAISED.includes(key) ? STABLE_ORDER_CAP_USD : ORDER_CAP_USD)
+      }
     }
+    expect(orderCapUsdFor('1500', 'USDC')).toBe(ORDER_CAP_USD)
+    expect(orderCapUsdFor('42220', 'USDT')).toBe(ORDER_CAP_USD)
+    expect(orderCapUsdFor('5042', 'USDC')).toBe(ORDER_CAP_USD)
     expect(orderCapUsdFor('lightning', 'BTC')).toBe(ORDER_CAP_USD)
     expect(orderCapUsdFor('728126428', 'USDT')).toBe(ORDER_CAP_USD)
     expect(orderCapUsdFor('607', 'USDT')).toBe(ORDER_CAP_USD)
-    expect(orderCapUsdFor('8453', 'usdc')).toBe(ORDER_CAP_USD)
+    expect(orderCapUsdFor('8453', 'usdc')).toBe(STABLE_ORDER_CAP_USD)
   })
 
   it('native coins: nativeMaxUsdFor (ETH/BNB/SOL/POL at ORDER_CAP_USD, ZEC 4,999.99 on both rails, BTC its own ceiling)', () => {
@@ -167,13 +177,24 @@ describe('orderCapUsdFor: one customer-side cap per source', () => {
     // NATIVE_MAX_USD keeps overriding the other native coins, never ZEC or stablecoins.
     expect(orderCapUsdFor('8453', 'ETH', '100')).toBe(100)
     expect(orderCapUsdFor('9133', 'ZEC', '100')).toBe(ZEC_MAX_USD)
-    expect(orderCapUsdFor('8453', 'USDC', '100')).toBe(ORDER_CAP_USD)
+    expect(orderCapUsdFor('8453', 'USDC', '100')).toBe(STABLE_ORDER_CAP_USD)
+    expect(orderCapUsdFor('1500', 'USDC', '100')).toBe(ORDER_CAP_USD)
   })
 
-  it('the Coinbase funder ceiling is the largest customer-side cap; every other funder kind keeps ORDER_CAP_USD', () => {
+  it('the Coinbase funder ceiling: stable ceiling = the stablecoin cap, else the largest non-stable cap; every other funder kind keeps ORDER_CAP_USD', () => {
     expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(5000)
     expect(FUNDER_COINBASE_ORDER_CAP_ATOMIC).toBe(5_000_000_000n)
+    expect(FUNDER_STABLE_ORDER_CAP_ATOMIC).toBe(10_700_000_000n)
     expect(FUNDER_ORDER_CAP_ATOMIC).toBe(3_500_000_000n)
+    expect(STABLE_ORDER_CAP_USD).toBe(Math.max(...Object.values(SOURCE_ORDER_CAP_USD)))
+    expect(FUNDER_COINBASE_ORDER_CAP_USD).toBe(Math.ceil(Math.max(ZEC_MAX_USD, ORDER_CAP_USD)))
+    for (const key of Object.keys(SOURCE_ORDER_CAP_USD)) {
+      const [t, c] = key.split('@')
+      expect(isAutoReturnStableSource(c, t), key).toBe(true)
+    }
+    for (const [c, t] of [['1500', 'USDC'], ['728126428', 'USDT'], ['-239', 'USDT'], ['42220', 'USDT'], ['5042', 'USDC'], ['lightning', 'BTC'], ['8453', 'ETH'], ['9133', 'ZEC'], ['8453', 'USDT'], [undefined, 'USDC'], ['8453', undefined]]) {
+      expect(isAutoReturnStableSource(c, t), `${t}@${c}`).toBe(false)
+    }
     expect(ZEC_MAX_USD).toBeLessThan(FUNDER_COINBASE_ORDER_CAP_USD)
     expect(ORDER_CAP_USD).toBeLessThanOrEqual(FUNDER_COINBASE_ORDER_CAP_USD)
     // Shielded ZEC never above the transparent cap.
@@ -190,33 +211,54 @@ describe('create-invoice, production-like env (tiers on, 1% fee)', () => {
   }
 
   it.each([
-    ['Base USDC', BASE_USDC],
     ['Stellar USDC', STELLAR_USDC],
-    ['Solana USDT', SOL_USDT],
-    ['Ethereum USDT', ETH_USDT],
+    ['Arc USDC', { chainId: '5042', tokenSymbol: 'USDC' }],
     ['Lightning BTC', LIGHTNING],
-  ] as const)('%s: invoice 3,600 refused with the over-the-limit answer the checkout already shows, nothing created', async (_n, source) => {
+  ] as const)('%s (no automatic return to Base): invoice 3,600 refused with the over-the-limit answer, nothing created', async (_n, source) => {
     quoteAmount = '3600'
     refusedOverCap(await create(source))
   })
 
-  it('Base USDC: invoice exactly 3,500 is accepted although callerPays is 3,535 (fee): unchanged from today, receiver T3A', async () => {
-    quoteAmount = '3500'
-    const r = await create(BASE_USDC)
+  it.each([
+    ['Base USDC', BASE_USDC],
+    ['Ethereum USDC', { chainId: '1', tokenSymbol: 'USDC' }],
+    ['Ethereum USDT', ETH_USDT],
+    ['Arbitrum USDC', { chainId: '42161', tokenSymbol: 'USDC' }],
+    ['Arbitrum USDT', { chainId: '42161', tokenSymbol: 'USDT' }],
+    ['Polygon USDC', { chainId: '137', tokenSymbol: 'USDC' }],
+    ['Polygon USDT', { chainId: '137', tokenSymbol: 'USDT' }],
+    ['BSC USDC', { chainId: '56', tokenSymbol: 'USDC' }],
+    ['BSC USDT', { chainId: '56', tokenSymbol: 'USDT' }],
+    ['Solana USDC', { chainId: '900', tokenSymbol: 'USDC' }],
+    ['Solana USDT', SOL_USDT],
+  ] as const)('%s: a 10,000-credit invoice (10,500, callerPays 10,605) is accepted with T3A as receiver; 10,700.000001 refused', async (_n, source) => {
+    quoteAmount = '10500'
+    const r = await create(source)
     expect(r.status).toBe(200)
-    expect(Number(r.json.callerPays)).toBe(3535)
+    expect(Number(r.json.callerPays)).toBe(10605)
     expect(createdIntent.destination.receiverAddress).toBe(T3A)
     expect(creates).toBe(1)
+    creates = 0
+    quoteAmount = '10700.000001'
+    refusedOverCap(await create(source))
   })
 
-  it('Base USDC: invoice 3,500.000001 refused (cap on the invoice amount, inclusive)', async () => {
+  it('Base USDC: invoice exactly 10,700 accepted although callerPays is 10,807 (cap on the invoice amount)', async () => {
+    quoteAmount = '10700'
+    const r = await create(BASE_USDC)
+    expect(r.status).toBe(200)
+    expect(Number(r.json.callerPays)).toBe(10807)
+    expect(createdIntent.destination.receiverAddress).toBe(T3A)
+  })
+
+  it('Stellar USDC: invoice exactly 3,500 still accepted (callerPays 3,535), 3,500.000001 refused', async () => {
+    quoteAmount = '3500'
+    const r = await create(STELLAR_USDC)
+    expect(r.status).toBe(200)
+    expect(Number(r.json.callerPays)).toBe(3535)
+    creates = 0
     quoteAmount = '3500.000001'
-    refusedOverCap(await create(BASE_USDC))
-  })
-
-  it('Base USDC: invoice 5,000.01 still refused (by the funder ceiling)', async () => {
-    quoteAmount = '5000.01'
-    refusedOverCap(await create(BASE_USDC))
+    refusedOverCap(await create(STELLAR_USDC))
   })
 
   it('ETH: callerPays above 3,500 refused (UNSUPPORTED_SOURCE, unchanged); 3,600 invoice refused too', async () => {
@@ -288,9 +330,11 @@ describe('create-invoice, production-like env (tiers on, 1% fee)', () => {
     expect(creates).toBe(0)
   })
 
-  it('flag off: stablecoins are now capped too (the funder cap only applied with tiers on)', async () => {
+  it('flag off: stablecoins are capped too (the funder cap only applied with tiers on)', async () => {
+    const off = () => makeEnv({ FUNDER_TIERS_ENABLED: 'false' })
     quoteAmount = '3600'
-    const r = await create(BASE_USDC, { env: makeEnv({ FUNDER_TIERS_ENABLED: 'false' }) })
-    refusedOverCap(r)
+    refusedOverCap(await create(STELLAR_USDC, { env: off() }))
+    quoteAmount = '10700.000001'
+    refusedOverCap(await create(BASE_USDC, { env: off() }))
   })
 })
