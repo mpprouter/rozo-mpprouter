@@ -69,6 +69,28 @@ export const WRITE_DEADLINE_MS = 15_000
 export const WRITE_START_MARGIN_MS = 30_000
 /** A lapsed (never released) lock keeps blocking the other side this much longer. */
 export const LAPSE_QUARANTINE_MS = 30_000
+/** The ownership read before a write must answer within this; otherwise no write (fail closed). */
+export const FENCE_READ_DEADLINE_MS = 2_000
+/** Non-essential reads between fenced writes (cache markers) are given up after this. */
+export const AUX_READ_DEADLINE_MS = 2_000
+
+export const DEADLINE_HIT: unique symbol = Symbol('deadline')
+
+/**
+ * Resolve `p`, or DEADLINE_HIT after `ms`. The underlying work is not
+ * cancelled; callers treat DEADLINE_HIT as "no answer" and fail closed.
+ */
+export async function withDeadline<T>(p: Promise<T>, ms: number): Promise<T | typeof DEADLINE_HIT> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const hit = new Promise<typeof DEADLINE_HIT>((resolve) => {
+    timer = setTimeout(() => resolve(DEADLINE_HIT), ms)
+  })
+  try {
+    return await Promise.race([p, hit])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 /** A `creating` attempt is owned by its request for this long. */
 export const XMR_CREATING_STALE_MS = 3 * 60_000
@@ -200,9 +222,13 @@ export const WRITE_FENCE_LOST_CODE = 'ORDER_IN_PROGRESS'
  * Returns the AbortSignal (WRITE_DEADLINE_MS) the write must use, or null:
  * then the holder must not write at all. Read errors return null.
  */
-export async function fenceBeforeWrite(env: Env, fence: MutationFence, now = Date.now()): Promise<AbortSignal | null> {
+export async function fenceBeforeWrite(env: Env, fence: MutationFence): Promise<AbortSignal | null> {
   try {
-    const rec = await readLinkRecord(env, fence.linkId)
+    // The read has its own deadline (fail closed), and the clock is read
+    // AFTER it: a stalled read can never pass on a stale time.
+    const rec = await withDeadline(readLinkRecord(env, fence.linkId), FENCE_READ_DEADLINE_MS)
+    if (rec === DEADLINE_HIT) return null
+    const now = Date.now()
     let lapsesAt: number | null = null
     if (fence.kind === 'lease') {
       const until = rec.leases?.[fence.holder]
@@ -393,12 +419,14 @@ export function writeTimedOutResponse(linkId: string | null): Response {
  *     (the commit is sent with a guessed empty state), two otherwise.
  * No link id, or no ATOMIC_STORE binding (unit tests of unrelated routes): no lease.
  */
-export async function acquireCheckoutLease(env: Env, linkId: string | null | undefined, now = Date.now()): Promise<CheckoutLease> {
+export async function acquireCheckoutLease(env: Env, linkId: string | null | undefined): Promise<CheckoutLease> {
   if (xmrBetaMode(env) === 'off') return { ok: true, linkId: null, holder: null }
   if (!linkId || !hasAtomicStore(env)) return { ok: true, linkId: null, holder: null }
   const holder = randomId()
   try {
     const r = await casFromGuess<{ locked: XmrAttempt } | 'leased'>(env, swapKey(linkId), linkInstance(linkId), { value: null, version: 0 }, (current) => {
+      // Clock read inside the CAS step, after every await that preceded it.
+      const now = Date.now()
       const rec = parseRecord(current, linkId)
       const a = latestAttempt(rec)
       if (a && attemptLocks(a, now)) return { change: { op: 'noop' }, result: { locked: a } }
@@ -423,9 +451,10 @@ export async function releaseCheckoutLease(env: Env, lease: LeaseHandle): Promis
   const { linkId, holder } = lease
   if (!linkId || !holder || !hasAtomicStore(env)) return
   try {
-    const now = Date.now()
     const guess = typeof lease.version === 'number' ? { value: lease.value ?? null, version: lease.version } : await casRead(env, swapKey(linkId), linkInstance(linkId))
     await casFromGuess(env, swapKey(linkId), linkInstance(linkId), guess, (current) => {
+      // Clock read inside the CAS step, after every await that preceded it.
+      const now = Date.now()
       const rec = parseRecord(current, linkId)
       if (!rec.leases || !(holder in rec.leases)) return { change: { op: 'noop' }, result: null }
       const leases = liveLeases(rec, now)
@@ -528,9 +557,11 @@ export const XMR_BUDGETS = {
  * false = a budget is spent (nothing taken). Throws when the store is
  * unreadable (callers then refuse without calling the provider).
  */
-export async function takeBudgets(env: Env, budgets: readonly Budget[], now = Date.now()): Promise<boolean> {
+export async function takeBudgets(env: Env, budgets: readonly Budget[]): Promise<boolean> {
   const key = 'budgets'
   return casUpdate<boolean>(env, key, (current) => {
+    // Clock read inside the CAS step, after the read it decides on.
+    const now = Date.now()
     const state = current ? (JSON.parse(current) as Record<string, number[]>) : {}
     const next: Record<string, number[]> = {}
     for (const [name, ts] of Object.entries(state)) next[name] = Array.isArray(ts) ? ts.filter((t) => typeof t === 'number' && t > now - 30 * 60_000) : []

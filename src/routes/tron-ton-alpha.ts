@@ -44,7 +44,14 @@ import { forwardedClientHintHeader } from './client-hint-forward'
 import { readDeviceId } from './device-id-forward'
 import { attributionMetadata, buildOrderAttribution, forwardedAttributionField } from './order-attribution'
 import { BASE_FUNDER_ADDRESS } from '../funder-address'
-import { acquireCheckoutLease, fenceBeforeWrite, releaseCheckoutLease, writeFenceLostResponse, type LeaseHandle } from './xmr-beta-store'
+import {
+  acquireCheckoutLease,
+  fenceBeforeWrite,
+  releaseCheckoutLease,
+  writeFenceLostResponse,
+  type LeaseHandle,
+  type MutationFence,
+} from './xmr-beta-store'
 
 // Tiered funders: a new alpha order's business order (its payout destination)
 // is routed by routeFunder, kind tron_ton_alpha, exactly like a Coinbase
@@ -680,14 +687,17 @@ async function alphaOption(
     ? Promise.resolve(null)
     : resolveCoinbaseLinkExpiry(invoiceKey)
 
-  // XMR fencing (modes on / draining only): re-verify the lease right before
-  // the first write. Every write here (this allocation and the business order
-  // in tron-ton-alpha-order.ts) already carries an 8 s deadline, so the whole
-  // write phase (at most about 45 s) ends well inside the lease's 90 s write
-  // window (xmr-beta-store.ts).
-  if (lease.holder && lease.linkId) {
-    const ok = await fenceBeforeWrite(env, { kind: 'lease', linkId: lease.linkId, holder: lease.holder })
-    if (!ok) return writeFenceLostResponse(lease.linkId)
+  // XMR fencing (modes on / draining only): the lease is re-verified (DO read
+  // with its own deadline, clock read after it) immediately before EACH
+  // upstream write: this allocation, and the business-order create inside
+  // ensureAlphaBusinessOrder. Both writes carry an 8 s deadline (under the
+  // 15 s write deadline), and the reads in between have deadlines too.
+  const fenceHolder: MutationFence | null = lease.holder && lease.linkId
+    ? { kind: 'lease', linkId: lease.linkId, holder: lease.holder }
+    : null
+  if (fenceHolder) {
+    const ok = await fenceBeforeWrite(env, fenceHolder)
+    if (!ok) return writeFenceLostResponse(fenceHolder.linkId)
   }
 
   let upstream: Response
@@ -703,7 +713,21 @@ async function alphaOption(
     lease.tainted = true
     return fail(UPSTREAM_FALLBACK.status, UPSTREAM_FALLBACK.code, UPSTREAM_FALLBACK.message)
   }
-  const data = (await upstream.json().catch(() => null)) as Record<string, any> | null
+  let data: Record<string, any> | null
+  if (lease.holder) {
+    // Fenced: a body that cannot be read after the headers (timeout, reset)
+    // leaves the allocation's outcome unknown, exactly like a fetch timeout.
+    // A body that reads but is not JSON is a known answer (no taint).
+    try {
+      const raw = await upstream.text()
+      try { data = JSON.parse(raw) as Record<string, any> } catch { data = null }
+    } catch {
+      lease.tainted = true
+      data = null
+    }
+  } else {
+    data = (await upstream.json().catch(() => null)) as Record<string, any> | null
+  }
   if (!upstream.ok || !data || data.alpha !== true) {
     const reason = typeof data?.error === 'string' ? data.error : ''
     const mapped = (native ? NATIVE_UPSTREAM_ERRORS[reason] : undefined) ?? UPSTREAM_ERRORS[reason] ?? UPSTREAM_FALLBACK
@@ -751,7 +775,23 @@ async function alphaOption(
       attributionField: forwardedAttributionField(parsed.attribution),
     },
     forwardedClientHintHeader(request, null),
-  ).catch(() => ({ ok: false as const, reason: 'create_failed' as const }))
+    fetch,
+    // Fenced (modes on / draining): the lease is re-verified immediately
+    // before the business-order create, and an unknown outcome taints it.
+    fenceHolder
+      ? {
+          beforeWrite: async () => (await fenceBeforeWrite(env, fenceHolder)) !== null,
+          taint: () => { lease.tainted = true },
+        }
+      : undefined,
+  ).catch(() => {
+    // Threw mid-way: whatever it wrote has an unknown outcome.
+    if (fenceHolder) lease.tainted = true
+    return { ok: false as const, reason: 'create_failed' as const }
+  })
+  if (!order.ok && order.reason === 'fence_lost' && fenceHolder) {
+    return writeFenceLostResponse(fenceHolder.linkId)
+  }
   if (!order.ok) {
     console.warn('[tron-ton-alpha] business order not ensured', order.reason)
     note.detail = `business_order_${order.reason}${'upstreamStatus' in order && order.upstreamStatus ? `_${order.upstreamStatus}` : ''}`

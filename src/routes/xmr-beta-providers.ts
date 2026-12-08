@@ -351,7 +351,9 @@ export function verifyChangeNowCreate(body: any, req: CreateRequest): CreateOutc
  * reported as `unknown` (the provider may have created an order whose
  * deposit address was never shown, so nothing can be paid into it).
  */
-export async function createSwap(env: ProviderEnv, req: CreateRequest): Promise<CreateOutcome> {
+export async function createSwap(env: ProviderEnv, req: CreateRequest, signal?: AbortSignal): Promise<CreateOutcome> {
+  // The caller's fenced deadline when given (xmr-beta-store.ts), else our own.
+  const deadline = () => signal ?? AbortSignal.timeout(CREATE_TIMEOUT_MS)
   let r: Response
   try {
     if (req.provider === 'wagyu') {
@@ -367,7 +369,7 @@ export async function createSwap(env: ProviderEnv, req: CreateRequest): Promise<
           toAddress: req.toAddress,
           refundAddress: req.refundAddress,
         }),
-        signal: AbortSignal.timeout(CREATE_TIMEOUT_MS),
+        signal: deadline(),
       })
     } else {
       if (!env.CHANGENOWAPI_KEY) return { kind: 'rejected', status: 0, code: 'not_configured' }
@@ -385,7 +387,7 @@ export async function createSwap(env: ProviderEnv, req: CreateRequest): Promise<
           flow: 'standard',
           type: 'direct',
         }),
-        signal: AbortSignal.timeout(CREATE_TIMEOUT_MS),
+        signal: deadline(),
       })
     }
   } catch (e) {

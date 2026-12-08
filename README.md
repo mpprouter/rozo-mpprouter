@@ -258,12 +258,17 @@ Operating rule:
   payout completed; otherwise at Rozo order expiry + 65 min.
 - Holder fencing (`on` / `draining` only; constants in
   `src/routes/xmr-beta-store.ts`): a checkout lease lives 120 s and an XMR
-  `creating` claim 180 s. Right before every Rozo-order write (intents create,
-  `/checkout` rotation, the TRON / TON allocation) the holder re-verifies in
-  the Durable Object that it still owns its lock with at least 30 s left, and
-  the write is aborted after 15 s; otherwise it writes nothing and answers 409
-  `ORDER_IN_PROGRESS`. An aborted or failed-in-transit write answers 503
-  `ORDER_UPDATE_TIMEOUT` and the holder writes nothing more. A lock that
+  `creating` claim 180 s. Immediately before every upstream write made while
+  holding one (intents create, `/checkout` rotation, the TRON / TON
+  allocation, the TRON / TON business-order create, the XMR provider create)
+  the holder re-verifies in the Durable Object that it still owns its lock
+  with at least 30 s left. That read has its own 2 s deadline (no answer = no
+  write), and the clock is read after it, never before an await. Writes are
+  aborted after 15 s (8 s on the TRON / TON writes); otherwise the holder
+  writes nothing and answers 409 `ORDER_IN_PROGRESS`. An aborted write, a
+  failed-in-transit write, or a response body that cannot be read after the
+  headers is an unknown outcome: 503 `ORDER_UPDATE_TIMEOUT` (or the route's
+  usual failure answer) and the holder writes nothing more. A lock that
   lapses, or a holder whose write had an unknown outcome, keeps blocking the
   other side for a 30 s quarantine; a cleanly released lock has none. An XMR
   attempt shows its address only if it still owns its claim at activation.

@@ -75,6 +75,7 @@ import {
   readOrderIndex,
   readQuoteLog,
   updateLinkRecord,
+  fenceBeforeWrite,
   writeOrderIndex,
   writeQuoteLog,
   XMR_BUDGETS,
@@ -636,11 +637,9 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
 
   // 3. Claim the link (atomic): at most one attempt in flight per link.
   const orderId = `xmr_${randomHex(12)}`
-  const now = Date.now()
-  const attempt: XmrAttempt = {
+  const attemptBase: Omit<XmrAttempt, 'claimedAt'> = {
     orderId,
     state: 'creating',
-    claimedAt: now,
     providerCalled: false,
     provider: q.chosen.provider,
     chainId: q.chosen.chainId,
@@ -656,6 +655,10 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   let claim: Response | 'claimed'
   try {
     claim = await updateLinkRecord<Response | 'claimed'>(env, link.linkId, (r) => {
+      // Clock read inside the CAS step, after the read it decides on; the
+      // claim's own lifetime starts here too.
+      const now = Date.now()
+      const attempt: XmrAttempt = { ...attemptBase, claimedAt: now }
       const decision = existingDecision(latestAttempt(r), now)
       if (decision !== 'proceed') return { next: null, result: decision }
       if (attemptsInWindow(r, now) >= XMR_MAX_ATTEMPTS) {
@@ -705,8 +708,8 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
     // A Rozo-order write may have been sent and may still land (aborted or
     // unknown outcome), so the link stays blocked for the quarantine instead
     // of being released at once.
-    const quarantineUntil = Date.now() + LAPSE_QUARANTINE_MS
-    await patchAttempt(env, link.linkId, orderId, () => ({ state: 'failed', failure: `rozo_${rozo.code}`, quarantineUntil })).catch(() => {
+    // Quarantine starts when it is written (clock read inside the CAS step).
+    await patchAttempt(env, link.linkId, orderId, () => ({ state: 'failed', failure: `rozo_${rozo.code}`, quarantineUntil: Date.now() + LAPSE_QUARANTINE_MS })).catch(() => {
       console.warn('[xmr-beta] could not record attempt outcome', orderId, 'failed')
     })
     return fail(rozo.status, rozo.code, rozo.message)
@@ -723,14 +726,21 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
     return fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.')
   }
 
-  // 6. ONE provider create. Never retried.
+  // 6. ONE provider create. Never retried. Fenced like every other write made
+  // while holding the claim: ownership re-verified right before it, and it is
+  // aborted after the write deadline (an abort is an unknown outcome).
+  const createSignal = await fenceBeforeWrite(env, { kind: 'claim', linkId: link.linkId, orderId })
+  if (!createSignal) {
+    await failAttempt('failed', 'claim_lost_before_provider_create')
+    return fail(409, 'ORDER_IN_PROGRESS', 'This payment link is being updated. Wait a minute and try again.', { retryAfterSeconds: 30 })
+  }
   const outcome = await createSwap(env, {
     provider: q.chosen.provider,
     chainId: q.chosen.chainId,
     xmrAtomic: q.xmrAtomic,
     toAddress: rozo.order.receiveAddress,
     refundAddress,
-  })
+  }, createSignal)
   if (outcome.kind === 'unknown') {
     await failAttempt('create_unknown', outcome.detail)
     await alertOps(env, `provider create outcome unknown (${q.chosen.provider}, order ${orderId}, ${outcome.detail}). No deposit address was shown.`)
@@ -777,8 +787,11 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   // still `creating`, claim not lapsed, no checkout lease taken since): a
   // claim that lapsed during a slow provider call may already have let a
   // checkout request in, so its address is never shown.
-  const activateAt = Date.now()
+  // The clock is read inside the CAS step (after the read it decides on); the
+  // CAS commit itself is versioned, so anything written in between (a lease,
+  // another attempt) makes the step run again with a fresh clock.
   const active = await updateLinkRecord<XmrAttempt | null>(env, link.linkId, (rec) => {
+    const activateAt = Date.now()
     const i = rec.attempts.findIndex((x) => x.orderId === orderId)
     const cur = i >= 0 ? rec.attempts[i] : null
     const owned =

@@ -25,6 +25,7 @@
 
 import type { Env } from '../index'
 import { lookupIntentsOrder, OPENROUTER_APP_ID } from './existing-order'
+import { AUX_READ_DEADLINE_MS, DEADLINE_HIT, withDeadline } from './xmr-beta-store'
 import {
   BASE_USDC_ADDRESS,
   pricingFields,
@@ -149,7 +150,7 @@ export type EnsureAlphaOrderResult =
   | { ok: true; state: 'cached' | 'existing' | 'created' | 'raced' | 'recovered' }
   | {
     ok: false
-    reason: 'lookup_failed' | 'create_failed' | 'create_timeout' | 'create_threw' | 'retired_funder' | 'funder_tier'
+    reason: 'lookup_failed' | 'create_failed' | 'create_timeout' | 'create_threw' | 'retired_funder' | 'funder_tier' | 'fence_lost'
     upstreamStatus?: number
   }
 
@@ -182,11 +183,23 @@ export function isSameAlphaOrder(row: any, a: AlphaOrderArgs, receiver: string):
   return pendingPricingMatches(row, a.pricing, receiver)
 }
 
+/**
+ * XMR fencing hooks (xmr-beta-store.ts), given only while the caller holds a
+ * checkout lease (XMR_BETA_MODE on / draining). Absent: behaviour unchanged.
+ */
+export interface AlphaWriteFence {
+  /** Re-verify the lease right before the order write; false = do not write. */
+  beforeWrite: () => Promise<boolean>
+  /** The write's outcome is unknown (timeout, thrown fetch, unreadable body). */
+  taint: () => void
+}
+
 export async function ensureAlphaBusinessOrder(
   env: Env,
   a: AlphaOrderArgs,
   forwardedHint: string | null,
   fetchImpl: typeof fetch = fetch,
+  fenced?: AlphaWriteFence,
 ): Promise<EnsureAlphaOrderResult> {
   // Tiered funders (FUNDER_TIERS_ENABLED only; off = no check, legacy
   // funder). A NEW alpha order is received and paid by the wallet routeFunder
@@ -213,7 +226,10 @@ export async function ensureAlphaBusinessOrder(
     .map((w) => `${w.tier}=${(w.address ?? 'none').toLowerCase()}`)
     .join(',') + `;${env.FUNDER_T3_BACKEND ?? ''}`
   const marker = alphaOrderMarkerKey(a.invoiceKey) + (tierOn ? `:tiers:${walletFingerprint}` : '')
-  const cached = await env.MPP_STORE.get(marker).catch(() => null)
+  // Fenced: the cache read gets a deadline (a stalled read counts as a miss).
+  const cachedRead = env.MPP_STORE.get(marker).catch(() => null)
+  const cachedOrHit = fenced ? await withDeadline(cachedRead, AUX_READ_DEADLINE_MS) : await cachedRead
+  const cached = cachedOrHit === DEADLINE_HIT ? null : cachedOrHit
   if (cached) return { ok: true, state: 'cached' }
   // The order exists: store its link, and cache that only once the link is in.
   // A failed link write never fails the option (the order is what delivery
@@ -234,6 +250,9 @@ export async function ensureAlphaBusinessOrder(
     return { ok: true, state: 'existing' }
   }
 
+  // Fenced: re-verify the lease immediately before the order write.
+  if (fenced && !(await fenced.beforeWrite())) return { ok: false, reason: 'fence_lost' }
+
   let res: Response
   try {
     res = await fetchImpl(ROZO_INTENTS_URL, {
@@ -251,6 +270,8 @@ export async function ensureAlphaBusinessOrder(
     // while payment-api, starting late, inserted the row a second before).
     // Read it back once; reuse it only when it is provably this order.
     const failure = isTimeoutError(e) ? 'create_timeout' as const : 'create_threw' as const
+    // The write may still land upstream: the lease holder must quarantine.
+    fenced?.taint()
     const back = await lookupIntentsOrder(env, OPENROUTER_APP_ID, a.invoiceKey, AbortSignal.timeout(ORDER_TIMEOUT_MS))
     if (back.state !== 'found') return { ok: false, reason: failure }
     if (!isSameAlphaOrder(back.row, a, alphaFunder.address) || wrongAlphaReceiver(back.row)) {
@@ -263,7 +284,19 @@ export async function ensureAlphaBusinessOrder(
     return { ok: true, state: 'recovered' }
   }
   if (res.ok) {
-    const created = await res.json().catch(() => null)
+    let created: any = null
+    if (fenced) {
+      // Fenced: a body that cannot be read leaves the outcome unknown.
+      try {
+        const t = await res.text()
+        try { created = JSON.parse(t) } catch { created = null }
+      } catch {
+        fenced.taint()
+        created = null
+      }
+    } else {
+      created = await res.json().catch(() => null)
+    }
     // Flag on: the created order must pay out to the alpha wallet (a missing
     // receiver fails closed). Flag off: unchanged.
     if (tierOn && paysOtherThanTier(created, alphaFunder.expectedFunder)) {

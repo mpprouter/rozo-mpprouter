@@ -64,6 +64,10 @@ interface World {
   createSignals: unknown[]
   rotations: any[]
   createThrows: boolean
+  createBodyBreaks: boolean
+  alphaAllocations: any[]
+  alphaBodyBreaks: boolean
+  forceLookupMiss: boolean
 }
 
 interface Gate { p: Promise<void>; open: () => void; reached: Promise<void>; hit: () => void }
@@ -103,7 +107,12 @@ function resetWorld(): void {
     createSignals: [],
     rotations: [],
     createThrows: false,
+    createBodyBreaks: false,
+    alphaAllocations: [],
+    alphaBodyBreaks: false,
+    forceLookupMiss: false,
   }
+  kvHold = null
 }
 
 function usdOf(xmrAtomic: bigint, price: number): number {
@@ -215,12 +224,26 @@ function installFetch(): void {
     }
     // Rozo intents (payment-api)
     if (url.includes('intentapiv4.rozo.ai')) {
+      if (url.includes('/functions/v1/tron-ton-alpha') && method === 'POST') {
+        // TRON / TON alpha allocation (one TRON USDT option).
+        w.alphaAllocations.push(body)
+        if (w.alphaBodyBreaks) {
+          return new Response(new ReadableStream({ start(c) { c.error(new Error('connection reset')) } }), { status: 200 })
+        }
+        return jsonRes({
+          orderId: body.merchantOrderId, alpha: true, reused: false, orderState: 'open', expired: false,
+          chainId: '728126428', network: 'tron', tokenSymbol: 'USDT', tokenIdentity: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
+          receivingAddress: 'TQ6sZ1jJcjC4Axq3dQ2h6YxSW5Znh5QGuf', expectedAmount: '50.51', expectedAmountAtomic: '50510000',
+          paymentReference: null, expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(), grossUsd: '50.51',
+        })
+      }
       if (url.includes('/payments/order/')) {
         if (w.holdLookup) {
           w.holdLookup.hit()
           await w.holdLookup.p
         }
         const orderId = decodeURIComponent(url.split('/').pop() ?? '')
+        if (w.forceLookupMiss) return jsonRes({ error: { code: 'paymentNotFound' } }, 404)
         const row = w.byOrderId.get(orderId)
         return row ? jsonRes(row) : jsonRes({ error: { code: 'paymentNotFound' } }, 404)
       }
@@ -229,6 +252,11 @@ function installFetch(): void {
         if (w.createThrows) {
           w.createThrows = false
           throw new DOMException('The operation timed out.', 'TimeoutError')
+        }
+        if (w.createBodyBreaks) {
+          w.createBodyBreaks = false
+          w.intentsCreates.push(body)
+          return new Response(new ReadableStream({ start(c) { c.error(new Error('connection reset')) } }), { status: 200 })
         }
         w.intentsCreates.push(body)
         const id = `rozo-${w.intentsCreates.length}`
@@ -276,11 +304,22 @@ function installFetch(): void {
   }) as typeof fetch)
 }
 
+/** KV reads for keys starting with this prefix stall on the gate (one-shot). */
+let kvHold: { prefix: string; gate: Gate } | null = null
+
 function kv() {
   const m = new Map<string, string>()
   return {
     map: m,
-    get: async (k: string) => m.get(k) ?? null,
+    get: async (k: string) => {
+      if (kvHold && k.startsWith(kvHold.prefix)) {
+        const h = kvHold
+        kvHold = null
+        h.gate.hit()
+        await h.gate.p
+      }
+      return m.get(k) ?? null
+    },
     put: async (k: string, v: string) => { m.set(k, v) },
     delete: async (k: string) => { m.delete(k) },
     list: async () => ({ keys: [], list_complete: true }),
@@ -341,8 +380,8 @@ async function signedReceipt(amount: string): Promise<string> {
   })
 }
 
-async function quotedOrder(extra: Record<string, unknown> = {}) {
-  const qq = await quote({ url: LINK })
+async function quotedOrder(extra: Record<string, unknown> = {}, e: Env = env) {
+  const qq = await quote({ url: LINK }, e)
   expect(qq.status).toBe(200)
   return order({
     url: LINK,
@@ -351,7 +390,7 @@ async function quotedOrder(extra: Record<string, unknown> = {}) {
     acceptedXmrAmount: qq.body.xmrAmount,
     acceptedProvider: qq.body.provider,
     ...extra,
-  })
+  }, e)
 }
 
 beforeEach(() => {
@@ -1088,6 +1127,109 @@ describe('holder fencing (round-2 review)', () => {
     expect((await quotedOrder()).body.code).toBe('ORDER_IN_PROGRESS')
     at(31 * S)
     expect((await quotedOrder()).status).toBe(200)
+  })
+
+  /** A store whose next `/read` on an xmr-beta link instance stalls on a gate (one-shot). */
+  function stallingStore() {
+    const inner = makeAtomicStoreMock()
+    let armed: Gate | null = null
+    const ns = {
+      idFromName: (name: string) => ({ name }),
+      get: (id: { name: string }) => {
+        const stub = inner.get(inner.idFromName(id.name))
+        return {
+          fetch: async (req: Request) => {
+            if (armed && id.name.startsWith('xmr-beta:link:') && new URL(req.url).pathname === '/read') {
+              const g = armed
+              armed = null
+              g.hit()
+              await g.p
+            }
+            return stub.fetch(req)
+          },
+        }
+      },
+    }
+    return { ns, arm: () => { armed = makeGate(); return armed } }
+  }
+
+  it('stalled fence read: the clock is read AFTER it, so a lease that lapsed meanwhile never writes', async () => {
+    const store = stallingStore()
+    const e = makeEnv({ ATOMIC_STORE: store.ns })
+    const g = store.arm()
+    const slow = handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), e)
+    await g.reached // lease taken at t0, fence read before the create is stalled
+    at(160 * S) // lease (120 s) lapsed and its quarantine passed while the read hung
+    const xmr = await quotedOrder({}, e)
+    expect(xmr.status, JSON.stringify(xmr.body)).toBe(200)
+    g.open()
+    const r = await slow
+    expect(r.status).toBe(409)
+    expect(((await r.json()) as any).code).toBe('ORDER_IN_PROGRESS')
+    expect(w.intentsCreates).toHaveLength(1) // only the XMR route's order
+  })
+
+  it('a fence read that never answers fails closed after its own deadline (no write)', async () => {
+    vi.useRealTimers()
+    const store = stallingStore()
+    const e = makeEnv({ ATOMIC_STORE: store.ns })
+    const lease = await acquireCheckoutLease(e, PL)
+    if (!lease.ok || !lease.holder) throw new Error('lease')
+    store.arm() // never opened
+    const started = Date.now()
+    expect(await fenceBeforeWrite(e, { kind: 'lease', linkId: PL, holder: lease.holder })).toBeNull()
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1_900)
+  }, 10_000)
+
+  it('stalled KV marker read in the TRON / TON path, then an XMR claim: the business-order create is fenced out', async () => {
+    const alphaReq = () => handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), env)
+    const g = makeGate()
+    kvHold = { prefix: 'tta:order:', gate: g }
+    const alpha = alphaReq()
+    await g.reached // lease taken, allocation done, marker read hanging
+    expect(w.alphaAllocations).toHaveLength(1)
+    at(160 * S)
+    const xmr = await quotedOrder()
+    expect(xmr.status, JSON.stringify(xmr.body)).toBe(200)
+    const creates = w.intentsCreates.length
+    w.forceLookupMiss = true // make the alpha path want to create its business order
+    g.open()
+    const r = await alpha
+    expect(r.status).toBe(409)
+    expect(((await r.json()) as any).code).toBe('ORDER_IN_PROGRESS')
+    expect(w.intentsCreates.length).toBe(creates) // no business order created
+  })
+
+  it('TRON / TON allocation body unreadable after headers: unknown outcome, lease quarantined', async () => {
+    w.alphaBodyBreaks = true
+    const r = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), env)
+    expect(r.status).toBe(502)
+    expect((await quotedOrder()).body.code).toBe('ORDER_IN_PROGRESS')
+    at(31 * S)
+    expect((await quotedOrder()).status).toBe(200)
+  })
+
+  it('create-invoice: intents create body unreadable after headers: unknown outcome, lease quarantined', async () => {
+    w.createBodyBreaks = true
+    const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { url: LINK, quoteReceipt: await signedReceipt('50.00') }), env)
+    expect(r.status).toBe(503)
+    expect(((await r.json()) as any).code).toBe('ORDER_UPDATE_TIMEOUT')
+    expect((await quotedOrder()).body.code).toBe('ORDER_IN_PROGRESS')
+    at(31 * S)
+    expect((await quotedOrder()).status).toBe(200)
+  })
+
+  it('mode "off": TRON / TON with an unreadable allocation body answers exactly as before and touches no XMR state', async () => {
+    const store = countingStore()
+    const off = makeEnv({ XMR_BETA_MODE: 'off', ATOMIC_STORE: store.ns })
+    w.alphaBodyBreaks = true
+    const r = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), off)
+    expect(r.status).toBe(502)
+    expect(store.xmrCalls()).toBe(0)
+    w.alphaBodyBreaks = false
+    const ok = await handleTronTonAlphaOption(post('/v1/services/rozo-agent-api/tron-ton-alpha/option', { url: LINK, network: 'tron', token: 'USDT' }), off)
+    expect(ok.status).toBe(200)
+    expect(store.xmrCalls()).toBe(0)
   })
 
   it('mode "off": no deadline is attached to the order write (byte-identical hot path)', async () => {
