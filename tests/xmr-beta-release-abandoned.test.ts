@@ -5,10 +5,12 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type * as alertModule from '../src/utils/alert'
+import type * as storeModule from '../src/routes/xmr-beta-store'
 
 const sent: string[] = []
 vi.mock('../src/utils/alert', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../src/utils/alert')>()
+  const real = await importOriginal<typeof alertModule>()
   return {
     ...real,
     alertSinkConfigured: () => true,
@@ -21,7 +23,7 @@ vi.mock('../src/utils/alert', async (importOriginal) => {
 
 let failRebook = 0
 vi.mock('../src/routes/xmr-beta-store', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../src/routes/xmr-beta-store')>()
+  const real = await importOriginal<typeof storeModule>()
   return {
     ...real,
     rebookDailyReservation: vi.fn(async (...args: Parameters<typeof real.rebookDailyReservation>) => {
