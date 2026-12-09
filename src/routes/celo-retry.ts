@@ -252,14 +252,28 @@ export async function runCeloRetries(
  * true: a console line is not a hand-off, so the entry stays queued (and keeps
  * being re-driven, still through the gate) until an alert can go out.
  */
-async function alertGaveUp(env: Env, e: CeloRetryEntry): Promise<boolean> {
-  const text = [
-    '[MPP Router] 🚨 Celo payin NOT paid after 3 hours of retries: needs a human',
-    `Invoice: ${e.provider} ${e.ref}, Rozo payment ${(e.rozoPaymentId ?? '?').slice(0, 8)}`,
+/**
+ * Give-up alert text. The same queue re-drives XMR Beta receipt-guard holds
+ * (swap record or received amount unreadable); those are not Celo payins, so
+ * they get their own title and action (exported for tests).
+ */
+export function gaveUpAlertText(e: CeloRetryEntry): string {
+  const xmr = /\bXMR\b/.test(e.lastReason ?? '')
+  return [
+    xmr
+      ? '[MPP Router] 🚨 XMR Beta order NOT paid after 3 hours of retries: needs a human'
+      : '[MPP Router] 🚨 Celo payin NOT paid after 3 hours of retries: needs a human',
+    `Invoice: ${e.provider} ${e.ref}, Rozo payment ${xmr ? e.rozoPaymentId ?? '?' : (e.rozoPaymentId ?? '?').slice(0, 8)}`,
     `First deferred: ${e.firstAt}, attempts: ${e.attempts + 1}`,
     `Last reason: ${e.lastReason ?? 'unknown'}`,
-    'Nothing was paid. Check the payin on Celo (finalized? same block hash on two RPCs? Transfer matches the order?). Pay by hand only after it is verified, or refund the payer.',
+    xmr
+      ? 'Nothing was paid. The XMR receipt guard could not verify this order (see the earlier "[MPP Router] XMR Beta" alert for the XMR order and swap IDs). Check the swap record and the Rozo order received amount; pay by hand only after it is verified.'
+      : 'Nothing was paid. Check the payin on Celo (finalized? same block hash on two RPCs? Transfer matches the order?). Pay by hand only after it is verified, or refund the payer.',
   ].join('\n')
+}
+
+async function alertGaveUp(env: Env, e: CeloRetryEntry): Promise<boolean> {
+  const text = gaveUpAlertText(e)
   try {
     if (!alertSinkConfigured(env)) {
       console.error(`[celo-retry] give-up alert NOT SENT (no alert channel), entry kept for ${e.ref}: ${text}`)

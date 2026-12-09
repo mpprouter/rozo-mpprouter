@@ -32,6 +32,7 @@ import { readCoinbaseExecGate } from './coinbase-exec-gate'
 import { funderTransferExists } from '../utils/funder-transfer'
 import { decimalToAtomic } from './invoice-provider'
 import { funderTiersEnabled } from '../funder-address'
+import { formatXmrIdBlock, xmrIdsForOrder } from './xmr-beta-alerts'
 import {
   type FulfillmentRecord,
   COINBASE_PAYING_STALE_MS,
@@ -152,9 +153,15 @@ function fmtUsdc(atomic: string | null | undefined): string {
 }
 
 // Never throws. Masked: addresses first-6/last-4, Rozo id first 8 chars.
-async function sendSweepAlert(env: Env, lines: string[]): Promise<void> {
+// An XMR Beta order also gets the XMR ID block (one bounded store read, alert
+// path only; xmr-beta-alerts.ts), appended after masking.
+async function sendSweepAlert(env: Env, ref: { plId: string; rec: FulfillmentRecord }, lines: string[]): Promise<void> {
   try {
-    const text = maskAddresses([...lines, `At: ${new Date().toISOString()}`].join('\n'))
+    const masked = maskAddresses([...lines, `At: ${new Date().toISOString()}`].join('\n'))
+    const xmr = alertSinkConfigured(env)
+      ? await xmrIdsForOrder(env, ref.plId, ref.rec.settlingRozoPaymentId ?? ref.rec.rozoPaymentId ?? null)
+      : null
+    const text = xmr ? `${masked}\nXMR Beta order:\n${formatXmrIdBlock(xmr)}` : masked
     if (!alertSinkConfigured(env)) {
       console.warn(`[coinbase-sweep] alert SKIPPED (no alert channel configured): ${text}`)
       return
@@ -239,7 +246,7 @@ async function confirmFromCoinbase(env: Env, plId: string, rec: FulfillmentRecor
     const since = ms(rec.coinbaseQueryFailingSince) ?? now
     if (now - since > QUERY_FAIL_ALERT_MS && !rec.alertedQueryFailing) {
       rec.alertedQueryFailing = true
-      await sendSweepAlert(env, [
+      await sendSweepAlert(env, { plId, rec }, [
         `[MPP Router] ⚠️ Coinbase status query failing for > 30 min (record ${rec.status})`,
         header(rec, plId),
         'Cannot confirm whether the invoice was captured. No action taken; check Coinbase manually.',
@@ -272,7 +279,7 @@ async function confirmFromCoinbase(env: Env, plId: string, rec: FulfillmentRecor
     rec.alertedManualReview = true
     const saved = await saveRecordGuarded(env, plId, rec)
     if (alert) {
-      await sendSweepAlert(env, [
+      await sendSweepAlert(env, { plId, rec }, [
         '[MPP Router] 🚨 Invoice NOT delivered: pay request sent but Coinbase did not capture',
         header(rec, plId),
         `Coinbase status: ${safe?.status ?? 'unknown'}; was ${from}`,
@@ -320,7 +327,7 @@ async function checkStuck(env: Env, plId: string, rec: FulfillmentRecord, now: n
   rec.alertedStuck = true
   rec.events.push({ kind: 'sweep_stuck_alert', at: nowIso, detail: { record_status: rec.status, coinbase_status: safe?.status ?? null } })
   const saved = await saveRecordGuarded(env, plId, rec)
-  await sendSweepAlert(env, [
+  await sendSweepAlert(env, { plId, rec }, [
     '[MPP Router] 🚨 Invoice NOT delivered: Rozo payout completed but the Coinbase invoice is unpaid',
     header(rec, plId),
     `Router state: ${rec.status}; Coinbase: ${safe?.status ?? 'unknown'}`,
@@ -467,7 +474,7 @@ async function reportDelivered(env: Env, plId: string, rec: FulfillmentRecord, n
   if (giveUp) rec.alertedDeliveredGiveUp = true
   await saveRecordGuarded(env, plId, rec)
   if (giveUp) {
-    await sendSweepAlert(env, [
+    await sendSweepAlert(env, { plId, rec }, [
       `[MPP Router] ⚠️ Delivery report to Rozo failed ${rec.deliveredReportAttempts} times (last HTTP ${rep.status})`,
       header(rec, plId),
       'The invoice IS paid on Coinbase; only the Rozo delivered marker is missing.',

@@ -34,8 +34,14 @@ import { createQuoteReceipt } from './quote-receipt'
 import { fetchRozoPaymentById, loadRecord } from './webhook'
 import { OPENROUTER_APP_ID, readPaymentStatus } from './existing-order'
 import { baseLinkIdOf } from '../mpp/contract-variant'
-import { alertSinkConfigured, sendAlert } from '../utils/alert'
-import { redactForAlert } from '../utils/alert-redaction'
+import {
+  isProviderOutageError,
+  recordQuoteHealth,
+  sendXmrAlert,
+  type QuoteObservation,
+  type XmrAlertIds,
+} from './xmr-beta-alerts'
+import { addXmrOpenOrder } from './xmr-beta-watch'
 import {
   XMR_CHAINS,
   XMR_MIN_LINK_LIFE_MS,
@@ -106,6 +112,7 @@ export const XMR_BETA_BASE_PATH = '/v1/services/rozo-agent-api/xmr-beta'
 export const XMR_BETA_QUOTE_PATH = `${XMR_BETA_BASE_PATH}/quote`
 export const XMR_BETA_ORDER_PATH = `${XMR_BETA_BASE_PATH}/order`
 export const XMR_BETA_STATUS_PATH = `${XMR_BETA_BASE_PATH}/status`
+export const XMR_BETA_ADMIN_OPEN_PATH = `${XMR_BETA_BASE_PATH}/admin/open`
 
 const QUOTE_INVOICE_URL = 'https://agentapi.rozo.ai/quote-invoice'
 const UPSTREAM_TIMEOUT_MS = 8_000
@@ -151,6 +158,7 @@ async function spendBudgets(
   env: Env,
   budgets: readonly Budget[],
   daily?: DailyReservation,
+  ids?: XmrAlertIds,
 ): Promise<{ ok: true; day: string | null } | { ok: false; res: Response }> {
   let r
   try {
@@ -160,11 +168,11 @@ async function spendBudgets(
     return { ok: false, res: fail(503, 'SERVICE_UNAVAILABLE', 'Please try again shortly.') }
   }
   if (r.ok) {
-    if (r.crossed80) await alertOps(env, `today's XMR Beta volume (UTC ${r.day}) passed 80% of the daily cap.`)
+    if (r.crossed80) await alertOps(env, `today's XMR Beta volume (UTC ${r.day}) passed 80% of the daily cap.`, ids)
     return { ok: true, day: r.day }
   }
   if (r.reason === 'daily') {
-    if (r.firstRefusalToday) await alertOps(env, `an XMR Beta order was refused: today's daily cap (UTC) is reached.`)
+    if (r.firstRefusalToday) await alertOps(env, `an XMR Beta order was refused: today's daily cap (UTC) is reached.`, ids)
     return { ok: false, res: dailyLimitReached() }
   }
   return { ok: false, res: fail(429, 'RATE_LIMITED', 'XMR Beta is busy right now. Please try again in a minute.', { retryAfterSeconds: 60 }) }
@@ -213,13 +221,21 @@ function randomHex(bytes: number): string {
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
 }
 
-async function alertOps(env: Env, text: string): Promise<void> {
-  try {
-    if (alertSinkConfigured(env)) await sendAlert(env, redactForAlert(`[MPP Router] XMR Beta: ${text}`))
-    else console.warn(`[xmr-beta] alert skipped (no alert channel): ${text}`)
-  } catch {
-    console.warn('[xmr-beta] alert failed')
+/** Ops alert; with `ids`, the XMR ID block is appended (xmr-beta-alerts.ts). Never throws. */
+async function alertOps(env: Env, text: string, ids?: XmrAlertIds): Promise<void> {
+  await sendXmrAlert(env, text, [], ids)
+}
+
+type WaitUntil = (p: Promise<unknown>) => void
+
+/** Run alert bookkeeping after the response when a waitUntil is available. */
+function background(p: Promise<unknown>, waitUntil?: WaitUntil): Promise<void> {
+  const safe = p.then(() => undefined, () => undefined)
+  if (waitUntil) {
+    waitUntil(safe)
+    return Promise.resolve()
   }
+  return safe
 }
 
 // ── Payment link ─────────────────────────────────────────────────────────────
@@ -321,6 +337,24 @@ export interface QuoteOptions {
   providers?: readonly XmrProvider[]
   /** The caller already took the quote-round egress budget for this request. */
   budgetTaken?: boolean
+  /** Runs quote-health bookkeeping after the response (alerting only). */
+  waitUntil?: WaitUntil
+}
+
+/**
+ * Quote-health observation for one round (alerting only, rows 12 and 13):
+ * per provider, failed = every call errored or was rate limited (a business
+ * refusal such as below-minimum is an answer, not an outage); noroute =
+ * the round answered NO_ROUTE.
+ */
+export function quoteObservation(quotes: readonly ProviderQuote[], outcome: string): QuoteObservation {
+  const obs: QuoteObservation = { noroute: outcome !== 'ok' }
+  for (const p of XMR_PROVIDERS) {
+    const mine = quotes.filter((q) => q.provider === p)
+    if (mine.length === 0) continue
+    obs[p === 'wagyu' ? 'err:wagyu' : 'err:changenow'] = mine.every((q) => !q.available && isProviderOutageError(q.error))
+  }
+  return obs
 }
 
 export async function computeQuote(
@@ -369,6 +403,7 @@ export async function computeQuote(
   const priceE8 = await fetchKrakenXmrBidE8()
   if (priceE8 === null) {
     await writeQuoteLog(env, baseLog(quoteId, quotedAt, null, null, creditsCents, grossCents, requiredAtomic, linkId, [], null, 'reference_unavailable'))
+    await background(recordQuoteHealth(env, { noroute: true }), opts.waitUntil)
     return noRoute('reference_unavailable')
   }
   const xmrAtomic = xmrAtomicFor(grossCents, priceE8)
@@ -389,6 +424,7 @@ export async function computeQuote(
   const choice = outcome === 'ok' ? chooseRoute(quotes, requiredAtomic) : { chosen: null, eligible: [] }
   if (outcome === 'ok' && !choice.chosen) outcome = 'no_eligible_quote'
   await writeQuoteLog(env, baseLog(quoteId, quotedAt, priceE8, xmrAtomic, creditsCents, grossCents, requiredAtomic, linkId, quotes, choice.chosen, outcome))
+  await background(recordQuoteHealth(env, quoteObservation(quotes, outcome)), opts.waitUntil)
   if (outcome !== 'ok' || !choice.chosen) return noRoute(outcome)
   return {
     ok: true,
@@ -478,7 +514,8 @@ async function readBody(request: Request): Promise<Record<string, unknown> | nul
   }
 }
 
-export async function handleXmrBetaQuote(request: Request, env: Env): Promise<Response> {
+export async function handleXmrBetaQuote(request: Request, env: Env, ctx?: { waitUntil: WaitUntil }): Promise<Response> {
+  const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined
   if (request.method !== 'POST') return json(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Use POST.' })
   if (!xmrBetaEnabled(env)) return disabled()
   const limited = await gated(request, env, XMR_QUOTE_GATE)
@@ -507,7 +544,7 @@ export async function handleXmrBetaQuote(request: Request, env: Env): Promise<Re
     // here; /order is the authoritative check.
     const busy = await quoteTimeLinkState(env, linkId)
     if (busy) return busy
-    const q = await computeQuote(env, creditsCents, merchant, linkId, { budgetTaken: true })
+    const q = await computeQuote(env, creditsCents, merchant, linkId, { budgetTaken: true, waitUntil })
     if (!q.ok) return q.res
     return json(200, {
       ...quoteBody(q.quote),
@@ -517,7 +554,7 @@ export async function handleXmrBetaQuote(request: Request, env: Env): Promise<Re
   }
   creditsCents = parseUsdAmountCents(body.amountUsd)
   if (creditsCents === null) return fail(400, 'INVALID_INPUT', 'Enter an amount in USD, for example "50.00", or paste the payment link.')
-  const q = await computeQuote(env, creditsCents, merchant, linkId)
+  const q = await computeQuote(env, creditsCents, merchant, linkId, { waitUntil })
   if (!q.ok) return q.res
   return json(200, quoteBody(q.quote))
 }
@@ -745,7 +782,8 @@ async function ensureRozoOrder(
   return { ok: true, order: { rozoPaymentId, receiveAddress: receive, expiresAt } }
 }
 
-export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Response> {
+export async function handleXmrBetaOrder(request: Request, env: Env, ctx?: { waitUntil: WaitUntil }): Promise<Response> {
+  const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined
   if (request.method !== 'POST') return json(405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Use POST.' })
   if (!xmrBetaEnabled(env)) return disabled()
   const limited = await gated(request, env, XMR_ORDER_GATE)
@@ -791,11 +829,12 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   // an accepted quote from another provider comes back as QUOTE_CHANGED.
   const fresh = await computeQuote(env, link.creditsCents, link.merchant, link.linkId, {
     ...(refundAddress === null ? { providers: PROVIDERS_ALLOWING_NO_REFUND_ADDRESS } : {}),
+    waitUntil,
   })
   if (!fresh.ok) {
     // An ORDER refused for the daily cap alerts once per UTC day.
     if (fresh.dailyLimit && (await noteDailyRefusal(env).catch(() => false))) {
-      await alertOps(env, `an XMR Beta order was refused: today's daily cap (UTC) is reached.`)
+      await alertOps(env, `an XMR Beta order was refused: today's daily cap (UTC) is reached.`, { linkId: link.linkId })
     }
     return fresh.res
   }
@@ -895,6 +934,7 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
       env,
       q.chosen.provider === 'wagyu' ? [XMR_BUDGETS.creates, XMR_BUDGETS.wagyuOpen] : [XMR_BUDGETS.creates],
       { id: orderId, cents: q.grossCents, capCents: xmrLimits(env).dailyCapCents },
+      { orderId, provider: q.chosen.provider, linkId: link.linkId },
     )
     if (!taken.ok) {
       await failAttempt('failed', 'provider_budget_or_daily_cap')
@@ -944,9 +984,16 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
     toAddress: rozo.order.receiveAddress,
     refundAddress,
   }, createSignal)
+  const ids = (providerOrderId: string | null): XmrAlertIds => ({
+    orderId,
+    provider: q.chosen.provider,
+    providerOrderId,
+    rozoPaymentId: rozo.order.rozoPaymentId,
+    linkId: link.linkId,
+  })
   if (outcome.kind === 'unknown') {
     await failAttempt('create_unknown', outcome.detail)
-    await alertOps(env, `provider create outcome unknown (${q.chosen.provider}, order ${orderId}, ${outcome.detail}). No deposit address was shown.`)
+    await alertOps(env, `provider create outcome unknown (${q.chosen.provider}, order ${orderId}, ${outcome.detail}). No deposit address was shown.`, ids(null))
     return fail(502, 'PROVIDER_CREATE_UNKNOWN', `The swap provider did not answer in time. Nothing was shown to pay, so do not send XMR. Try again, or contact ${CONTACT}.`)
   }
   if (outcome.kind === 'rejected') {
@@ -955,7 +1002,7 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   }
   if (outcome.kind === 'mismatch') {
     await failAttempt('mismatch', outcome.detail)
-    await alertOps(env, `provider order did not match the request (${q.chosen.provider}, order ${orderId}, provider order ${outcome.providerOrderId ?? 'unknown'}, ${outcome.detail}). Address NOT shown.`)
+    await alertOps(env, `provider order did not match the request (${q.chosen.provider}, order ${orderId}, provider order ${outcome.providerOrderId ?? 'unknown'}, ${outcome.detail}). Address NOT shown.`, ids(outcome.providerOrderId))
     return fail(502, 'PROVIDER_RESPONSE_MISMATCH', `The swap provider returned an order we could not verify. Do not send XMR. Contact ${CONTACT}.`)
   }
 
@@ -975,7 +1022,7 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
       rs.receiverAddress.trim().toLowerCase() === rozo.order.receiveAddress.toLowerCase()
     if (!still) {
       await failAttempt('mismatch', 'rozo_order_changed_after_create')
-      await alertOps(env, `Rozo order changed while the swap was created (${q.chosen.provider}, order ${orderId}, provider order ${outcome.swap.providerOrderId}). Address NOT shown.`)
+      await alertOps(env, `Rozo order changed while the swap was created (${q.chosen.provider}, order ${orderId}, provider order ${outcome.swap.providerOrderId}). Address NOT shown.`, ids(outcome.swap.providerOrderId))
       return fail(502, 'PROVIDER_RESPONSE_MISMATCH', `The order could not be verified. Do not send XMR. Try again, or contact ${CONTACT}.`)
     }
   }
@@ -1019,9 +1066,17 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
     return { next: { ...rec, attempts }, result: next }
   }).catch(() => null)
   if (!active || active.state !== 'active' || active.depositAddress !== outcome.swap.depositAddress) {
-    await alertOps(env, `provider order created but not recorded (${q.chosen.provider}, order ${orderId}). Address NOT shown.`)
+    await alertOps(env, `provider order created but not recorded (${q.chosen.provider}, order ${orderId}). Address NOT shown.`, ids(outcome.swap.providerOrderId))
     return fail(502, 'PROVIDER_CREATE_UNKNOWN', `The order could not be saved. Do not send XMR. Try again, or contact ${CONTACT}.`)
   }
+  // Open-order watch (alerting only, xmr-beta-watch.ts). A failed write never
+  // affects the order; it is alerted so the order is watched by hand.
+  await background(
+    addXmrOpenOrder(env, active, link.linkId).catch(() =>
+      alertOps(env, 'order NOT added to the open-order watch (store error): failed or stuck swaps for it will not alert. Watch it by hand.', ids(active.providerOrderId ?? null)),
+    ),
+    waitUntil,
+  )
   return json(200, orderBody(active, false))
 }
 
