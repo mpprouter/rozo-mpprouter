@@ -42,6 +42,18 @@ export const XMR_MIN_LINK_LIFE_MS = 100 * 60_000
 // flow); /order re-quotes and asks for re-confirmation on any material change,
 // so this only gates the page countdown. Founder 2026-12-09: 60 s was too rushed.
 export const XMR_QUOTE_VALID_MS = 180_000
+
+/**
+ * Shortfall Rozo covers on an XMR order (founder 2026-12-09 "we cover it"):
+ * the Coinbase invoice is still paid in full when the confirmed USDC received
+ * is at most this many bps below the invoice amount. The 3% charged on top of
+ * the invoice normally leaves about 2% over, so a small price drop during the
+ * deposit window is absorbed instead of holding the order. A larger shortfall
+ * is still held for a human. Note the Rozo Intents underpay band (short at
+ * most $1 against the order amount) applies first: an order outside it never
+ * reaches this guard.
+ */
+export const XMR_SHORTFALL_COVER_BPS = 300n
 /** Re-quote tolerance at order time: fresh xmrAmount may exceed the accepted one by at most 0.5%. */
 export const XMR_REQUOTE_TOLERANCE_BPS = 50n
 /** Reference price vs provider valuation: refuse to quote above 5% deviation. */

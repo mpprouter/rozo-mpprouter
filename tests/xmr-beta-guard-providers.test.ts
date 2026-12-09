@@ -92,16 +92,25 @@ describe('receipt guard (webhook binding)', () => {
     expect(r.ok).toBe(true)
   })
 
-  it('XMR order (address shown for this rozoPaymentId): in-band underpay is held terminally', async () => {
-    const r = await bind(await env(XMR_ACTIVE), inBand)
-    expect(r.ok).toBe(false)
-    if (!r.ok) {
+  it('XMR order: a shortfall up to 3% of the invoice is covered (founder 2026-12-09)', async () => {
+    // $49.50 for a $50.00 invoice is 1% short: paid in full.
+    expect((await bind(await env(XMR_ACTIVE), inBand)).ok).toBe(true)
+    // Exactly 3% short ($48.50) is still covered.
+    expect((await bind(await env(XMR_ACTIVE), src('48.50'))).ok).toBe(true)
+    expect(await xmrReceiptGuard(await env(XMR_ACTIVE), PL, { id: ROZO, ...src('48.50') }, 50_000_000n)).toBeNull()
+  })
+
+  it('XMR order (address shown for this rozoPaymentId): more than 3% short is held terminally', async () => {
+    const r = await xmrReceiptGuard(await env(XMR_ACTIVE), PL, { id: ROZO, ...src('48.499999') }, 50_000_000n)
+    expect(r).not.toBeNull()
+    expect(r!.ok).toBe(false)
+    if (r && !r.ok) {
       expect(r.terminal).toBe(true)
-      expect(r.reason).toMatch(/XMR order: confirmed receipt 49500000 below invoice 50000000/)
+      expect(r.reason).toMatch(/XMR order: confirmed receipt 48499999 more than 300 bps below invoice 50000000/)
     }
-    // Released swaps keep the binding for that same order.
-    const released = await bind(await env([{ rozoPaymentId: ROZO, state: 'released' }]), inBand)
-    expect(released.ok).toBe(false)
+    // Released swaps keep the same rule for that same order.
+    const released = await xmrReceiptGuard(await env([{ rozoPaymentId: ROZO, state: 'released' }]), PL, { id: ROZO, ...src('48.00') }, 50_000_000n)
+    expect(released && released.ok).toBe(false)
   })
 
   it('mode "off": the guard does no XMR work at all (no store read), even for an XMR order', async () => {

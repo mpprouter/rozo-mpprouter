@@ -34,6 +34,7 @@ import { acquireCoinbaseExecGate, coinbaseExplicitlyUnsettled, readCoinbaseExecG
 import { findExistingOrder } from './existing-order'
 import { lookupBudget } from './existing-order-endpoint'
 import { xmrOriginOf } from './xmr-beta-store'
+import { XMR_SHORTFALL_COVER_BPS } from './xmr-beta-pricing'
 import { checkoutDeliveryPaused, recordPausedDelivery } from './checkout-control'
 import { OPENROUTER_APP_ID, readPaymentStatus } from './existing-order'
 import {
@@ -1868,9 +1869,9 @@ async function verifyCoinbaseOrderBindingOnce(
  * XMR Beta receipt guard. A Rozo order that was shown as the destination of
  * a third-party XMR swap (decided per rozoPaymentId from the strongly
  * consistent per-link record, xmr-beta-store.ts xmrOriginOf) is never settled
- * while its confirmed amountReceived is below the Coinbase invoice amount:
- * the in-band underpay tolerance that still pays other orders in full does
- * not apply. Held terminally (order_binding_failed + the existing failure
+ * while its confirmed amountReceived is more than XMR_SHORTFALL_COVER_BPS
+ * (3%) below the Coinbase invoice amount; a smaller shortfall is covered by
+ * Rozo (founder 2026-12-09) and logged. Held terminally (order_binding_failed + the existing failure
  * alert) so a human decides.
  *
  * Orders that cannot be an XMR destination (anything but native USDC on Base
@@ -1897,13 +1898,18 @@ export async function xmrReceiptGuard(
   if (received === null) {
     return { ok: false, terminal: false, reason: 'XMR order: confirmed amount received unreadable' }
   }
-  if (received < invoiceAtomic) {
+  // Rozo covers a shortfall up to XMR_SHORTFALL_COVER_BPS of the invoice
+  // (founder 2026-12-09); anything below that is held for a human.
+  if (received * 10_000n < invoiceAtomic * (10_000n - XMR_SHORTFALL_COVER_BPS)) {
     return {
       ok: false,
       terminal: true,
-      reason: `XMR order: confirmed receipt ${received} below invoice ${invoiceAtomic} (held, not paid)`,
+      reason: `XMR order: confirmed receipt ${received} more than ${XMR_SHORTFALL_COVER_BPS} bps below invoice ${invoiceAtomic} (held, not paid)`,
       invoiceAtomic,
     }
+  }
+  if (received < invoiceAtomic) {
+    console.warn(`[xmr-beta] shortfall covered pl=${plId} received=${received} invoice=${invoiceAtomic} covered=${invoiceAtomic - received}`)
   }
   return null
 }
