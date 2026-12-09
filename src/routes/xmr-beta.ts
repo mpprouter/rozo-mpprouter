@@ -62,7 +62,14 @@ import {
   type XmrChainId,
   type XmrProvider,
 } from './xmr-beta-pricing'
-import { createSwap, fetchKrakenXmrBidE8, quoteProvider, readSwap, type ProviderOrderView } from './xmr-beta-providers'
+import {
+  PROVIDERS_ALLOWING_NO_REFUND_ADDRESS,
+  createSwap,
+  fetchKrakenXmrBidE8,
+  quoteProvider,
+  readSwap,
+  type ProviderOrderView,
+} from './xmr-beta-providers'
 import {
   XMR_CLIENT_LABEL,
   XMR_CREATING_STALE_MS,
@@ -70,6 +77,7 @@ import {
   XMR_LOCK_GRACE_MS,
   XMR_MAX_ATTEMPTS,
   attemptsInWindow,
+  attemptLocks,
   latestAttempt,
   patchAttempt,
   readLinkRecord,
@@ -308,7 +316,20 @@ export interface XmrQuote {
 type QuoteResult = { ok: true; quote: XmrQuote } | { ok: false; res: Response; dailyLimit?: true }
 
 /** One quote round: same XMR input to both providers on both chains, logged. */
-export async function computeQuote(env: Env, creditsCents: bigint, merchant: string, linkId: string | null): Promise<QuoteResult> {
+export interface QuoteOptions {
+  /** Only these providers may be quoted and chosen (default: all). */
+  providers?: readonly XmrProvider[]
+  /** The caller already took the quote-round egress budget for this request. */
+  budgetTaken?: boolean
+}
+
+export async function computeQuote(
+  env: Env,
+  creditsCents: bigint,
+  merchant: string,
+  linkId: string | null,
+  opts: QuoteOptions = {},
+): Promise<QuoteResult> {
   const limits = xmrLimits(env)
   const minUsd = centsToUsd(limits.minCreditsCents)
   if (creditsCents < limits.minCreditsCents) {
@@ -340,8 +361,10 @@ export async function computeQuote(env: Env, creditsCents: bigint, merchant: str
 
   // Shared-egress budget (Wagyu 60 quotes/min per egress identity): refused
   // before any provider call, never queued.
-  const budgetRes = await spendBudgets(env, [XMR_BUDGETS.quoteRounds])
-  if (!budgetRes.ok) return { ok: false, res: budgetRes.res }
+  if (!opts.budgetTaken) {
+    const budgetRes = await spendBudgets(env, [XMR_BUDGETS.quoteRounds])
+    if (!budgetRes.ok) return { ok: false, res: budgetRes.res }
+  }
 
   const priceE8 = await fetchKrakenXmrBidE8()
   if (priceE8 === null) {
@@ -349,7 +372,8 @@ export async function computeQuote(env: Env, creditsCents: bigint, merchant: str
     return noRoute('reference_unavailable')
   }
   const xmrAtomic = xmrAtomicFor(grossCents, priceE8)
-  const combos = XMR_PROVIDERS.flatMap((p) => XMR_CHAINS.map((c) => [p, c] as const))
+  const providers = XMR_PROVIDERS.filter((p) => !opts.providers || opts.providers.includes(p))
+  const combos = providers.flatMap((p) => XMR_CHAINS.map((c) => [p, c] as const))
   const quotes = await Promise.all(combos.map(([p, c]) => quoteProvider(env, p, xmrAtomic, c)))
 
   // Cross-check the reference against the providers' own valuation (Wagyu
@@ -464,19 +488,64 @@ export async function handleXmrBetaQuote(request: Request, env: Env): Promise<Re
   let creditsCents: bigint | null
   let merchant = 'OpenRouter, Inc'
   let linkId: string | null = null
-  if (body.url !== undefined && body.url !== null && body.url !== '') {
-    const link = await resolveLink(env, body.url)
+  // Link-first: `paymentLink` (or the older `url`). The link amount is
+  // authoritative. `amountUsd` stays for the page that still sends it.
+  const rawLink = pickLink(body)
+  if (rawLink !== null) {
+    // The link lookup is an upstream read, so this request spends its quote
+    // round of the shared-egress budget BEFORE it (on top of the per-IP and
+    // global quote gate above): /quote is never an unmetered link oracle.
+    const spent = await spendBudgets(env, [XMR_BUDGETS.quoteRounds])
+    if (!spent.ok) return spent.res
+    const link = await resolveLink(env, rawLink)
     if (!link.ok) return link.res
     creditsCents = link.link.creditsCents
     merchant = link.link.merchant
     linkId = link.link.linkId
-  } else {
-    creditsCents = parseUsdAmountCents(body.amountUsd)
-    if (creditsCents === null) return fail(400, 'INVALID_INPUT', 'Enter an amount in USD, for example "50.00".')
+    // Read-only: report a swap already active or being created for this link
+    // (no lease, no claim, no order). An unreadable record is not decisive
+    // here; /order is the authoritative check.
+    const busy = await quoteTimeLinkState(env, linkId)
+    if (busy) return busy
+    const q = await computeQuote(env, creditsCents, merchant, linkId, { budgetTaken: true })
+    if (!q.ok) return q.res
+    return json(200, { ...quoteBody(q.quote), creditsUsd: centsToUsd(q.quote.creditsCents) })
   }
+  creditsCents = parseUsdAmountCents(body.amountUsd)
+  if (creditsCents === null) return fail(400, 'INVALID_INPUT', 'Enter an amount in USD, for example "50.00", or paste the payment link.')
   const q = await computeQuote(env, creditsCents, merchant, linkId)
   if (!q.ok) return q.res
   return json(200, quoteBody(q.quote))
+}
+
+/** `paymentLink` (link-first) or the older `url`; null when neither is given. */
+function pickLink(body: Record<string, unknown>): unknown | null {
+  for (const k of ['paymentLink', 'url'] as const) {
+    const v = body[k]
+    if (v !== undefined && v !== null && v !== '') return v
+  }
+  return null
+}
+
+/**
+ * Quote-time, read-only view of the link's XMR state: an active swap answers
+ * 409 XMR_SWAP_ACTIVE (with its orderId, for the status page), a claim in
+ * progress or in quarantine, or a checkout request mutating the link right
+ * now, answers 409 ORDER_IN_PROGRESS. null = nothing in the way (or the
+ * record could not be read: advisory only).
+ */
+async function quoteTimeLinkState(env: Env, linkId: string): Promise<Response | null> {
+  let rec
+  try {
+    rec = await readLinkRecord(env, linkId)
+  } catch {
+    return null
+  }
+  const now = Date.now()
+  const a = latestAttempt(rec)
+  if (a && a.state === 'active' && attemptLocks(a, now)) return swapActive(a)
+  if ((a && attemptLocks(a, now)) || Object.keys(liveLeases(rec, now)).length > 0) return inProgress()
+  return null
 }
 
 // ── Order ────────────────────────────────────────────────────────────────────
@@ -499,7 +568,19 @@ function orderBody(a: XmrAttempt, reused: boolean): Record<string, unknown> {
     feeLabel: a.feeLabel,
     providerFeeBps: XMR_PROVIDER_FEE_BPS,
     expiresAt: a.expiresAt ?? null,
+    ...refundFields(a),
   }
+}
+
+/**
+ * `refundAddressProvided` on the pay and status payloads. When false, the
+ * provider's own swap id is included so the page can tell the user that a
+ * failed swap is refunded by contacting the provider with that id. (Older
+ * attempts without the field always had a refund address.)
+ */
+function refundFields(a: XmrAttempt): Record<string, unknown> {
+  const provided = a.refundAddressProvided !== false
+  return provided ? { refundAddressProvided: true } : { refundAddressProvided: false, providerSwapId: a.providerOrderId ?? null }
 }
 
 function inProgress(): Response {
@@ -646,15 +727,21 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   if (await checkoutIntakePaused(env)) return checkoutIntakePausedResponse()
   const body = await readBody(request)
   if (!body) return fail(400, 'INVALID_INPUT', 'Invalid JSON body.')
-  const refundAddress = typeof body.refundAddress === 'string' ? body.refundAddress.trim() : ''
-  if (!isMoneroMainnetAddress(refundAddress)) {
-    return fail(400, 'INVALID_REFUND_ADDRESS', 'Enter a valid Monero mainnet address for refunds.')
+  // Refund address is optional. Given: validated as before. Omitted (absent,
+  // null or blank): only providers that verifiably accept a create without one
+  // are quoted and used (PROVIDERS_ALLOWING_NO_REFUND_ADDRESS); a Rozo address
+  // is never substituted.
+  const rawRefund = body.refundAddress
+  const refundOmitted = rawRefund === undefined || rawRefund === null || (typeof rawRefund === 'string' && rawRefund.trim() === '')
+  const refundAddress = refundOmitted ? null : typeof rawRefund === 'string' ? rawRefund.trim() : ''
+  if (refundAddress !== null && !isMoneroMainnetAddress(refundAddress)) {
+    return fail(400, 'INVALID_REFUND_ADDRESS', 'Enter a valid Monero mainnet address for refunds, or leave it empty.')
   }
   const acceptedProvider = body.acceptedProvider
   const acceptedXmr = parseXmrAtomic(body.acceptedXmrAmount)
   const quoteId = typeof body.quoteId === 'string' ? body.quoteId : ''
 
-  const linkR = await resolveLink(env, body.url)
+  const linkR = await resolveLink(env, pickLink(body))
   if (!linkR.ok) return linkR.res
   const link = linkR.link
 
@@ -674,7 +761,11 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
   }
 
   // 2. Fresh server-side quote; the client must re-confirm any material change.
-  const fresh = await computeQuote(env, link.creditsCents, link.merchant, link.linkId)
+  // No refund address: only providers proven to accept that are quoted, so
+  // an accepted quote from another provider comes back as QUOTE_CHANGED.
+  const fresh = await computeQuote(env, link.creditsCents, link.merchant, link.linkId, {
+    ...(refundAddress === null ? { providers: PROVIDERS_ALLOWING_NO_REFUND_ADDRESS } : {}),
+  })
   if (!fresh.ok) {
     // An ORDER refused for the daily cap alerts once per UTC day.
     if (fresh.dailyLimit && (await noteDailyRefusal(env).catch(() => false))) {
@@ -703,6 +794,7 @@ export async function handleXmrBetaOrder(request: Request, env: Env): Promise<Re
     orderId,
     state: 'creating',
     providerCalled: false,
+    refundAddressProvided: refundAddress !== null,
     provider: q.chosen.provider,
     chainId: q.chosen.chainId,
     xmrAtomic: q.xmrAtomic.toString(),
@@ -1034,6 +1126,7 @@ export async function handleXmrBetaStatus(request: Request, env: Env): Promise<R
     extraId: a.extraId ?? null,
     expiresAt: a.expiresAt ?? null,
     estimatedUsdc: formatUsdcDown2(BigInt(a.estimatedAtomic)),
+    ...refundFields(a),
   }
   if (a.state === 'creating' || a.state === 'create_unknown' || a.state === 'failed' || a.state === 'mismatch') {
     const creating = a.state === 'creating'

@@ -216,6 +216,24 @@ order for that link (created or reused through create-invoice, labelled
 `metadata.client = "xmr-beta"` for analytics). Settlement is the existing
 pipeline.
 
+Link-first quote: `POST /quote` with `{ "paymentLink": "<Coinbase link or
+session url>" }` (the older `url` key works too) reads the link (read-only)
+and quotes its amount, which is authoritative; the answer adds `creditsUsd`.
+`{ "amountUsd": "50.00" }` still works. A link quote spends its quote round of
+the shared-egress budget before the link lookup, and reports, read-only, an
+active swap (409 `XMR_SWAP_ACTIVE` with its `orderId`) or one being created
+or a checkout mid-update (409 `ORDER_IN_PROGRESS`). `/order` accepts
+`paymentLink` as well.
+
+Refund address is optional on `/order`. Omitted (absent, null or blank): only
+providers proven to accept a create without one are quoted and used
+(`PROVIDERS_ALLOWING_NO_REFUND_ADDRESS` = Wagyu; ChangeNOW's docs do not
+establish it), so a ChangeNOW quote comes back as `QUOTE_CHANGED` on Wagyu, or
+`NO_ROUTE` when Wagyu is unavailable. No Rozo address is ever substituted. The
+pay and status payloads carry `refundAddressProvided` and, when false,
+`providerSwapId`, so the page can tell the user that a failed swap is
+refunded by contacting the provider with that id. Given: validated as before.
+
 Mode switch `XMR_BETA_MODE` in `ROUTER_CONFIG_JSON` (missing or unknown =
 `off`):
 

@@ -264,8 +264,28 @@ export interface CreateRequest {
   chainId: XmrChainId
   xmrAtomic: bigint
   toAddress: string
-  refundAddress: string
+  /**
+   * The user's XMR refund address, or null when the user gave none. Null is
+   * accepted only by providers in PROVIDERS_ALLOWING_NO_REFUND_ADDRESS; a
+   * Rozo address is never substituted.
+   */
+  refundAddress: string | null
 }
+
+/**
+ * Providers that verifiably accept a create with no refund address for an
+ * XMR deposit (evidence checked 2026-12-09, no create call made):
+ *   - Wagyu: OpenAPI (api.wagyu.xyz/v2/openapi.json) lists only fromChainId,
+ *     toChainId, fromToken, toToken, fromAmount as required for POST
+ *     /v2/swaps; docs.wagyu.xyz/deposits.md ("Refund addresses") names "a
+ *     Monero deposit created without one" as a supported case, which then
+ *     asks for one later (customerState action_required / refund_address,
+ *     PUT /v2/orders/{id}/refund-address with the owner session).
+ * ChangeNOW is NOT listed: its v2 docs give no requiredness for the field
+ * (only an example that omits it and a response note "if you specified
+ * it"), which is not proof that an XMR deposit can be created without it.
+ */
+export const PROVIDERS_ALLOWING_NO_REFUND_ADDRESS: readonly XmrProvider[] = ['wagyu']
 
 export interface CreatedSwap {
   providerOrderId: string
@@ -354,6 +374,11 @@ export function verifyChangeNowCreate(body: any, req: CreateRequest): CreateOutc
 export async function createSwap(env: ProviderEnv, req: CreateRequest, signal?: AbortSignal): Promise<CreateOutcome> {
   // The caller's fenced deadline when given (xmr-beta-store.ts), else our own.
   const deadline = () => signal ?? AbortSignal.timeout(CREATE_TIMEOUT_MS)
+  // Defensive: never send a create without a refund address to a provider
+  // not proven to accept it (routing already excludes it).
+  if (req.refundAddress === null && !PROVIDERS_ALLOWING_NO_REFUND_ADDRESS.includes(req.provider)) {
+    return { kind: 'rejected', status: 0, code: 'refund_address_required' }
+  }
   let r: Response
   try {
     if (req.provider === 'wagyu') {
@@ -367,7 +392,7 @@ export async function createSwap(env: ProviderEnv, req: CreateRequest, signal?: 
           toToken: XMR_USDC_BY_CHAIN[req.chainId],
           fromAmount: req.xmrAtomic.toString(),
           toAddress: req.toAddress,
-          refundAddress: req.refundAddress,
+          ...(req.refundAddress !== null ? { refundAddress: req.refundAddress } : {}),
         }),
         signal: deadline(),
       })
