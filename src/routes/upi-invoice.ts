@@ -57,6 +57,9 @@ import {
 import { resolveNoOrderFunder } from '../funder-address'
 import {
   callStripePayInvoice,
+  checkStripeDailyHeadroom,
+  STRIPE_DAILY_LIMIT_MESSAGE,
+  STRIPE_DAILY_LIMIT_REACHED,
   reserveDailySpend,
   releaseDailySpend,
 } from './stripe-fulfillment'
@@ -562,6 +565,28 @@ export async function handleUpiResolve(request: Request, env: Env): Promise<Resp
   if (payable && inv.stablecoinAmountAtomic === '0') {
     payable = false
     reason = 'zero_amount'
+  }
+
+  // Stripe daily cap pre-check (founder 2026-12-07, G3-F2). MuggleLink calls
+  // resolve before it opens a Razorpay order, so refusing here means no INR is
+  // collected for a Stripe invoice that settlement would refuse today. Same
+  // helper, ledger, cap and policy as quote-invoice / create-invoice: an
+  // invoice above the whole cap is always refused, a ledger read failure does
+  // not refuse (advisory, no reservation; reserveDailySpend at execution and
+  // the signer cap stay the real gates). Only a payable invoice is checked, so
+  // an already-paid invoice still answers `already_paid`. Same code and
+  // message as the other paths, in the 422 `not_payable` shape MuggleLink
+  // already shows as is (see intake_paused above). No quote record is written.
+  if (payable && provider === 'stripe_crypto') {
+    const headroom = await checkStripeDailyHeadroom(env, new Date(now), BigInt(inv.stablecoinAmountAtomic))
+    if (!headroom.ok) {
+      return json(422, {
+        error: 'not_payable',
+        reason: 'daily_limit',
+        code: STRIPE_DAILY_LIMIT_REACHED,
+        message: STRIPE_DAILY_LIMIT_MESSAGE,
+      })
+    }
   }
 
   const baseAmountMinor = inv.fiatAmountMinor
