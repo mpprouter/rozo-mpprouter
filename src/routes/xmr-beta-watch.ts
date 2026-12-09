@@ -62,8 +62,10 @@ export interface XmrOpenEntry {
   reservedDay?: string
   /** Outcome of the abandoned-order release, once done. */
   released?: 'released' | 'absent' | 'day_over'
-  /** A late completion after release was booked back (or its day was over). */
+  /** Money showed up and the re-book step ran (booked back, already present, or day over). */
   rebooked?: boolean
+  /** The order completed after its reservation was released: how it was booked. */
+  late?: 'rebooked' | 'day_over' | 'error'
 }
 
 // Conditions that mean money moved or may have moved for this order: any of
@@ -419,7 +421,12 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
     return
   }
   const ids = xmrIdsOf(attempt, entry.linkId)
-  const fulfillment = await deps.fulfillmentStatus(env, entry.linkId).catch(() => null)
+  // A failed read is not "no record": it blocks a reservation release below.
+  let fulfillmentKnown = true
+  const fulfillment = await deps.fulfillmentStatus(env, entry.linkId).catch(() => {
+    fulfillmentKnown = false
+    return null
+  })
   let view: ProviderOrderView | null = null
   if (attempt.providerOrderId) {
     try {
@@ -457,7 +464,7 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
     fulfillment !== null ||
     DEPOSIT_CONDITIONS.some((c) => entry.alerted[c] !== undefined || [...verdict.alerts, ...extra].some((a) => a.cond === c))
   let released = entry.released
-  if (entry.reservedDay && released === undefined && verdict.abandoned && !moneySeen) {
+  if (entry.reservedDay && released === undefined && verdict.abandoned && !moneySeen && fulfillmentKnown) {
     try {
       // Idempotent CAS on the budget record: a second tick or a retry finds
       // the reservation absent and changes nothing.
@@ -469,45 +476,50 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
   }
   // Completed after its reservation was given back: never block or change
   // the payment; book the amount back to its original day when that day is
-  // still running, and alert once either way. The re-book is tracked apart
-  // from the alert: a store error is retried on later polls (and keeps the
-  // entry) even after the alert went out.
+  // still running, and alert once. The budget record itself is the proof of
+  // a release: the re-book is attempted whenever money shows up, whether or
+  // not this entry managed to store its `released` mark ('present' = it was
+  // never released: nothing to do). The re-book is tracked apart from the
+  // alert, so a store error is retried on later polls.
+  const knownReleased = released === 'released' || released === 'absent'
   let rebookDone = entry.rebooked === true
-  const lateAfterRelease = Boolean(entry.reservedDay) && (released === 'released' || released === 'absent') && moneySeen
-  if (lateAfterRelease && (!rebookDone || !entry.alerted.completed_after_release)) {
-    let rebook: 'rebooked' | 'day_over' | 'present' | 'error' = 'present'
-    if (!rebookDone) {
-      try {
-        rebook = await rebookDailyReservation(env, entry.reservedDay as string, entry.orderId, BigInt(attempt.grossCents))
-        rebookDone = true
-      } catch {
-        rebook = 'error'
-      }
+  let late = entry.late
+  if (entry.reservedDay && moneySeen && !rebookDone) {
+    try {
+      const r = await rebookDailyReservation(env, entry.reservedDay, entry.orderId, BigInt(attempt.grossCents))
+      rebookDone = true
+      if (r === 'rebooked') late = 'rebooked'
+      else if (r === 'day_over' && knownReleased) late = 'day_over'
+    } catch {
+      if (knownReleased && late === undefined) late = 'error'
     }
-    if (!entry.alerted.completed_after_release) extra.push({
+  }
+  if (late !== undefined && !entry.alerted.completed_after_release) {
+    extra.push({
       cond: 'completed_after_release',
       title: '⚠️ XMR order paid or deposited AFTER its daily-cap reservation was released',
       lines: [
         `The reservation (UTC ${entry.reservedDay}) had been released as abandoned; the payment is not blocked.`,
-        rebook === 'rebooked' || rebook === 'present'
+        late === 'rebooked'
           ? `Booked back to UTC ${entry.reservedDay}: that day's total may exceed the cap by this order's amount.`
-          : rebook === 'day_over'
+          : late === 'day_over'
             ? `UTC ${entry.reservedDay} is over, so it was not booked back: that day's total exceeded the cap by up to this order's amount.`
             : 'Booking it back failed (store error): retried on the next polls; until then that day may exceed the cap by this order\'s amount.',
       ],
     })
   }
+  const rebookPending = Boolean(entry.reservedDay) && moneySeen && !rebookDone
 
   const pending = [...verdict.alerts, ...extra]
   const done = await sendAll(pending, ids)
   const allDelivered = pending.every((a) => done[a.cond] !== undefined)
   // A final state is dropped only once its alerts are delivered and any
   // re-book is done; otherwise the entry stays (the age ceiling bounds it).
-  if (verdict.remove && allDelivered && (!lateAfterRelease || rebookDone)) {
+  if (verdict.remove && allDelivered && !rebookPending) {
     if (await removeEntry(env, entry.orderId, raw)) res.removed++
     return
   }
-  const next: XmrOpenEntry = { ...entry, alerted: { ...entry.alerted, ...done }, ...(released !== undefined ? { released } : {}), ...(rebookDone ? { rebooked: true } : {}) }
+  const next: XmrOpenEntry = { ...entry, alerted: { ...entry.alerted, ...done }, ...(released !== undefined ? { released } : {}), ...(rebookDone ? { rebooked: true } : {}), ...(late !== undefined ? { late } : {}) }
   if (verdict.slowPoll) next.nextPollAt = now + XMR_ALERT_LIMITS.lateDepositPollMs
   for (const [k, v] of Object.entries(verdict.patch)) {
     if (v === undefined) delete (next as unknown as Record<string, unknown>)[k]

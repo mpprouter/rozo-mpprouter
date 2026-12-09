@@ -271,6 +271,35 @@ describe('abandoned-order release', () => {
     expect(sent.filter((t) => t.includes('AFTER its daily-cap reservation was released'))).toHaveLength(1)
   })
 
+  it('a failed router-record read blocks the release', async () => {
+    const env = makeEnv()
+    await openOrder(env)
+    const failing: WatchDeps = { ...deps(() => EXPIRED), fulfillmentStatus: async () => { throw new Error('kv down') } }
+    expect((await sweepXmrOpenOrders(env, at(T0 + 130 * M), failing)).released).toBe(0)
+    expect((await dayTotal(env)).total).toBe(CENTS)
+  })
+
+  it('release done but its mark lost: a later payment is still booked back and alerted', async () => {
+    const env = makeEnv()
+    await openOrder(env)
+    at(T0 + 130 * M)
+    expect(await releaseAbandonedReservation(env, DAY, ORDER)).toBe('released')
+    expect((await listXmrOpenOrders(env))[0].released).toBeUndefined()
+    const r = await sweepXmrOpenOrders(env, at(T0 + 140 * M), deps(() => EXPIRED, () => 'paid'))
+    expect((await dayTotal(env)).total).toBe(CENTS)
+    expect(sent.filter((t) => t.includes('AFTER its daily-cap reservation was released'))).toHaveLength(1)
+    expect(r.removed).toBe(1)
+  })
+
+  it('a paid order that was never released books nothing and sends no release alert', async () => {
+    const env = makeEnv()
+    await openOrder(env)
+    const r = await sweepXmrOpenOrders(env, at(T0 + 40 * M), deps(() => view({ providerState: 'completed', state: 'usdc_sent', final: true, xmrReceived: '0.150000000000' }), () => 'paid'))
+    expect(r.removed).toBe(1)
+    expect((await dayTotal(env)).total).toBe(CENTS)
+    expect(sent).toHaveLength(0)
+  })
+
   it('settled after release on a later day: alert says the day was exceeded, nothing booked', async () => {
     const env = makeEnv()
     await openOrder(env)
