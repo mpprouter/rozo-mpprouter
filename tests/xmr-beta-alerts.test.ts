@@ -619,7 +619,7 @@ describe('open-order watch: isolation and bounds', () => {
     await watched(env)
     let reads = 0
     const r = await sweepXmrOpenOrders({ ...env, XMR_BETA_MODE: 'off' } as Env, T0 + POLL, deps({ readSwap: async () => { reads++; return null } }))
-    expect(r).toEqual({ open: 0, polled: 0, alerts: 0, removed: 0, errors: 0, undelivered: 0 })
+    expect(r).toEqual({ open: 0, polled: 0, alerts: 0, removed: 0, errors: 0, undelivered: 0, released: 0 })
     expect(reads).toBe(0)
   })
 

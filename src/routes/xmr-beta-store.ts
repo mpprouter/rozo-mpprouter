@@ -576,6 +576,8 @@ interface DailyState {
   res: Record<string, string>
   alerted80?: boolean
   alertedFull?: boolean
+  /** Orders seen with money: their reservation may never be released (abandoned-order release). */
+  keep?: Record<string, 1>
 }
 interface BudgetState {
   w: Record<string, number[]>
@@ -717,6 +719,47 @@ export async function releaseDailyReservation(env: Env, day: string, id: string)
     const res = { ...state.d.res }
     delete res[id]
     return { op: 'set', value: JSON.stringify({ ...state, d: { ...state.d, res } }), result: null }
+  }, BUDGET_INSTANCE)
+}
+
+/**
+ * Put a released reservation back on its original UTC day, because the order
+ * completed after all (late deposit or settlement). Never refuses: the payment
+ * already happened, so the day's total may end above the cap by this amount.
+ * No-op when that day is over or the reservation is already present. Does not
+ * touch the 80% / full alert flags. Throws on store error.
+ */
+export async function rebookDailyReservation(env: Env, day: string, id: string, cents: bigint): Promise<'rebooked' | 'day_over' | 'present'> {
+  return casUpdate<'rebooked' | 'day_over' | 'present'>(env, BUDGET_KEY, (current) => {
+    const state = parseBudgetState(current)
+    if (utcDay(Date.now()) !== day) return { op: 'noop', result: 'day_over' }
+    const d: DailyState = state.d && state.d.day === day ? state.d : { day, res: {} }
+    // Either way the order is marked "keep": a release decided earlier on a
+    // stale no-money view (a slow poller) is refused in the same record.
+    const keep = { ...(d.keep ?? {}), [id]: 1 as const }
+    if (id in d.res) {
+      if (d.keep?.[id]) return { op: 'noop', result: 'present' }
+      return { op: 'set', value: JSON.stringify({ ...state, d: { ...d, keep } }), result: 'present' }
+    }
+    return { op: 'set', value: JSON.stringify({ ...state, d: { ...d, keep, res: { ...d.res, [id]: cents.toString() } } }), result: 'rebooked' }
+  }, BUDGET_INSTANCE)
+}
+
+/**
+ * Release the daily reservation of an order that was never paid (open-order
+ * watch). Same CAS as releaseDailyReservation; reports what happened so the
+ * watch can record it. 'day_over' when the booking day already ended (nothing
+ * to give back), 'absent' when already released.
+ */
+export async function releaseAbandonedReservation(env: Env, day: string, id: string): Promise<'released' | 'day_over' | 'absent' | 'kept'> {
+  return casUpdate<'released' | 'day_over' | 'absent' | 'kept'>(env, BUDGET_KEY, (current) => {
+    const state = parseBudgetState(current)
+    if (utcDay(Date.now()) !== day) return { op: 'noop', result: 'day_over' }
+    if (state.d && state.d.day === day && state.d.keep?.[id]) return { op: 'noop', result: 'kept' }
+    if (!state.d || state.d.day !== day || !(id in state.d.res)) return { op: 'noop', result: 'absent' }
+    const res = { ...state.d.res }
+    delete res[id]
+    return { op: 'set', value: JSON.stringify({ ...state, d: { ...state.d, res } }), result: 'released' }
   }, BUDGET_INSTANCE)
 }
 
