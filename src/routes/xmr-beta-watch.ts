@@ -24,7 +24,9 @@ import { casDeleteIfValue, casScan, casUpdate } from './stripe-atomic'
 import { fetchCoinbasePayment, loadRecord, pickCoinbaseCallerSafe } from './webhook'
 import { readSwap, type ProviderOrderView } from './xmr-beta-providers'
 import { parseXmrAtomic, type XmrChainId, type XmrProvider } from './xmr-beta-pricing'
-import { readLinkRecord, xmrBetaMode, type XmrAttempt } from './xmr-beta-store'
+import { DEADLINE_HIT, readLinkRecord, withDeadline, xmrBetaMode, type XmrAttempt } from './xmr-beta-store'
+
+const COINBASE_READ_MS = 6_000
 import { XMR_ALERT_LIMITS, sendXmrAlert, xmrIdsOf, type XmrAlertIds } from './xmr-beta-alerts'
 
 export const XMR_OPEN_PREFIX = 'xmr-open:v1:'
@@ -108,8 +110,9 @@ export const defaultWatchDeps: WatchDeps = {
   readSwap: (env, p, id, cred, chain) => readSwap(env, p, id, cred, chain),
   fulfillmentStatus: async (env, linkId) => (await loadRecord(env, linkId))?.status ?? null,
   coinbaseSettled: async (linkId) => {
-    const raw = await fetchCoinbasePayment(linkId)
-    if (!raw) return null
+    // fetchCoinbasePayment has no timeout of its own: bound it here.
+    const raw = await withDeadline(fetchCoinbasePayment(linkId), COINBASE_READ_MS)
+    if (!raw || raw === DEADLINE_HIT) return null
     return pickCoinbaseCallerSafe(raw)?.settled === true
   },
 }
