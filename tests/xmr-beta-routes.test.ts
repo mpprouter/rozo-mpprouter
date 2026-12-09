@@ -1559,13 +1559,42 @@ describe('optional refund address', () => {
     }
   })
 
-  it('given: validated and sent as before; flag true, no provider swap id', async () => {
+  it('given: validated and sent as before; flag true; the provider swap id is shown too', async () => {
     const o = await quotedOrder()
-    expect(o.body.refundAddressProvided).toBe(true)
-    expect(o.body.providerSwapId).toBeUndefined()
+    expect(o.body).toMatchObject({ refundAddressProvided: true, providerSwapId: 'wg_1' })
     expect(w.wagyuCreates[0].refundAddress).toBe(REFUND)
     const bad = await order({ paymentLink: LINK, refundAddress: 'not-monero' })
     expect(bad.body.code).toBe('INVALID_REFUND_ADDRESS')
+  })
+})
+
+describe('provider swap id on every order (founder 2026-12-09)', () => {
+  it('Wagyu: created, reused and status all carry providerSwapId; never the session credential', async () => {
+    const o = await quotedOrder()
+    expect(o.body).toMatchObject({ reused: false, providerSwapId: 'wg_1', refundAddressProvided: true })
+    const again = await order({ paymentLink: LINK, refundAddress: REFUND })
+    expect(again.body).toMatchObject({ reused: true, providerSwapId: 'wg_1' })
+    const s = await status(o.body.orderId)
+    expect(s.body).toMatchObject({ providerSwapId: 'wg_1', refundAddressProvided: true })
+    for (const b of [o.body, again.body, s.body]) expect(JSON.stringify(b)).not.toContain('0123456789abcdef0123')
+  })
+
+  it('ChangeNOW: the exchange id is shown the same way', async () => {
+    w.wagyuDown = true
+    w.changenowLossBps = { 8453: 100, 42161: 150 }
+    const o = await quotedOrder()
+    expect(o.body).toMatchObject({ provider: 'changenow', providerSwapId: 'cn1abcdef' })
+    expect((await status(o.body.orderId)).body.providerSwapId).toBe('cn1abcdef')
+  })
+
+  it('no provider order (create failed or unknown): no providerSwapId', async () => {
+    w.wagyuCreate = 'http400'
+    const o = await quotedOrder()
+    expect(o.body.providerSwapId).toBeUndefined()
+    const rec = await readLinkRecord(env, PL)
+    const s = await status(rec.attempts[0].orderId)
+    expect(s.body.state).toBe('failed')
+    expect(s.body.providerSwapId).toBeUndefined()
   })
 
   it('omitted while the quote chose ChangeNOW: re-quoted on Wagyu only (QUOTE_CHANGED), ChangeNOW never called', async () => {
