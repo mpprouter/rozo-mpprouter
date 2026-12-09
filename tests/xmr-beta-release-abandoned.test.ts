@@ -19,6 +19,21 @@ vi.mock('../src/utils/alert', async (importOriginal) => {
   }
 })
 
+let failRebook = 0
+vi.mock('../src/routes/xmr-beta-store', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/routes/xmr-beta-store')>()
+  return {
+    ...real,
+    rebookDailyReservation: vi.fn(async (...args: Parameters<typeof real.rebookDailyReservation>) => {
+      if (failRebook > 0) {
+        failRebook--
+        throw new Error('store down')
+      }
+      return real.rebookDailyReservation(...args)
+    }),
+  }
+})
+
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 import { makeMoneroAddress } from './helpers/monero'
@@ -239,6 +254,21 @@ describe('abandoned-order release', () => {
     expect(after[0]).toContain(`XMR order: ${ORDER}`)
     expect(after[0]).toContain('swap ID: wg_order_rel')
     expect((await dayTotal(env)).total).toBe(CENTS)
+  })
+
+  it('a failed re-book is retried after the alert went out, and the entry is kept until it succeeds', async () => {
+    const env = makeEnv()
+    await openOrder(env)
+    await sweepXmrOpenOrders(env, at(T0 + 130 * M), deps(() => EXPIRED))
+    failRebook = 1
+    await sweepXmrOpenOrders(env, at(T0 + 130 * M + XMR_ALERT_LIMITS.lateDepositPollMs), deps(() => EXPIRED, () => 'paid'))
+    expect(sent.filter((t) => t.includes('Booking it back failed'))).toHaveLength(1)
+    expect((await dayTotal(env)).total).toBe(0n)
+    expect(await listXmrOpenOrders(env)).toHaveLength(1)
+    const r = await sweepXmrOpenOrders(env, at(T0 + 130 * M + 2 * XMR_ALERT_LIMITS.lateDepositPollMs), deps(() => EXPIRED, () => 'paid'))
+    expect((await dayTotal(env)).total).toBe(CENTS)
+    expect(r.removed).toBe(1)
+    expect(sent.filter((t) => t.includes('AFTER its daily-cap reservation was released'))).toHaveLength(1)
   })
 
   it('settled after release on a later day: alert says the day was exceeded, nothing booked', async () => {
