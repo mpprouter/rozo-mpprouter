@@ -436,8 +436,10 @@ describe('open-order watch: conditions', () => {
     expect(await listXmrOpenOrders(env)).toHaveLength(1)
     v = view({ providerState: 'refunded', state: 'refunded', final: true, xmrReceived: '0.150000000000' })
     await sweepXmrOpenOrders(env, T0 + 2 * POLL, d)
-    expect(sent).toHaveLength(1)
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).toContain('XMR swap being refunded')
     expect(sent[0]).toContain('refund address was given')
+    expect(sent[1]).toContain('XMR swap refunded')
     expect(await listXmrOpenOrders(env)).toHaveLength(0)
   })
 

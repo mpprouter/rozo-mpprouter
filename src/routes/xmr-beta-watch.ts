@@ -187,7 +187,9 @@ export function judgeXmrPoll(input: {
   const failedOrRefund = ps === 'failed' || ps === 'refunded' || view.state === 'failed' || view.state === 'refunding' || view.state === 'refunded'
   if (failedOrRefund) {
     const what = view.state === 'refunded' || ps === 'refunded' ? 'refunded' : view.state === 'refunding' ? 'being refunded' : 'failed'
-    add('failed', `🚨 XMR swap ${what} at ${attempt.provider} (provider status ${ps})`, [
+    // A completed refund is its own condition, so "failed" or "being
+    // refunded" followed by "refunded" alerts twice (once each).
+    add(what === 'refunded' ? 'refunded' : 'failed', `🚨 XMR swap ${what} at ${attempt.provider} (provider status ${ps})`, [
       `XMR received by the provider: ${view.xmrReceived ?? 'none reported'}. No USDC is expected for this order unless the provider recovers it.`,
       refundOnFile
         ? 'A refund address was given at order time, so the provider refunds to it. Confirm the refund, then tell the customer.'
