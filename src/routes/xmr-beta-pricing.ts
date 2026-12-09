@@ -38,7 +38,10 @@ export const XMR_PROVIDER_FEE_BPS = 300
 /** A merchant link must have at least this much life left (contract: 100 minutes). */
 export const XMR_MIN_LINK_LIFE_MS = 100 * 60_000
 /** Quote validity shown to the client (server defined, informational). */
-export const XMR_QUOTE_VALID_MS = 60_000
+// Display validity of a quote. Providers give none (Wagyu, ChangeNOW standard
+// flow); /order re-quotes and asks for re-confirmation on any material change,
+// so this only gates the page countdown. Founder 2026-12-09: 60 s was too rushed.
+export const XMR_QUOTE_VALID_MS = 180_000
 /** Re-quote tolerance at order time: fresh xmrAmount may exceed the accepted one by at most 0.5%. */
 export const XMR_REQUOTE_TOLERANCE_BPS = 50n
 /** Reference price vs provider valuation: refuse to quote above 5% deviation. */
