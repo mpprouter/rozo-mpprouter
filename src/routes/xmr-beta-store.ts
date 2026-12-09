@@ -721,6 +721,40 @@ export async function releaseDailyReservation(env: Env, day: string, id: string)
 }
 
 /**
+ * Put a released reservation back on its original UTC day, because the order
+ * completed after all (late deposit or settlement). Never refuses: the payment
+ * already happened, so the day's total may end above the cap by this amount.
+ * No-op when that day is over or the reservation is already present. Does not
+ * touch the 80% / full alert flags. Throws on store error.
+ */
+export async function rebookDailyReservation(env: Env, day: string, id: string, cents: bigint): Promise<'rebooked' | 'day_over' | 'present'> {
+  return casUpdate<'rebooked' | 'day_over' | 'present'>(env, BUDGET_KEY, (current) => {
+    const state = parseBudgetState(current)
+    if (utcDay(Date.now()) !== day) return { op: 'noop', result: 'day_over' }
+    const d: DailyState = state.d && state.d.day === day ? state.d : { day, res: {} }
+    if (id in d.res) return { op: 'noop', result: 'present' }
+    return { op: 'set', value: JSON.stringify({ ...state, d: { ...d, res: { ...d.res, [id]: cents.toString() } } }), result: 'rebooked' }
+  }, BUDGET_INSTANCE)
+}
+
+/**
+ * Release the daily reservation of an order that was never paid (open-order
+ * watch). Same CAS as releaseDailyReservation; reports what happened so the
+ * watch can record it. 'day_over' when the booking day already ended (nothing
+ * to give back), 'absent' when already released.
+ */
+export async function releaseAbandonedReservation(env: Env, day: string, id: string): Promise<'released' | 'day_over' | 'absent'> {
+  return casUpdate<'released' | 'day_over' | 'absent'>(env, BUDGET_KEY, (current) => {
+    const state = parseBudgetState(current)
+    if (utcDay(Date.now()) !== day) return { op: 'noop', result: 'day_over' }
+    if (!state.d || state.d.day !== day || !(id in state.d.res)) return { op: 'noop', result: 'absent' }
+    const res = { ...state.d.res }
+    delete res[id]
+    return { op: 'set', value: JSON.stringify({ ...state, d: { ...state.d, res } }), result: 'released' }
+  }, BUDGET_INSTANCE)
+}
+
+/**
  * Record that an order was refused for the daily cap; true only for the first
  * refusal of the UTC day (the same one-shot flag the reservation step sets),
  * so the alert fires once per day. Throws on store error.

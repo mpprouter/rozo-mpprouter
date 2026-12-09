@@ -24,7 +24,15 @@ import { casDeleteIfValue, casScan, casUpdate } from './stripe-atomic'
 import { fetchCoinbasePayment, loadRecord, pickCoinbaseCallerSafe } from './webhook'
 import { readSwap, type ProviderOrderView } from './xmr-beta-providers'
 import { parseXmrAtomic, type XmrChainId, type XmrProvider } from './xmr-beta-pricing'
-import { DEADLINE_HIT, readLinkRecord, withDeadline, xmrBetaMode, type XmrAttempt } from './xmr-beta-store'
+import {
+  DEADLINE_HIT,
+  readLinkRecord,
+  rebookDailyReservation,
+  releaseAbandonedReservation,
+  withDeadline,
+  xmrBetaMode,
+  type XmrAttempt,
+} from './xmr-beta-store'
 
 const COINBASE_READ_MS = 6_000
 import { XMR_ALERT_LIMITS, sendXmrAlert, xmrIdsOf, type XmrAlertIds } from './xmr-beta-alerts'
@@ -50,7 +58,15 @@ export interface XmrOpenEntry {
   unreadableSince?: number
   /** Condition to the time it was alerted: each condition alerts once per order. */
   alerted: Record<string, number>
+  /** UTC day the daily-cap reservation was booked on (absent: never released by the watch). */
+  reservedDay?: string
+  /** Outcome of the abandoned-order release, once done. */
+  released?: 'released' | 'absent' | 'day_over'
 }
+
+// Conditions that mean money moved or may have moved for this order: any of
+// them (alerted now or before) blocks a reservation release.
+const DEPOSIT_CONDITIONS = ['failed', 'refunded', 'late_deposit', 'amount', 'review', 'stuck', 'unsettled', 'link_paid_elsewhere']
 
 function hasAtomicStore(env: Env): boolean {
   return Boolean((env as { ATOMIC_STORE?: unknown }).ATOMIC_STORE)
@@ -73,7 +89,7 @@ export function parseOpenEntry(raw: string | null): XmrOpenEntry | null {
  * Add an order that just became active. First poll one interval later (the
  * user is still sending XMR). Throws on store error (caller alerts).
  */
-export async function addXmrOpenOrder(env: Env, a: XmrAttempt, linkId: string, now = Date.now()): Promise<void> {
+export async function addXmrOpenOrder(env: Env, a: XmrAttempt, linkId: string, now = Date.now(), reservedDay?: string | null): Promise<void> {
   const entry: XmrOpenEntry = {
     v: 1,
     orderId: a.orderId,
@@ -85,6 +101,7 @@ export async function addXmrOpenOrder(env: Env, a: XmrAttempt, linkId: string, n
     activatedAt: now,
     nextPollAt: now + XMR_ALERT_LIMITS.pollEveryMs,
     alerted: {},
+    ...(reservedDay && /^\d{4}-\d{2}-\d{2}$/.test(reservedDay) ? { reservedDay } : {}),
   }
   await casUpdate<void>(env, xmrOpenKey(a.orderId), (cur) =>
     parseOpenEntry(cur) ? { op: 'noop', result: undefined } : { op: 'set', value: JSON.stringify(entry), result: undefined },
@@ -139,6 +156,28 @@ export interface PollVerdict {
   remove: null | 'settled' | 'failed_or_refunded' | 'expired_unpaid'
   /** Window over, no deposit yet: next poll after lateDepositPollMs. */
   slowPoll?: boolean
+  /**
+   * Never paid, as far as can be known: no deposit observed now or before,
+   * and the provider deposit window, the link lock and the Rozo order expiry
+   * plus the Intents 60 min grace have all passed. Its daily-cap reservation
+   * may be released.
+   */
+  abandoned?: boolean
+}
+
+/** Intents still accepts a payin this long after the Rozo order expires. */
+const INTENTS_SETTLEMENT_GRACE_MS = 60 * 60_000
+
+/** Earliest moment an unpaid order counts as abandoned; null when unknown. */
+export function abandonAfter(attempt: XmrAttempt): number | null {
+  const times = [
+    typeof attempt.lockUntil === 'number' ? attempt.lockUntil : NaN,
+    attempt.expiresAt ? Date.parse(attempt.expiresAt) : NaN,
+    attempt.rozoExpiresAt ? Date.parse(attempt.rozoExpiresAt) + INTENTS_SETTLEMENT_GRACE_MS : NaN,
+  ]
+  // All three must be known: a missing one is not evidence the window is over.
+  if (times.some((t) => !Number.isFinite(t))) return null
+  return Math.max(...times)
 }
 
 function mins(ms: number): number {
@@ -165,9 +204,14 @@ export function judgeXmrPoll(input: {
     out.remove = 'settled'
     return out
   }
+  const after = abandonAfter(attempt)
+  const windowsOver = after !== null && now > after
   if (!view) {
     const since = entry.unreadableSince ?? now
     out.patch.unreadableSince = since
+    // The provider cannot say: abandoned only when every window is over and
+    // no deposit was ever seen (by any earlier poll) and no router record.
+    if (windowsOver && entry.depositSeenAt === undefined && entry.usdcSentSeenAt === undefined && fulfillment === null) out.abandoned = true
     if (now - since >= XMR_ALERT_LIMITS.providerUnreadableMs) {
       add('unreadable', `⚠️ swap status unreadable at ${attempt.provider} for ${mins(now - since)} min`, [
         'The provider status API keeps failing for this order. Check the swap on the provider side by its swap ID.',
@@ -261,6 +305,7 @@ export function judgeXmrPoll(input: {
       if (now - windowEnd >= XMR_ALERT_LIMITS.lateDepositGraceMs) out.remove = 'expired_unpaid'
       else out.slowPoll = true
     }
+    if (windowsOver && entry.depositSeenAt === undefined && entry.usdcSentSeenAt === undefined && fulfillment === null) out.abandoned = true
   }
   return out
 }
@@ -289,6 +334,8 @@ export interface WatchRunResult {
   errors: number
   /** Alerts the channel did not confirm (re-sent on a later poll). */
   undelivered: number
+  /** Daily-cap reservations released for abandoned orders. */
+  released: number
 }
 
 /** Claim the poll: move nextPollAt forward atomically. Returns the claimed entry and its stored value. */
@@ -399,6 +446,49 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
     }
   }
 
+  // Daily-cap reservation of an abandoned order (founder decision 2026-12-09).
+  // Money evidence: a deposit or USDC seen now or earlier, a router record, or
+  // any money-related condition alerted now or earlier.
+  const moneySeen =
+    entry.depositSeenAt !== undefined || verdict.patch.depositSeenAt !== undefined ||
+    entry.usdcSentSeenAt !== undefined || verdict.patch.usdcSentSeenAt !== undefined ||
+    fulfillment !== null ||
+    DEPOSIT_CONDITIONS.some((c) => entry.alerted[c] !== undefined || [...verdict.alerts, ...extra].some((a) => a.cond === c))
+  let released = entry.released
+  if (entry.reservedDay && released === undefined && verdict.abandoned && !moneySeen) {
+    try {
+      // Idempotent CAS on the budget record: a second tick or a retry finds
+      // the reservation absent and changes nothing.
+      released = await releaseAbandonedReservation(env, entry.reservedDay, entry.orderId)
+      if (released === 'released') res.released++
+    } catch {
+      released = undefined // store error: the reservation stays (conservative), retried next poll
+    }
+  }
+  // Completed after its reservation was given back: never block or change
+  // the payment; book the amount back to its original day when that day is
+  // still running, and alert once either way.
+  if (entry.reservedDay && (released === 'released' || released === 'absent') && moneySeen && !entry.alerted.completed_after_release) {
+    let rebook: 'rebooked' | 'day_over' | 'present' | 'error'
+    try {
+      rebook = await rebookDailyReservation(env, entry.reservedDay, entry.orderId, BigInt(attempt.grossCents))
+    } catch {
+      rebook = 'error'
+    }
+    extra.push({
+      cond: 'completed_after_release',
+      title: '⚠️ XMR order paid or deposited AFTER its daily-cap reservation was released',
+      lines: [
+        `The reservation (UTC ${entry.reservedDay}) had been released as abandoned; the payment is not blocked.`,
+        rebook === 'rebooked' || rebook === 'present'
+          ? `Booked back to UTC ${entry.reservedDay}: that day's total may exceed the cap by this order's amount.`
+          : rebook === 'day_over'
+            ? `UTC ${entry.reservedDay} is over, so it was not booked back: that day's total exceeded the cap by up to this order's amount.`
+            : 'Booking it back failed (store error): that day may exceed the cap by this order\'s amount.',
+      ],
+    })
+  }
+
   const pending = [...verdict.alerts, ...extra]
   const done = await sendAll(pending, ids)
   const allDelivered = pending.every((a) => done[a.cond] !== undefined)
@@ -408,7 +498,7 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
     if (await removeEntry(env, entry.orderId, raw)) res.removed++
     return
   }
-  const next: XmrOpenEntry = { ...entry, alerted: { ...entry.alerted, ...done } }
+  const next: XmrOpenEntry = { ...entry, alerted: { ...entry.alerted, ...done }, ...(released !== undefined ? { released } : {}) }
   if (verdict.slowPoll) next.nextPollAt = now + XMR_ALERT_LIMITS.lateDepositPollMs
   for (const [k, v] of Object.entries(verdict.patch)) {
     if (v === undefined) delete (next as unknown as Record<string, unknown>)[k]
@@ -422,7 +512,7 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
  * Cron entry point (2-minute cron). Never throws. Mode "off": no XMR work.
  */
 export async function sweepXmrOpenOrders(env: Env, now = Date.now(), deps: WatchDeps = defaultWatchDeps): Promise<WatchRunResult> {
-  const res: WatchRunResult = { open: 0, polled: 0, alerts: 0, removed: 0, errors: 0, undelivered: 0 }
+  const res: WatchRunResult = { open: 0, polled: 0, alerts: 0, removed: 0, errors: 0, undelivered: 0, released: 0 }
   try {
     if (xmrBetaMode(env) === 'off' || !hasAtomicStore(env)) return res
     const entries = await listXmrOpenOrders(env)
