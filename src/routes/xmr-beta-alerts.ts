@@ -41,6 +41,12 @@ export const XMR_ALERT_LIMITS = {
   providerUnreadableMs: 2 * 3_600_000,
   /** Watch entries older than this alert once ("still open") and are dropped. */
   indexMaxAgeMs: 48 * 3_600_000,
+  /** If that final alert cannot be delivered, the entry is dropped anyway this much later. */
+  undeliveredGraceMs: 24 * 3_600_000,
+  /** Never-paid order: after the deposit window, keep watching this long for a late deposit, then drop silently. */
+  lateDepositGraceMs: 24 * 3_600_000,
+  /** Poll interval during that late-deposit grace. */
+  lateDepositPollMs: 30 * 60_000,
   /** XMR received may differ from the quoted amount by this much (rounding). */
   depositToleranceBps: 10n,
   /** Quote calls to one provider all errored / rate limited for this long ... */
@@ -112,8 +118,9 @@ export async function sendXmrAlert(env: Env, title: string, lines: readonly stri
       console.warn(`[xmr-beta] alert skipped (no alert channel): ${text.slice('[MPP Router] XMR Beta: '.length)}`)
       return false
     }
-    await sendAlert(env, redactForAlert(text))
-    return true
+    // True only when the channel confirmed delivery: callers keep a condition
+    // retryable (no dedupe mark, no index removal) until then.
+    return (await sendAlert(env, redactForAlert(text))) === true
   } catch {
     console.warn('[xmr-beta] alert failed')
     return false
@@ -193,6 +200,24 @@ export async function claimGuardAlert(env: Env, note: XmrGuardNote, now = Date.n
   }
 }
 
+/** Undo a claim whose alert was not delivered. Best effort, never throws. */
+export async function releaseGuardAlert(env: Env, note: XmrGuardNote): Promise<void> {
+  try {
+    if (note.kind === 'hold_record_unreadable' || !note.ids?.orderId) {
+      await env.MPP_STORE.delete(`${UNREADABLE_MARK_PREFIX}${note.kind}:${note.linkId}`)
+      return
+    }
+    const flag = `guard_${note.kind}`
+    await patchAttempt(env, note.linkId, note.ids.orderId, (a) => {
+      if (!a.alerts?.[flag]) return null
+      const { [flag]: _drop, ...rest } = a.alerts
+      return { alerts: rest }
+    })
+  } catch {
+    // The mark stays: at worst this outcome is not re-alerted.
+  }
+}
+
 /** One XMR alert per (order, guard outcome). Never throws. Decisions are not touched. */
 export async function reportXmrGuardNote(env: Env, note: XmrGuardNote): Promise<void> {
   try {
@@ -201,30 +226,33 @@ export async function reportXmrGuardNote(env: Env, note: XmrGuardNote): Promise<
       `Invoice: ${fmtUsdc(note.invoiceAtomic)} USDC, confirmed received by the Rozo order: ${note.receivedAtomic === null ? 'unreadable' : `${fmtUsdc(note.receivedAtomic)} USDC`}`,
     ]
     const ids = note.ids ?? { linkId: note.linkId, rozoPaymentId: note.rozoPaymentId }
+    let delivered = false
     if (note.kind === 'hold_shortfall') {
       const short = note.receivedAtomic === null ? null : note.invoiceAtomic - note.receivedAtomic
-      await sendXmrAlert(env, '🚨 XMR order HELD, not paid: USDC received is short by more than the Rozo cover', [
+      delivered = await sendXmrAlert(env, '🚨 XMR order HELD, not paid: USDC received is short by more than the Rozo cover', [
         ...amounts,
         `Short by ${fmtUsdc(short)} USDC; Rozo covers at most ${Number(note.coverBps) / 100}% of the invoice.`,
         'Nothing was paid. Decide by hand: credit, top up or refund (Coinbase link not paid).',
       ], ids)
     } else if (note.kind === 'hold_record_unreadable') {
-      await sendXmrAlert(env, '⚠️ Settlement HELD: XMR swap record unreadable, cannot tell if this is an XMR order', [
+      delivered = await sendXmrAlert(env, '⚠️ Settlement HELD: XMR swap record unreadable, cannot tell if this is an XMR order', [
         ...amounts,
         'Not paid yet; retried automatically for up to 3 hours. Check the ATOMIC_STORE Durable Object if this repeats.',
       ], ids)
     } else if (note.kind === 'hold_amount_unreadable') {
-      await sendXmrAlert(env, '⚠️ XMR order HELD: amount received by the Rozo order is unreadable', [
+      delivered = await sendXmrAlert(env, '⚠️ XMR order HELD: amount received by the Rozo order is unreadable', [
         ...amounts,
         'Not paid yet; retried automatically for up to 3 hours. Check the Rozo order in Rozo Intents.',
       ], ids)
     } else {
       const covered = note.receivedAtomic === null ? null : note.invoiceAtomic - note.receivedAtomic
-      await sendXmrAlert(env, `ℹ️ Rozo covered an XMR shortfall of ${fmtUsdc(covered)} USDC`, [
+      delivered = await sendXmrAlert(env, `ℹ️ Rozo covered an XMR shortfall of ${fmtUsdc(covered)} USDC`, [
         ...amounts,
         `Within the ${Number(note.coverBps) / 100}% cover: the invoice is being paid in full. No action needed.`,
       ], ids)
     }
+    // Not delivered: release the claim so the next settlement retry alerts again.
+    if (!delivered) await releaseGuardAlert(env, note)
   } catch {
     console.warn('[xmr-beta] guard alert failed')
   }
@@ -344,12 +372,32 @@ export async function recordQuoteHealth(env: Env, obs: QuoteObservation, now = D
         `The condition lasted about ${mins} min (${a.count} failed attempts).`,
       ])
     } else {
-      await sendXmrAlert(env, `⚠️ ${what} for ${mins} min (${a.count} attempts)${a.kind === 'repeat' ? ', still ongoing' : ''}`, [
+      const delivered = await sendXmrAlert(env, `⚠️ ${what} for ${mins} min (${a.count} attempts)${a.kind === 'repeat' ? ', still ongoing' : ''}`, [
         a.series === 'noroute'
           ? 'Users cannot pay with XMR right now. Check provider status, the Kraken reference price and the quote logs (KV xmrb:quote:).'
           : `The ${a.series.slice(4)} quote API looks down or is rate limiting us. Orders fall back to the other provider when it quotes.`,
         `Repeats at most hourly while it lasts; one message on recovery.`,
       ])
+      // First alert not delivered: clear the mark so the next failing round
+      // tries again (a repeat that fails just waits for the next hour).
+      if (!delivered && a.kind === 'alert') await clearQuoteAlertMark(env, a.series, now)
     }
+  }
+}
+
+async function clearQuoteAlertMark(env: Env, series: QuoteSeries, alertedAt: number): Promise<void> {
+  try {
+    await withDeadline(
+      casUpdate<void>(env, QUOTE_HEALTH_KEY, (raw) => {
+        const state = parseHealth(raw)
+        const cur = state[series]
+        if (!cur || cur.alertedAt !== alertedAt) return { op: 'noop', result: undefined }
+        const { alertedAt: _drop, ...rest } = cur
+        return { op: 'set', value: JSON.stringify({ ...state, [series]: rest }), result: undefined }
+      }, QUOTE_HEALTH_INSTANCE),
+      XMR_ALERT_LIMITS.contextReadMs,
+    )
+  } catch {
+    // Mark stays; the hourly repeat still fires while the outage lasts.
   }
 }

@@ -8,12 +8,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const sent: string[] = []
+const failed: string[] = []
+let deliver = true
 vi.mock('../src/utils/alert', async (importOriginal) => {
   const real = await importOriginal<typeof import('../src/utils/alert')>()
   return {
     ...real,
     alertSinkConfigured: () => true,
     sendAlert: vi.fn(async (_env: unknown, content: unknown) => {
+      if (!deliver) {
+        failed.push(String(content))
+        return false
+      }
       sent.push(String(content))
       return true
     }),
@@ -146,6 +152,8 @@ function assertNoSecrets(text: string): void {
 
 beforeEach(() => {
   sent.length = 0
+  failed.length = 0
+  deliver = true
   T0 = Date.parse('2026-12-09T00:00:00Z')
 })
 afterEach(() => vi.restoreAllMocks())
@@ -250,6 +258,25 @@ describe('receipt guard notes (decisions unchanged)', () => {
     expect(severityOf(sent[0])).toBe('info')
   })
 
+  it('an undelivered guard alert releases its claim so the next retry alerts again', async () => {
+    const env = makeEnv()
+    await seed(env, attempt())
+    const d = await xmrReceiptGuardDecision(env, PL, order(null), 50_000_000n)
+    deliver = false
+    await reportXmrGuardNote(env, d.note!)
+    expect(failed).toHaveLength(1)
+    deliver = true
+    await reportXmrGuardNote(env, d.note!)
+    await reportXmrGuardNote(env, d.note!)
+    expect(sent).toHaveLength(1)
+    const unreadable = { kind: 'hold_record_unreadable' as const, linkId: PL, rozoPaymentId: ROZO_ID, ids: null, receivedAtomic: null, invoiceAtomic: 50_000_000n, coverBps: 300n }
+    deliver = false
+    await reportXmrGuardNote(env, unreadable)
+    deliver = true
+    await reportXmrGuardNote(env, unreadable)
+    expect(sent.filter((t) => t.includes('swap record unreadable'))).toHaveLength(1)
+  })
+
   it('record unreadable alert is deduped per link through KV', async () => {
     const env = makeEnv()
     const note = { kind: 'hold_record_unreadable' as const, linkId: PL, rozoPaymentId: ROZO_ID, ids: null, receivedAtomic: null, invoiceAtomic: 50_000_000n, coverBps: 300n }
@@ -346,15 +373,32 @@ describe('open-order watch: index', () => {
     expect(sent).toHaveLength(0)
   })
 
-  it('never paid: provider expired with no deposit after the window closes the watch silently', async () => {
+  it('never paid: after the window it polls slowly for a late deposit, then closes silently', async () => {
     const env = makeEnv()
     await watched(env)
     const d = deps({ view: () => view({ providerState: 'expired', state: 'expired' }) })
+    const windowEnd = T0 + 125 * 60_000
     // Inside the window: kept.
     expect((await sweepXmrOpenOrders(env, T0 + 6 * POLL, d)).removed).toBe(0)
-    // After lockUntil: removed, no alert.
-    expect((await sweepXmrOpenOrders(env, T0 + 130 * 60_000, d)).removed).toBe(1)
+    // After lockUntil: kept, next poll only after the slow interval.
+    expect((await sweepXmrOpenOrders(env, windowEnd + 60_000, d)).removed).toBe(0)
+    expect((await listXmrOpenOrders(env))[0].nextPollAt).toBe(windowEnd + 60_000 + XMR_ALERT_LIMITS.lateDepositPollMs)
+    expect((await sweepXmrOpenOrders(env, windowEnd + 60_000 + POLL, d)).polled).toBe(0)
+    // After the grace: removed, no alert.
+    expect((await sweepXmrOpenOrders(env, windowEnd + XMR_ALERT_LIMITS.lateDepositGraceMs, d)).removed).toBe(1)
     expect(sent).toHaveLength(0)
+  })
+
+  it('a late deposit during the grace still alerts', async () => {
+    const env = makeEnv()
+    await watched(env)
+    let v = view({ providerState: 'expired', state: 'expired' })
+    const d = deps({ view: () => v })
+    const windowEnd = T0 + 125 * 60_000
+    await sweepXmrOpenOrders(env, windowEnd + 60_000, d)
+    v = view({ providerState: 'expired', state: 'review', xmrReceived: '0.150000000000' })
+    await sweepXmrOpenOrders(env, windowEnd + 60_000 + XMR_ALERT_LIMITS.lateDepositPollMs, d)
+    expect(sent.filter((t) => t.includes('arrived after the deposit window'))).toHaveLength(1)
   })
 
   it('hard age cap: one "still open" alert, then the entry is dropped', async () => {
@@ -546,7 +590,7 @@ describe('open-order watch: isolation and bounds', () => {
     await watched(env)
     let reads = 0
     const r = await sweepXmrOpenOrders({ ...env, XMR_BETA_MODE: 'off' } as Env, T0 + POLL, deps({ readSwap: async () => { reads++; return null } }))
-    expect(r).toEqual({ open: 0, polled: 0, alerts: 0, removed: 0, errors: 0 })
+    expect(r).toEqual({ open: 0, polled: 0, alerts: 0, removed: 0, errors: 0, undelivered: 0 })
     expect(reads).toBe(0)
   })
 
@@ -556,6 +600,31 @@ describe('open-order watch: isolation and bounds', () => {
     const r = await sweepXmrOpenOrders(env, T0 + POLL, deps())
     expect(r.removed).toBe(1)
     expect(sent).toHaveLength(0)
+  })
+
+  it('an undelivered final alert is not deduped and the entry is not dropped until delivered', async () => {
+    const env = makeEnv()
+    await watched(env, attempt({ refundAddressProvided: false }))
+    const d = deps({ view: () => view({ providerState: 'failed', state: 'failed', final: true }) })
+    deliver = false
+    const r = await sweepXmrOpenOrders(env, T0 + POLL, d)
+    expect(r.undelivered).toBe(1)
+    expect(r.removed).toBe(0)
+    expect((await listXmrOpenOrders(env))[0].alerted).toEqual({})
+    deliver = true
+    const r2 = await sweepXmrOpenOrders(env, T0 + 2 * POLL, d)
+    expect(r2.removed).toBe(1)
+    expect(sent.filter((t) => t.includes('XMR swap failed'))).toHaveLength(1)
+  })
+
+  it('age cap: an undelivered "still open" alert keeps the entry until the absolute ceiling', async () => {
+    const env = makeEnv()
+    await watched(env)
+    deliver = false
+    const past = T0 + XMR_ALERT_LIMITS.indexMaxAgeMs + 60_000
+    expect((await sweepXmrOpenOrders(env, past, deps())).removed).toBe(0)
+    const ceiling = T0 + XMR_ALERT_LIMITS.indexMaxAgeMs + XMR_ALERT_LIMITS.undeliveredGraceMs + 60_000
+    expect((await sweepXmrOpenOrders(env, ceiling, deps())).removed).toBe(1)
   })
 
   it('the index entry key is the documented prefix', () => {
@@ -647,6 +716,16 @@ describe('quote health', () => {
     expect(quoteObservation([q('wagyu', true, null)], 'ok')).toEqual({ noroute: false, 'err:wagyu': false })
     expect(isProviderOutageError('not_configured')).toBe(false)
     expect(isProviderOutageError('http_503')).toBe(true)
+  })
+
+  it('an undelivered first quote alert is tried again on the next failing round', async () => {
+    const env = makeEnv()
+    deliver = false
+    for (let i = 0; i <= 4; i++) await recordQuoteHealth(env, { 'err:wagyu': true }, T0 + i * 4 * 60_000)
+    expect(failed).toHaveLength(1)
+    deliver = true
+    await recordQuoteHealth(env, { 'err:wagyu': true }, T0 + 20 * 60_000)
+    expect(sent.filter((t) => t.includes('every wagyu quote call errored'))).toHaveLength(1)
   })
 
   it('recordQuoteHealth persists the streak and sends the alert and recovery', async () => {

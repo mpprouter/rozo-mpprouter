@@ -137,6 +137,8 @@ export interface PollVerdict {
   alerts: WatchAlert[]
   /** Drop the entry after the alerts (final). */
   remove: null | 'settled' | 'failed_or_refunded' | 'expired_unpaid'
+  /** Window over, no deposit yet: next poll after lateDepositPollMs. */
+  slowPoll?: boolean
 }
 
 function mins(ms: number): number {
@@ -241,11 +243,15 @@ export function judgeXmrPoll(input: {
     }
   }
 
-  // Row 1: never paid. Window over (the link lock ends then too): close the
-  // watch silently. The attempt itself is not touched.
+  // Row 1: never paid. After the window the watch keeps polling slowly for a
+  // late deposit (Wagyu "expired" is not final), then closes silently. The
+  // attempt itself is not touched.
   if (!observed && !failedOrRefund && (view.state === 'expired' || view.state === 'awaiting_deposit')) {
     const windowEnd = typeof attempt.lockUntil === 'number' ? attempt.lockUntil : attempt.expiresAt ? Date.parse(attempt.expiresAt) : NaN
-    if (Number.isFinite(windowEnd) && now > windowEnd) out.remove = 'expired_unpaid'
+    if (Number.isFinite(windowEnd) && now > windowEnd) {
+      if (now - windowEnd >= XMR_ALERT_LIMITS.lateDepositGraceMs) out.remove = 'expired_unpaid'
+      else out.slowPoll = true
+    }
   }
   return out
 }
@@ -272,6 +278,8 @@ export interface WatchRunResult {
   alerts: number
   removed: number
   errors: number
+  /** Alerts the channel did not confirm (re-sent on a later poll). */
+  undelivered: number
 }
 
 /** Claim the poll: move nextPollAt forward atomically. Returns the claimed entry and its stored value. */
@@ -309,24 +317,37 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
     linkId: entry.linkId,
   }
   const sendAll = async (alerts: WatchAlert[], ids: XmrAlertIds): Promise<Record<string, number>> => {
+    // Only a confirmed delivery marks a condition: an undelivered one is sent
+    // again on the next poll.
     const done: Record<string, number> = {}
     for (const a of alerts) {
-      await sendXmrAlert(env, a.title, a.lines, ids)
-      done[a.cond] = now
-      res.alerts++
+      if (await sendXmrAlert(env, a.title, a.lines, ids)) {
+        done[a.cond] = now
+        res.alerts++
+      } else {
+        res.undelivered++
+      }
     }
     return done
   }
 
-  // Hard age cap: one final alert, then the entry goes (never silently).
-  if (now - entry.activatedAt > XMR_ALERT_LIMITS.indexMaxAgeMs) {
-    if (!entry.alerted.max_age) {
-      await sendXmrAlert(env, `⚠️ XMR order still open after ${Math.round(XMR_ALERT_LIMITS.indexMaxAgeMs / 3_600_000)} h: watch stopped`, [
+  // Hard age cap: one final alert, then the entry goes (never silently). If
+  // that alert cannot be delivered the entry stays for the next poll, up to
+  // the absolute ceiling (bounds the index when the channel is down for days).
+  const age = now - entry.activatedAt
+  if (age > XMR_ALERT_LIMITS.indexMaxAgeMs) {
+    let delivered = Boolean(entry.alerted.max_age)
+    if (!delivered) {
+      delivered = await sendXmrAlert(env, `⚠️ XMR order still open after ${Math.round(XMR_ALERT_LIMITS.indexMaxAgeMs / 3_600_000)} h: watch stopped`, [
         `Conditions already alerted: ${Object.keys(entry.alerted).join(', ') || 'none'}. Check the swap and the Rozo order by hand; this order is no longer watched.`,
       ], baseIds)
-      res.alerts++
+      if (delivered) res.alerts++
+      else res.undelivered++
     }
-    if (await removeEntry(env, entry.orderId, raw)) res.removed++
+    if (delivered || age > XMR_ALERT_LIMITS.indexMaxAgeMs + XMR_ALERT_LIMITS.undeliveredGraceMs) {
+      if (!delivered) console.warn('[xmr-watch] dropping watch past the absolute age ceiling without a delivered alert', entry.orderId)
+      if (await removeEntry(env, entry.orderId, raw)) res.removed++
+    }
     return
   }
 
@@ -369,12 +390,17 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
     }
   }
 
-  const done = await sendAll([...verdict.alerts, ...extra], ids)
-  if (verdict.remove) {
+  const pending = [...verdict.alerts, ...extra]
+  const done = await sendAll(pending, ids)
+  const allDelivered = pending.every((a) => done[a.cond] !== undefined)
+  // A final state is dropped only once its alerts are delivered; otherwise
+  // the entry stays and the next poll re-sends (the age ceiling bounds it).
+  if (verdict.remove && allDelivered) {
     if (await removeEntry(env, entry.orderId, raw)) res.removed++
     return
   }
   const next: XmrOpenEntry = { ...entry, alerted: { ...entry.alerted, ...done } }
+  if (verdict.slowPoll) next.nextPollAt = now + XMR_ALERT_LIMITS.lateDepositPollMs
   for (const [k, v] of Object.entries(verdict.patch)) {
     if (v === undefined) delete (next as unknown as Record<string, unknown>)[k]
     else (next as unknown as Record<string, unknown>)[k] = v
@@ -387,7 +413,7 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
  * Cron entry point (2-minute cron). Never throws. Mode "off": no XMR work.
  */
 export async function sweepXmrOpenOrders(env: Env, now = Date.now(), deps: WatchDeps = defaultWatchDeps): Promise<WatchRunResult> {
-  const res: WatchRunResult = { open: 0, polled: 0, alerts: 0, removed: 0, errors: 0 }
+  const res: WatchRunResult = { open: 0, polled: 0, alerts: 0, removed: 0, errors: 0, undelivered: 0 }
   try {
     if (xmrBetaMode(env) === 'off' || !hasAtomicStore(env)) return res
     const entries = await listXmrOpenOrders(env)
