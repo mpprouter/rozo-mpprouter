@@ -578,14 +578,19 @@ function orderBody(a: XmrAttempt, reused: boolean): Record<string, unknown> {
 }
 
 /**
- * `refundAddressProvided` on the pay and status payloads. When false, the
- * provider's own swap id is included so the page can tell the user that a
- * failed swap is refunded by contacting the provider with that id. (Older
- * attempts without the field always had a refund address.)
+ * On the pay and status payloads (founder 2026-12-09: show the provider swap
+ * ID on every XMR order):
+ *   - `refundAddressProvided` (older attempts without the field always had a
+ *     refund address);
+ *   - `providerSwapId`: the provider's PUBLIC order id (Wagyu orderId or
+ *     ChangeNOW id), present once the provider order exists. Never the Wagyu
+ *     session credential.
  */
 function refundFields(a: XmrAttempt): Record<string, unknown> {
-  const provided = a.refundAddressProvided !== false
-  return provided ? { refundAddressProvided: true } : { refundAddressProvided: false, providerSwapId: a.providerOrderId ?? null }
+  return {
+    refundAddressProvided: a.refundAddressProvided !== false,
+    ...(a.providerOrderId ? { providerSwapId: a.providerOrderId } : {}),
+  }
 }
 
 function inProgress(): Response {

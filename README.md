@@ -230,10 +230,15 @@ Refund address is optional on `/order`. Omitted (absent, null or blank): only
 providers proven to accept a create without one are quoted and used
 (`PROVIDERS_ALLOWING_NO_REFUND_ADDRESS` = Wagyu; ChangeNOW's docs do not
 establish it), so a ChangeNOW quote comes back as `QUOTE_CHANGED` on Wagyu, or
-`NO_ROUTE` when Wagyu is unavailable. No Rozo address is ever substituted. The
-pay and status payloads carry `refundAddressProvided` and, when false,
-`providerSwapId`, so the page can tell the user that a failed swap is
-refunded by contacting the provider with that id. Given: validated as before.
+`NO_ROUTE` when Wagyu is unavailable. No Rozo address is ever substituted.
+Given: validated as before.
+
+The pay (`/order`, created and reused) and `/status` payloads carry
+`refundAddressProvided` and, on every order once the provider order exists,
+`providerSwapId`: the provider's public order id (Wagyu orderId or ChangeNOW
+id; founder 2026-12-09), never the Wagyu session credential. The page shows
+it so the user can contact the provider with it (for example about a refund
+when no refund address was given).
 
 Mode switch `XMR_BETA_MODE` in `ROUTER_CONFIG_JSON` (missing or unknown =
 `off`):
