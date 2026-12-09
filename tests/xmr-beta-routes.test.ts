@@ -573,7 +573,7 @@ describe('quote', () => {
     expect(r.body.referencePrice).toBe('340.00')
     expect(r.body.feeLabel).toBe('estimated_provider_fee')
     expect(r.body.providersSupported).toEqual(['wagyu', 'changenow'])
-    expect(Date.parse(r.body.validUntil) - Date.parse(r.body.quotedAt)).toBe(60_000)
+    expect(Date.parse(r.body.validUntil) - Date.parse(r.body.quotedAt)).toBe(180_000)
   })
 
   it('auto-routes to the highest eligible estimate (Wagyu Base here)', async () => {
@@ -1476,6 +1476,7 @@ describe('link-first quote (founder change request 2026-12-09)', () => {
     const legacy = await quote({ amountUsd: '50.00' })
     expect(legacy.status).toBe(200)
     expect(legacy.body.creditsUsd).toBeUndefined()
+    expect(legacy.body.merchantName).toBeUndefined()
   })
 
   it('link errors reuse the existing codes; limits unchanged', async () => {
@@ -1496,6 +1497,18 @@ describe('link-first quote (founder change request 2026-12-09)', () => {
     w.linkAmount = '1165.05'
     expect((await quote({ paymentLink: LINK })).body.code).toBe('AMOUNT_TOO_LARGE')
     expect((await quote({ paymentLink: 'https://crypto.stripe.com/pay/abc' })).body.code).toBe('LINK_NOT_SUPPORTED')
+  })
+
+  it('link quote, order and status carry the merchant name and the invoice amount (founder 2026-12-09)', async () => {
+    w.linkAmount = '36.75'
+    const q = await quote({ paymentLink: LINK })
+    expect(q.status).toBe(200)
+    expect(q.body).toMatchObject({ merchantName: 'OpenRouter, Inc', invoiceAmountUsd: '36.75', creditsUsd: '36.75' })
+    const o = await order({ paymentLink: LINK, refundAddress: REFUND, quoteId: q.body.quoteId, acceptedXmrAmount: q.body.xmrAmount, acceptedProvider: q.body.provider })
+    expect(o.status).toBe(200)
+    expect(o.body).toMatchObject({ merchantName: 'OpenRouter, Inc', invoiceAmountUsd: '36.75' })
+    const s = await status(o.body.orderId as string)
+    expect(s.body).toMatchObject({ merchantName: 'OpenRouter, Inc', invoiceAmountUsd: '36.75' })
   })
 
   it('reports an active swap (XMR_SWAP_ACTIVE with its orderId) and a swap being created (ORDER_IN_PROGRESS), read-only', async () => {

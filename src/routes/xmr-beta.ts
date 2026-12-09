@@ -509,7 +509,11 @@ export async function handleXmrBetaQuote(request: Request, env: Env): Promise<Re
     if (busy) return busy
     const q = await computeQuote(env, creditsCents, merchant, linkId, { budgetTaken: true })
     if (!q.ok) return q.res
-    return json(200, { ...quoteBody(q.quote), creditsUsd: centsToUsd(q.quote.creditsCents) })
+    return json(200, {
+      ...quoteBody(q.quote),
+      creditsUsd: centsToUsd(q.quote.creditsCents),
+      ...invoiceFields(merchant, q.quote.creditsCents),
+    })
   }
   creditsCents = parseUsdAmountCents(body.amountUsd)
   if (creditsCents === null) return fail(400, 'INVALID_INPUT', 'Enter an amount in USD, for example "50.00", or paste the payment link.')
@@ -574,6 +578,7 @@ function orderBody(a: XmrAttempt, reused: boolean): Record<string, unknown> {
     providerFeeBps: XMR_PROVIDER_FEE_BPS,
     expiresAt: a.expiresAt ?? null,
     ...refundFields(a),
+    ...invoiceFields(a.merchant, a.creditsCents),
   }
 }
 
@@ -586,6 +591,17 @@ function orderBody(a: XmrAttempt, reused: boolean): Record<string, unknown> {
  *     ChangeNOW id), present once the provider order exists. Never the Wagyu
  *     session credential.
  */
+/**
+ * Who the user is paying and the invoice amount (the Coinbase link amount),
+ * so the page can say "Pay OpenRouter via ROZO" (founder 2026-12-09).
+ */
+function invoiceFields(merchant: string, creditsCents: bigint | string): Record<string, unknown> {
+  return {
+    ...(merchant ? { merchantName: merchant } : {}),
+    invoiceAmountUsd: centsToUsd(BigInt(creditsCents)),
+  }
+}
+
 function refundFields(a: XmrAttempt): Record<string, unknown> {
   return {
     refundAddressProvided: a.refundAddressProvided !== false,
@@ -1137,6 +1153,7 @@ export async function handleXmrBetaStatus(request: Request, env: Env): Promise<R
     expiresAt: a.expiresAt ?? null,
     estimatedUsdc: formatUsdcDown2(BigInt(a.estimatedAtomic)),
     ...refundFields(a),
+    ...invoiceFields(a.merchant, a.creditsCents),
   }
   if (a.state === 'creating' || a.state === 'create_unknown' || a.state === 'failed' || a.state === 'mismatch') {
     const creating = a.state === 'creating'
