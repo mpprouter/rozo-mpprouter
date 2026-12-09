@@ -305,10 +305,14 @@ export function stepQuoteHealth(state: QuoteHealthState, obs: QuoteObservation, 
   return { next, actions }
 }
 
-/** Provider-side error (outage, rate limit, unreadable), not a business refusal such as below-minimum. */
+/**
+ * Provider-side error (outage, rate limit, unreadable answer). Not counted: a
+ * business refusal (below minimum, pair inactive) and `not_configured` (a
+ * provider deliberately left without a key is not an outage).
+ */
 export function isProviderOutageError(error: string | null): boolean {
   if (!error) return false
-  return /^(network_|exception_|unexpected_quote_shape$|not_configured$)/.test(error) || /^http_(5\d\d|429|408)(_|$)/.test(error)
+  return /^(network_|exception_|unexpected_quote_shape$)/.test(error) || /^http_(5\d\d|429|408)(_|$)/.test(error)
 }
 
 /**

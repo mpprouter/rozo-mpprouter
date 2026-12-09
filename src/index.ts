@@ -131,6 +131,7 @@ import {
   handleTronTonAlphaOption,
 } from './routes/tron-ton-alpha'
 import {
+  XMR_BETA_ADMIN_OPEN_PATH,
   XMR_BETA_ORDER_PATH,
   XMR_BETA_QUOTE_PATH,
   XMR_BETA_STATUS_PATH,
@@ -138,6 +139,7 @@ import {
   handleXmrBetaQuote,
   handleXmrBetaStatus,
 } from './routes/xmr-beta'
+import { handleXmrBetaAdminOpen, sweepXmrOpenOrders } from './routes/xmr-beta-watch'
 import {
   handleUpiResolve,
   handleUpiVerifiedPayIn,
@@ -156,7 +158,7 @@ import { configuredFunderWallets } from './funder-address'
 import { alertSinkConfigured, sendAlert } from './utils/alert'
 import { redactForAlert } from './utils/alert-redaction'
 import { handleChatCompletions, handleModels } from './routes/chat-completions'
-import { handleUsageActivity, handleUsageLogs } from './routes/usage-dashboard'
+import { handleUsageActivity, handleUsageLogs, usageReadAuthorized } from './routes/usage-dashboard'
 import { handleMeLedger, handleMeSessions, handleMeUsage } from './routes/me'
 import { handleUsageDashboard } from './routes/usage-dashboard-ui'
 import { vanityHostRedirect } from './utils/brand'
@@ -890,6 +892,10 @@ export default {
     // for up to 3 hours, then alert. Own queue and own per-run limit; no-op
     // (one DO scan) when the queue is empty. Never calls pay-invoice itself.
     ctx.waitUntil(sweepCeloRetries(env))
+    // XMR Beta open-order watch (xmr-beta-watch.ts): alerting only. Polls at
+    // most 5 open orders per tick, each at most every 10 minutes, read-only at
+    // the provider; never throws. No-op in XMR_BETA_MODE "off".
+    ctx.waitUntil(sweepXmrOpenOrders(env))
     // One-time backfill of the pay-URL → session index for records created
     // before the index existed (bounded per run; no-op once caught up).
     ctx.waitUntil(sweepStripeSessionIndex(env))
@@ -1463,9 +1469,11 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
       // XMR Beta (third-party XMR swap into the link's ordinary Rozo order).
       // quote and order are off unless XMR_BETA_MODE is "on"; status
       // always answers for orders already created.
-      if (url.pathname === XMR_BETA_QUOTE_PATH) return handleXmrBetaQuote(request, env)
-      if (url.pathname === XMR_BETA_ORDER_PATH) return handleXmrBetaOrder(request, env)
+      if (url.pathname === XMR_BETA_QUOTE_PATH) return handleXmrBetaQuote(request, env, ctx)
+      if (url.pathname === XMR_BETA_ORDER_PATH) return handleXmrBetaOrder(request, env, ctx)
       if (url.pathname === XMR_BETA_STATUS_PATH) return handleXmrBetaStatus(request, env)
+      // Read-only list of watched XMR orders (ids and ages only), USAGE_READ_TOKEN.
+      if (url.pathname === XMR_BETA_ADMIN_OPEN_PATH) return handleXmrBetaAdminOpen(request, env, usageReadAuthorized)
 
       // Public create-invoice endpoint — quotes a Coinbase Payment Link,
       // applies the router's discount (max $5 off, capped at ~4.76%), and

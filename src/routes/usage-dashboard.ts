@@ -15,6 +15,11 @@ function timingSafeEqualString(a: string, b: string): boolean {
   return diff === 0
 }
 
+/** The read-only operator credential (USAGE_READ_TOKEN), also used by the XMR Beta admin list. */
+export function usageReadAuthorized(request: Request, env: Env): boolean {
+  return authorized(request, env)
+}
+
 function authorized(request: Request, env: Env): boolean {
   const value = request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') ?? ''
   return !!env.USAGE_READ_TOKEN && !!value && timingSafeEqualString(value, env.USAGE_READ_TOKEN)
