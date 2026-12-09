@@ -177,7 +177,10 @@ export function judgeXmrPoll(input: {
   }
   if (entry.unreadableSince !== undefined) out.patch.unreadableSince = undefined
 
-  const observed = DEPOSIT_STATES.has(view.state) || (view.xmrReceived !== null && view.state !== 'awaiting_deposit')
+  // A reported amount of zero is "no deposit" (Wagyu reports '0' on expired
+  // orders nobody paid); an unreadable amount counts as not reported.
+  const receivedPositive = view.xmrReceived !== null && (parseXmrAtomic(view.xmrReceived) ?? 0n) > 0n
+  const observed = DEPOSIT_STATES.has(view.state) || (receivedPositive && view.state !== 'awaiting_deposit')
   const depositSeenAt = entry.depositSeenAt ?? (observed ? now : undefined)
   if (depositSeenAt !== undefined && entry.depositSeenAt === undefined) out.patch.depositSeenAt = depositSeenAt
   const ps = view.providerState
@@ -203,14 +206,14 @@ export function judgeXmrPoll(input: {
   // Rows 2, 3: deposit after the window, or a different amount than quoted.
   // Wagyu reports a late deposit as expired + observed (normalized to
   // "review"), sometimes before the amount is readable.
-  if (ps === 'expired' && (view.xmrReceived !== null || view.state === 'review')) {
+  if (ps === 'expired' && (receivedPositive || view.state === 'review')) {
     add('late_deposit', `⚠️ XMR deposit arrived after the deposit window (${attempt.provider} status expired)`, [
       `XMR received: ${view.xmrReceived ?? 'observed, amount not reported yet'}; quoted: ${fmtXmrAtomic(attempt.xmrAtomic)}. The provider holds it; nothing swaps on its own.`,
       'Contact the provider with the swap ID: refund to the customer, or swap by hand to this order (check the Rozo order is still payable first).',
     ])
   }
   if (observed) {
-    const got = view.xmrReceived !== null ? parseXmrAtomic(view.xmrReceived) : null
+    const got = receivedPositive ? parseXmrAtomic(view.xmrReceived) : null
     const quoted = BigInt(attempt.xmrAtomic)
     const off = got !== null && quoted > 0n && abs(got - quoted) * 10_000n > quoted * XMR_ALERT_LIMITS.depositToleranceBps
     if (off || view.state === 'underpaid') {

@@ -549,6 +549,15 @@ describe('open-order watch: conditions', () => {
     expect(v.remove).toBeNull()
   })
 
+  it('a reported amount of zero on an expired order is no deposit: no alert, silent cleanup after the grace', () => {
+    const entry = { v: 1 as const, orderId: 'xmr_aaaaaaaaaaaaaaaaaaaaaaaa', linkId: PL, provider: 'wagyu' as const, providerOrderId: 'wg_order_123', rozoPaymentId: ROZO_ID, chainId: 8453 as const, activatedAt: T0, nextPollAt: T0, alerted: {} }
+    const zero = view({ providerState: 'expired', state: 'expired', xmrReceived: '0.0' })
+    const v = judgeXmrPoll({ entry, attempt: attempt(), view: zero, fulfillment: null, now: T0 + 125 * 60_000 + XMR_ALERT_LIMITS.lateDepositGraceMs })
+    expect(v.alerts).toEqual([])
+    expect(v.remove).toBe('expired_unpaid')
+    expect(v.patch.depositSeenAt).toBeUndefined()
+  })
+
   it('row 2: a late deposit observed before its amount is readable still alerts', () => {
     const entry = { v: 1 as const, orderId: 'xmr_aaaaaaaaaaaaaaaaaaaaaaaa', linkId: PL, provider: 'wagyu' as const, providerOrderId: 'wg_order_123', rozoPaymentId: ROZO_ID, chainId: 8453 as const, activatedAt: T0, nextPollAt: T0, alerted: {} }
     const v = judgeXmrPoll({ entry, attempt: attempt(), view: view({ providerState: 'expired', state: 'review', xmrReceived: null }), fulfillment: null, now: T0 + 3 * 3_600_000 })
