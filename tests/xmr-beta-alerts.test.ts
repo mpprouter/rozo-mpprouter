@@ -6,12 +6,15 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type * as alertModule from '../src/utils/alert'
 
 const sent: string[] = []
 const failed: string[] = []
 let deliver = true
 vi.mock('../src/utils/alert', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../src/utils/alert')>()
+  // `typeof import(...)` as a type argument trips the Semgrep CE TypeScript
+  // parser; a type-only namespace import is equivalent.
+  const real = await importOriginal<typeof alertModule>()
   return {
     ...real,
     alertSinkConfigured: () => true,
