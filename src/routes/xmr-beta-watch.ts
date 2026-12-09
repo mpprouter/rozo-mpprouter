@@ -188,18 +188,22 @@ export function judgeXmrPoll(input: {
   if (failedOrRefund) {
     const what = view.state === 'refunded' || ps === 'refunded' ? 'refunded' : view.state === 'refunding' ? 'being refunded' : 'failed'
     add('failed', `🚨 XMR swap ${what} at ${attempt.provider} (provider status ${ps})`, [
-      `XMR received by the provider: ${view.xmrReceived ?? 'none reported'}. No USDC will arrive for this order.`,
+      `XMR received by the provider: ${view.xmrReceived ?? 'none reported'}. No USDC is expected for this order unless the provider recovers it.`,
       refundOnFile
         ? 'A refund address was given at order time, so the provider refunds to it. Confirm the refund, then tell the customer.'
         : 'NO refund address on file: manual follow-up with the provider is needed (contact them with the swap ID).',
     ])
-    if (ps === 'failed' || ps === 'refunded' || view.state === 'refunded') out.remove = 'failed_or_refunded'
+    // Only a final provider state ends the watch: a non-final "failed" (Wagyu
+    // can still recover or refund) keeps being scanned up to the age cap.
+    if (view.final && view.state !== 'usdc_sent') out.remove = 'failed_or_refunded'
   }
 
   // Rows 2, 3: deposit after the window, or a different amount than quoted.
-  if (ps === 'expired' && view.xmrReceived !== null) {
+  // Wagyu reports a late deposit as expired + observed (normalized to
+  // "review"), sometimes before the amount is readable.
+  if (ps === 'expired' && (view.xmrReceived !== null || view.state === 'review')) {
     add('late_deposit', `⚠️ XMR deposit arrived after the deposit window (${attempt.provider} status expired)`, [
-      `XMR received: ${view.xmrReceived}; quoted: ${fmtXmrAtomic(attempt.xmrAtomic)}. The provider holds it; nothing swaps on its own.`,
+      `XMR received: ${view.xmrReceived ?? 'observed, amount not reported yet'}; quoted: ${fmtXmrAtomic(attempt.xmrAtomic)}. The provider holds it; nothing swaps on its own.`,
       'Contact the provider with the swap ID: refund to the customer, or swap by hand to this order (check the Rozo order is still payable first).',
     ])
   }

@@ -535,9 +535,24 @@ describe('open-order watch: conditions', () => {
 
   it('judgeXmrPoll does not repeat an already alerted condition', () => {
     const entry = { v: 1 as const, orderId: 'xmr_aaaaaaaaaaaaaaaaaaaaaaaa', linkId: PL, provider: 'wagyu' as const, providerOrderId: 'wg_order_123', rozoPaymentId: ROZO_ID, chainId: 8453 as const, activatedAt: T0, nextPollAt: T0, alerted: { failed: T0 } }
-    const v = judgeXmrPoll({ entry, attempt: attempt(), view: view({ providerState: 'failed', state: 'failed' }), fulfillment: null, now: T0 + POLL })
+    const v = judgeXmrPoll({ entry, attempt: attempt(), view: view({ providerState: 'failed', state: 'failed', final: true }), fulfillment: null, now: T0 + POLL })
     expect(v.alerts).toHaveLength(0)
     expect(v.remove).toBe('failed_or_refunded')
+  })
+
+  it('a non-final provider "failed" alerts but keeps the watch', () => {
+    const entry = { v: 1 as const, orderId: 'xmr_aaaaaaaaaaaaaaaaaaaaaaaa', linkId: PL, provider: 'wagyu' as const, providerOrderId: 'wg_order_123', rozoPaymentId: ROZO_ID, chainId: 8453 as const, activatedAt: T0, nextPollAt: T0, alerted: {} }
+    const v = judgeXmrPoll({ entry, attempt: attempt(), view: view({ providerState: 'failed', state: 'review', final: false, xmrReceived: '0.150000000000' }), fulfillment: null, now: T0 + POLL })
+    expect(v.alerts.map((a) => a.cond)).toContain('failed')
+    expect(v.remove).toBeNull()
+  })
+
+  it('row 2: a late deposit observed before its amount is readable still alerts', () => {
+    const entry = { v: 1 as const, orderId: 'xmr_aaaaaaaaaaaaaaaaaaaaaaaa', linkId: PL, provider: 'wagyu' as const, providerOrderId: 'wg_order_123', rozoPaymentId: ROZO_ID, chainId: 8453 as const, activatedAt: T0, nextPollAt: T0, alerted: {} }
+    const v = judgeXmrPoll({ entry, attempt: attempt(), view: view({ providerState: 'expired', state: 'review', xmrReceived: null }), fulfillment: null, now: T0 + 3 * 3_600_000 })
+    expect(v.alerts.map((a) => a.cond)).toEqual(['late_deposit'])
+    expect(v.alerts[0].lines[0]).toContain('observed, amount not reported yet')
+    expect(v.remove).toBeNull()
   })
 })
 
