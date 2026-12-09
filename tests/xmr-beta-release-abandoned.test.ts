@@ -129,12 +129,12 @@ async function dayTotal(env: Env): Promise<{ day: string | null; total: bigint; 
 }
 
 /** Reserve like the order route does, seed the attempt and the watch entry. */
-async function openOrder(env: Env, a = attempt(), reserved: string | null = DAY): Promise<void> {
+async function openOrder(env: Env, a = attempt(), reserved: string | null = DAY, providerExp: string | null = new Date(T0 + 55 * M).toISOString()): Promise<void> {
   at(T0)
   const r = await takeBudgets(env, [], { id: a.orderId, cents: BigInt(a.grossCents), capCents: CAP })
   expect(r.ok).toBe(true)
   await updateLinkRecord(env, PL, (rec) => ({ next: { ...rec, attempts: [...rec.attempts, a] }, result: null }))
-  await addXmrOpenOrder(env, a, PL, T0, reserved)
+  await addXmrOpenOrder(env, a, PL, T0, reserved, providerExp)
 }
 
 beforeEach(() => {
@@ -147,10 +147,45 @@ afterEach(() => {
 })
 
 describe('abandoned-order release', () => {
-  it('abandonAfter is the latest of the lock, the deposit window and Rozo expiry plus 60 min', () => {
+  it('abandonAfter is the latest of the lock, Rozo expiry plus 60 min and (when asked) the provider deadline', () => {
     expect(abandonAfter(attempt())).toBe(T0 + 125 * M)
     expect(abandonAfter(attempt({ rozoExpiresAt: new Date(T0 + 90 * M).toISOString() }))).toBe(T0 + 150 * M)
     expect(abandonAfter(attempt({ lockUntil: undefined }))).toBeNull()
+    expect(abandonAfter(attempt(), T0 + 200 * M)).toBe(T0 + 200 * M)
+    expect(abandonAfter(attempt(), null)).toBeNull()
+  })
+
+  it('provider unreadable with no recorded provider deadline: never released', async () => {
+    const env = makeEnv()
+    await openOrder(env, attempt(), DAY, null)
+    expect((await sweepXmrOpenOrders(env, at(T0 + 10 * 3_600_000), deps(() => null))).released).toBe(0)
+    expect((await dayTotal(env)).total).toBe(CENTS)
+  })
+
+  it('provider still "awaiting" before its own longer deadline: not released', async () => {
+    const env = makeEnv()
+    await openOrder(env, attempt(), DAY, new Date(T0 + 6 * 3_600_000).toISOString())
+    expect((await sweepXmrOpenOrders(env, at(T0 + 3 * 3_600_000), deps(() => view()))).released).toBe(0)
+    expect((await sweepXmrOpenOrders(env, at(T0 + 6 * 3_600_000 + M), deps(() => view()))).released).toBe(1)
+  })
+
+  it('money seen once is latched: a later empty router read does not allow a release', async () => {
+    const env = makeEnv()
+    await openOrder(env)
+    let status: string | null = 'manual_review'
+    await sweepXmrOpenOrders(env, at(T0 + 20 * M), deps(() => view(), () => status))
+    status = null
+    expect((await sweepXmrOpenOrders(env, at(T0 + 130 * M), deps(() => EXPIRED, () => status))).released).toBe(0)
+    expect((await dayTotal(env)).total).toBe(CENTS)
+  })
+
+  it('a stale poller cannot release after another poller saw money (keep mark in the budget record)', async () => {
+    const env = makeEnv()
+    await openOrder(env)
+    at(T0 + 130 * M)
+    expect(await rebookDailyReservation(env, DAY, ORDER, CENTS)).toBe('present')
+    expect(await releaseAbandonedReservation(env, DAY, ORDER)).toBe('kept')
+    expect((await dayTotal(env)).total).toBe(CENTS)
   })
 
   it('releases once when the provider reports expired with no deposit after every window', async () => {

@@ -1074,7 +1074,7 @@ export async function handleXmrBetaOrder(request: Request, env: Env, ctx?: { wai
   await background(
     // reservedDay lets the watch release the daily-cap reservation if the
     // order is abandoned (and only against the day it was booked on).
-    addXmrOpenOrder(env, active, link.linkId, Date.now(), reservedDay).catch(() =>
+    addXmrOpenOrder(env, active, link.linkId, Date.now(), reservedDay, outcome.swap.expiresAt).catch(() =>
       alertOps(env, 'order NOT added to the open-order watch (store error): failed or stuck swaps for it will not alert. Watch it by hand.', ids(active.providerOrderId ?? null)),
     ),
     waitUntil,

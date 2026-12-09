@@ -576,6 +576,8 @@ interface DailyState {
   res: Record<string, string>
   alerted80?: boolean
   alertedFull?: boolean
+  /** Orders seen with money: their reservation may never be released (abandoned-order release). */
+  keep?: Record<string, 1>
 }
 interface BudgetState {
   w: Record<string, number[]>
@@ -732,8 +734,14 @@ export async function rebookDailyReservation(env: Env, day: string, id: string, 
     const state = parseBudgetState(current)
     if (utcDay(Date.now()) !== day) return { op: 'noop', result: 'day_over' }
     const d: DailyState = state.d && state.d.day === day ? state.d : { day, res: {} }
-    if (id in d.res) return { op: 'noop', result: 'present' }
-    return { op: 'set', value: JSON.stringify({ ...state, d: { ...d, res: { ...d.res, [id]: cents.toString() } } }), result: 'rebooked' }
+    // Either way the order is marked "keep": a release decided earlier on a
+    // stale no-money view (a slow poller) is refused in the same record.
+    const keep = { ...(d.keep ?? {}), [id]: 1 as const }
+    if (id in d.res) {
+      if (d.keep?.[id]) return { op: 'noop', result: 'present' }
+      return { op: 'set', value: JSON.stringify({ ...state, d: { ...d, keep } }), result: 'present' }
+    }
+    return { op: 'set', value: JSON.stringify({ ...state, d: { ...d, keep, res: { ...d.res, [id]: cents.toString() } } }), result: 'rebooked' }
   }, BUDGET_INSTANCE)
 }
 
@@ -743,10 +751,11 @@ export async function rebookDailyReservation(env: Env, day: string, id: string, 
  * watch can record it. 'day_over' when the booking day already ended (nothing
  * to give back), 'absent' when already released.
  */
-export async function releaseAbandonedReservation(env: Env, day: string, id: string): Promise<'released' | 'day_over' | 'absent'> {
-  return casUpdate<'released' | 'day_over' | 'absent'>(env, BUDGET_KEY, (current) => {
+export async function releaseAbandonedReservation(env: Env, day: string, id: string): Promise<'released' | 'day_over' | 'absent' | 'kept'> {
+  return casUpdate<'released' | 'day_over' | 'absent' | 'kept'>(env, BUDGET_KEY, (current) => {
     const state = parseBudgetState(current)
     if (utcDay(Date.now()) !== day) return { op: 'noop', result: 'day_over' }
+    if (state.d && state.d.day === day && state.d.keep?.[id]) return { op: 'noop', result: 'kept' }
     if (!state.d || state.d.day !== day || !(id in state.d.res)) return { op: 'noop', result: 'absent' }
     const res = { ...state.d.res }
     delete res[id]
