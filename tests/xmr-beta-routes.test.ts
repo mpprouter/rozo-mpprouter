@@ -18,7 +18,7 @@ import {
   resetXmrStatusCache,
   resetXmrCorruptAlertThrottle,
 } from '../src/routes/xmr-beta'
-import { resetXmrProviderCaches } from '../src/routes/xmr-beta-providers'
+import { createSwap, resetXmrProviderCaches } from '../src/routes/xmr-beta-providers'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { handleTronTonAlphaOption } from '../src/routes/tron-ton-alpha'
 import {
@@ -73,6 +73,8 @@ interface World {
   alphaAllocations: any[]
   alphaBodyBreaks: boolean
   forceLookupMiss: boolean
+  linkLookups: number
+  linkState: 'ok' | 'paid' | 'expired' | 'missing'
 }
 
 interface Gate { p: Promise<void>; open: () => void; reached: Promise<void>; hit: () => void }
@@ -116,6 +118,8 @@ function resetWorld(): void {
     alphaAllocations: [],
     alphaBodyBreaks: false,
     forceLookupMiss: false,
+    linkLookups: 0,
+    linkState: 'ok',
   }
   kvHold = null
 }
@@ -137,6 +141,10 @@ function installFetch(): void {
 
     w.providerCalls += /wagyu|changenow|kraken/.test(url) ? 1 : 0
     if (url.includes('agentapi.rozo.ai/quote-invoice')) {
+      w.linkLookups += 1
+      if (w.linkState === 'paid') return new Response('payment session is not payable: PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED', { status: 409 })
+      if (w.linkState === 'expired') return new Response('payment link expired', { status: 410 })
+      if (w.linkState === 'missing') return new Response('not found', { status: 404 })
       const id = /pl_[A-Za-z0-9]+/.exec(String(body?.url ?? body?.payment_id ?? ''))?.[0] ?? PL
       return jsonRes({ invoice: { amount: w.linkAmount }, merchant: 'OpenRouter, Inc', linkId: id })
     }
@@ -387,7 +395,8 @@ async function signedReceipt(amount: string): Promise<string> {
 
 async function quotedOrder(extra: Record<string, unknown> = {}, e: Env = env) {
   const qq = await quote({ url: LINK }, e)
-  expect(qq.status).toBe(200)
+  // A link quote now reports XMR_SWAP_ACTIVE / ORDER_IN_PROGRESS itself.
+  if (qq.status !== 200) return qq
   return order({
     url: LINK,
     refundAddress: REFUND,
@@ -1092,6 +1101,7 @@ describe('holder fencing (round-2 review)', () => {
     const PL2 = 'https://payments.coinbase.com/payment-links/pl_xmrFence02'
     const quoteOrder = async (url: string) => {
       const qq = await quote({ url })
+      if (qq.status !== 200) return qq // quote-time link state (ORDER_IN_PROGRESS)
       return order({ url, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
     }
     const tainted = await acquireCheckoutLease(env, PL)
@@ -1451,5 +1461,143 @@ describe('daily XMR cap (founder 2026-12-09: 3,000 USD per UTC day during the Be
     expect((await quote({ amountUsd: '50.00' }, off)).status).toBe(503)
     expect((await order({ url: LINK, refundAddress: REFUND }, off)).status).toBe(503)
     expect(store.calls).toHaveLength(0)
+  })
+})
+
+describe('link-first quote (founder change request 2026-12-09)', () => {
+  it('{ paymentLink } derives the credits from the link (authoritative) and adds creditsUsd', async () => {
+    w.linkAmount = '75.00'
+    const r = await quote({ paymentLink: LINK, amountUsd: '10.00' })
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ ok: true, creditsUsd: '75.00', credits: '75.00', grossUsd: '77.25', requiredUsdc: '75.75', provider: 'wagyu', tokenSymbol: 'USDC' })
+    expect(r.body.estimatedUsdc).toMatch(/^\d+\.\d{2}$/) // still in the API
+    expect(r.body.xmrAmount).toMatch(/^\d+\.\d{8}$/)
+    // amountUsd alone still works for the deployed page; no creditsUsd there.
+    const legacy = await quote({ amountUsd: '50.00' })
+    expect(legacy.status).toBe(200)
+    expect(legacy.body.creditsUsd).toBeUndefined()
+  })
+
+  it('link errors reuse the existing codes; limits unchanged', async () => {
+    const cases: Array<[World['linkState'], number, string]> = [['paid', 409, 'PAYMENT_ALREADY_PAID'], ['expired', 410, 'INVALID_LINK'], ['missing', 400, 'INVALID_LINK']]
+    for (const [state, statusCode, code] of cases) {
+      w.linkState = state
+      const r = await quote({ paymentLink: LINK })
+      expect([r.status, r.body.code], state).toEqual([statusCode, code])
+    }
+    w.linkState = 'ok'
+    w.linkLifeMs = 60 * 60_000
+    expect((await quote({ paymentLink: LINK })).body.code).toBe('LINK_EXPIRING')
+    w.linkLifeMs = 24 * 3600_000
+    w.linkAmount = '50.005' // not whole cents
+    expect((await quote({ paymentLink: LINK })).body.code).toBe('LINK_NOT_SUPPORTED')
+    w.linkAmount = '29.99'
+    expect((await quote({ paymentLink: LINK })).body).toMatchObject({ code: 'AMOUNT_TOO_SMALL', minUsd: '30.00' })
+    w.linkAmount = '1165.05'
+    expect((await quote({ paymentLink: LINK })).body.code).toBe('AMOUNT_TOO_LARGE')
+    expect((await quote({ paymentLink: 'https://crypto.stripe.com/pay/abc' })).body.code).toBe('LINK_NOT_SUPPORTED')
+  })
+
+  it('reports an active swap (XMR_SWAP_ACTIVE with its orderId) and a swap being created (ORDER_IN_PROGRESS), read-only', async () => {
+    w.holdWagyuCreate = makeGate()
+    const slow = quotedOrder()
+    await w.holdWagyuCreate.reached
+    const recBefore = JSON.stringify(await readLinkRecord(env, PL))
+    const creating = await quote({ paymentLink: LINK })
+    expect([creating.status, creating.body.code]).toEqual([409, 'ORDER_IN_PROGRESS'])
+    expect(JSON.stringify(await readLinkRecord(env, PL))).toBe(recBefore) // no lease, no claim written
+    w.holdWagyuCreate.open()
+    const o = await slow
+    expect(o.status).toBe(200)
+    const intents = w.intentsCreates.length
+    const active = await quote({ paymentLink: LINK })
+    expect([active.status, active.body.code]).toEqual([409, 'XMR_SWAP_ACTIVE'])
+    // No order detail leaks through the quote.
+    expect(Object.keys(active.body).sort()).toEqual(['code', 'message', 'ok'])
+    expect(JSON.stringify(active.body)).not.toContain(o.body.orderId)
+    expect(JSON.stringify(active.body)).not.toContain(DEPOSIT)
+    // Resuming stays on /order: the same order comes back as reused.
+    const resumed = await order({ paymentLink: LINK, refundAddress: REFUND })
+    expect([resumed.status, resumed.body.reused, resumed.body.orderId]).toEqual([200, true, o.body.orderId])
+    expect(w.intentsCreates.length).toBe(intents)
+    expect(w.wagyuCreates).toHaveLength(1)
+  })
+
+  it('a link lookup is counted in the quote budget: the 21st link quote in a minute never reaches the link lookup', async () => {
+    for (let i = 0; i < 20; i++) expect((await quote({ paymentLink: LINK })).status).toBe(200)
+    const lookups = w.linkLookups
+    const r = await quote({ paymentLink: LINK })
+    expect([r.status, r.body.code]).toEqual([429, 'RATE_LIMITED'])
+    expect(w.linkLookups).toBe(lookups)
+  })
+
+  it('/order accepts paymentLink too (same semantics)', async () => {
+    const qq = await quote({ paymentLink: LINK })
+    const o = await order({ paymentLink: LINK, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
+    expect(o.status).toBe(200)
+    expect(o.body.estimatedUsdc).toMatch(/^\d+\.\d{2}$/)
+  })
+})
+
+describe('optional refund address', () => {
+  const orderNoRefund = async (extra: Record<string, unknown> = {}) => {
+    const qq = await quote({ paymentLink: LINK })
+    if (qq.status !== 200) return qq
+    return order({ paymentLink: LINK, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider, ...extra })
+  }
+
+  it('omitted: routed to Wagyu (verified to accept it), no refundAddress sent, flag + provider swap id returned', async () => {
+    for (const omitted of [{}, { refundAddress: null }, { refundAddress: '   ' }]) {
+      resetWorld()
+      env = makeEnv()
+      const o = await orderNoRefund(omitted)
+      expect(o.status, JSON.stringify(o.body)).toBe(200)
+      expect(o.body).toMatchObject({ provider: 'wagyu', refundAddressProvided: false, providerSwapId: 'wg_1' })
+      expect('refundAddress' in w.wagyuCreates[0]).toBe(false) // never a substitute address
+      const s = await status(o.body.orderId)
+      expect(s.body).toMatchObject({ refundAddressProvided: false, providerSwapId: 'wg_1' })
+    }
+  })
+
+  it('given: validated and sent as before; flag true, no provider swap id', async () => {
+    const o = await quotedOrder()
+    expect(o.body.refundAddressProvided).toBe(true)
+    expect(o.body.providerSwapId).toBeUndefined()
+    expect(w.wagyuCreates[0].refundAddress).toBe(REFUND)
+    const bad = await order({ paymentLink: LINK, refundAddress: 'not-monero' })
+    expect(bad.body.code).toBe('INVALID_REFUND_ADDRESS')
+  })
+
+  it('omitted while the quote chose ChangeNOW: re-quoted on Wagyu only (QUOTE_CHANGED), ChangeNOW never called', async () => {
+    w.wagyuLossBps = { 8453: 150, 42161: 160 }
+    w.changenowLossBps = { 8453: 50, 42161: 60 }
+    const qq = await quote({ paymentLink: LINK })
+    expect(qq.body.provider).toBe('changenow')
+    const o = await order({ paymentLink: LINK, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: 'changenow' })
+    expect(o.status).toBe(409)
+    expect(o.body.code).toBe('QUOTE_CHANGED')
+    expect(o.body.quote.provider).toBe('wagyu')
+    // Confirming the Wagyu quote (still without a refund address) goes through.
+    const again = await order({ paymentLink: LINK, quoteId: o.body.quote.quoteId, acceptedXmrAmount: o.body.quote.xmrAmount, acceptedProvider: 'wagyu' })
+    expect(again.status, JSON.stringify(again.body)).toBe(200)
+    expect(w.changenowCreates).toHaveLength(0)
+  })
+
+  it('omitted with Wagyu unavailable: NO_ROUTE, nothing created (refund address stays effectively required there)', async () => {
+    w.changenowLossBps = { 8453: 50, 42161: 60 }
+    const qq = await quote({ paymentLink: LINK }) // ChangeNOW alone (Wagyu still up here)
+    w.wagyuDown = true
+    const o = await order({ paymentLink: LINK, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
+    expect([o.status, o.body.code]).toEqual([503, 'NO_ROUTE'])
+    expect(w.changenowCreates).toHaveLength(0)
+    expect(w.intentsCreates).toHaveLength(0)
+  })
+
+  it('createSwap never sends a no-refund create to a provider not proven to accept it', async () => {
+    const spy = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+    spy.mockClear()
+    const r = await createSwap({ CHANGENOWAPI_KEY: 'k' }, { provider: 'changenow', chainId: 8453, xmrAtomic: 1n, toAddress: RECEIVE_BASE, refundAddress: null })
+    expect(r).toEqual({ kind: 'rejected', status: 0, code: 'refund_address_required' })
+    expect(spy).not.toHaveBeenCalled()
   })
 })

@@ -136,6 +136,8 @@ export interface XmrAttempt {
   claimedAt: number
   /** True once the provider create call was sent (counts toward XMR_MAX_ATTEMPTS). */
   providerCalled: boolean
+  /** False when the user gave no XMR refund address (absent on older attempts = true). */
+  refundAddressProvided?: boolean
   provider: XmrProvider
   chainId: XmrChainId
   xmrAtomic: string
