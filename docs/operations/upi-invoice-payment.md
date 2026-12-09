@@ -27,7 +27,11 @@ All require `X-Internal-Key`. Never expose to browsers.
   `payable` is false for: provider says not payable (used/paid/wrong state),
   terminal success observed, less than `UPI_MIN_VALIDITY_S` left, provider not in
   `UPI_PROVIDERS_ENABLED`. 4xx: `unsupported_url` (400), `non_usd` (422),
-  `expired` (410, provider no longer has the invoice), `upstream_error` (502).
+  `expired` (410, provider no longer has the invoice), `upstream_error` (502),
+  `not_payable` (422, `reason: daily_limit`, `code: STRIPE_DAILY_LIMIT_REACHED`)
+  for a payable Stripe invoice that does not fit today's remaining Stripe daily
+  cap (same pre-check as quote-invoice / create-invoice; no quote is stored, so
+  no Razorpay order should be opened).
 - `POST /api/invoice/verified-pay-in` (+ `X-Signature` hex HMAC of the raw body,
   `X-Idempotency-Key` = `order_id`). Verifies the quote against LIVE provider
   data, creates the fulfillment record (CAS insert on the Durable Object),

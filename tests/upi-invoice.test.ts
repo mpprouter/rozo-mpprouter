@@ -26,7 +26,8 @@ import {
   stopCheckout,
   stopCheckoutIntake,
 } from '../src/routes/checkout-control'
-import { handleStripeWebhookEvent, seedStripeRecord } from '../src/routes/stripe-fulfillment'
+import { dailySpentKey, handleStripeWebhookEvent, seedStripeRecord } from '../src/routes/stripe-fulfillment'
+import { casUpdate } from '../src/routes/stripe-atomic'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 import type { Env } from '../src/index'
 import { BASE_FUNDER_ADDRESS } from '../src/funder-address'
@@ -865,5 +866,145 @@ describe('verified-pay-in — tiered funders', () => {
     const r = await payIn(env, payInBody(q))
     expect(r.body.state).toBe('failed')
     expect(world.payCalls.length).toBe(0)
+  })
+})
+
+// ── Stripe daily cap pre-check at resolve (G3-F2) ───────────────────────────
+//
+// MuggleLink calls resolve before it opens a Razorpay order. A Stripe invoice
+// that would not fit today's remaining Stripe allowance must be refused here,
+// so no INR is collected for it. Same helper and policy as quote-invoice /
+// create-invoice (#401): whole-cap overflow always refused, ledger read
+// failure does not refuse. The test Stripe invoice is $18.19 (18_190_000).
+
+describe('POST /api/invoice/resolve — Stripe daily cap pre-check', () => {
+  const STRIPE_INVOICE_ATOMIC = 18_190_000n
+  const STRIPE_QUOTE_KEY = 'upi-quote:v1:stripe_crypto:cpis_stripe1'
+
+  async function setStripeSpentToday(env: Env, atomic: bigint) {
+    await casUpdate(env, dailySpentKey(new Date(), 'stripe'), () => ({
+      op: 'set', value: atomic.toString(), result: true,
+    }))
+  }
+
+  /** Makes only today's Stripe ledger read fail; every other DO read works. */
+  function failStripeLedgerReads(env: Env) {
+    const ns = env.ATOMIC_STORE as any
+    const dailyKey = dailySpentKey(new Date(), 'stripe')
+    ;(env as any).ATOMIC_STORE = {
+      idFromName: (n: string) => ns.idFromName(n),
+      get: (id: unknown) => {
+        const s = ns.get(id)
+        return {
+          fetch: async (req: Request) => {
+            const text = await req.clone().text()
+            if (req.url.endsWith('/read') && text.includes(dailyKey)) return new Response('down', { status: 500 })
+            return s.fetch(req)
+          },
+        }
+      },
+    }
+  }
+
+  const quoteStored = (env: Env) => ((env.MPP_STORE as any).store as Map<string, string>).has(STRIPE_QUOTE_KEY)
+
+  function expectDailyLimitRefusal(r: { status: number; body: any }) {
+    expect(r.status).toBe(422)
+    expect(r.body).toMatchObject({ error: 'not_payable', reason: 'daily_limit', code: 'STRIPE_DAILY_LIMIT_REACHED' })
+    expect(r.body.message).toMatch(/cannot be paid right now/)
+    expect(r.body.quote_id).toBeUndefined()
+    expect(r.body.payable).toBeUndefined()
+    // No cap or spend figures for the customer, and never the pay URL.
+    const raw = JSON.stringify(r.body)
+    expect(raw).not.toMatch(/120|101/)
+    expect(raw).not.toContain('blob_ABC')
+  }
+
+  it('under the remaining allowance: payable, quote stored', async () => {
+    const env = makeEnv({ STRIPE_FULFILLMENT_DAILY_CAP_USD: '120' } as Partial<Env>)
+    await setStripeSpentToday(env, 50_000_000n)
+    const r = await resolve(env, STRIPE_URL)
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ provider: 'stripe_crypto', payable: true })
+    expect(quoteStored(env)).toBe(true)
+  })
+
+  it('exactly filling the remaining allowance: payable', async () => {
+    const env = makeEnv({ STRIPE_FULFILLMENT_DAILY_CAP_USD: '120' } as Partial<Env>)
+    await setStripeSpentToday(env, 120_000_000n - STRIPE_INVOICE_ATOMIC)
+    const r = await resolve(env, STRIPE_URL)
+    expect(r.status).toBe(200)
+    expect(r.body.payable).toBe(true)
+  })
+
+  it('over the remaining allowance: refused before collection, no quote, no executor call', async () => {
+    const env = makeEnv({ STRIPE_FULFILLMENT_DAILY_CAP_USD: '120' } as Partial<Env>)
+    await setStripeSpentToday(env, 120_000_000n - STRIPE_INVOICE_ATOMIC + 1n)
+    expectDailyLimitRefusal(await resolve(env, STRIPE_URL))
+    expect(quoteStored(env)).toBe(false)
+    expect(world.payCalls.length).toBe(0)
+
+    // Without a quote, a captured-payment notification cannot reach the
+    // executor: verified-pay-in answers quote_unknown and records nothing.
+    const quoteId = await computeQuoteId(SECRET, 'stripe_crypto', 'cpis_stripe1', 1819, FUTURE.toISOString())
+    const p = await payIn(env, payInBody({
+      provider: 'stripe_crypto', invoice_key: 'cpis_stripe1', quote_id: quoteId, base_amount_minor: 1819,
+    }))
+    expect(p.status).toBe(422)
+    expect(p.body.error).toBe('quote_unknown')
+    expect(await loadFulfillment(env, ORDER)).toBeNull()
+    expect(world.payCalls.length).toBe(0)
+  })
+
+  it('uses the $120 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
+    const env = makeEnv()
+    await setStripeSpentToday(env, 120_000_000n - STRIPE_INVOICE_ATOMIC)
+    expect((await resolve(env, STRIPE_URL)).body.payable).toBe(true)
+    await setStripeSpentToday(env, 120_000_000n - STRIPE_INVOICE_ATOMIC + 1n)
+    expectDailyLimitRefusal(await resolve(env, STRIPE_URL))
+  })
+
+  it('an invoice above the whole cap is refused even with an empty ledger', async () => {
+    const env = makeEnv({ STRIPE_FULFILLMENT_DAILY_CAP_USD: '10' } as Partial<Env>)
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expectDailyLimitRefusal(await resolve(env, STRIPE_URL))
+    vi.restoreAllMocks()
+  })
+
+  it('ledger read failure: not refused (advisory, same as quote/create)', async () => {
+    const env = makeEnv({ STRIPE_FULFILLMENT_DAILY_CAP_USD: '120' } as Partial<Env>)
+    failStripeLedgerReads(env)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const r = await resolve(env, STRIPE_URL)
+    expect(r.status).toBe(200)
+    expect(r.body.payable).toBe(true)
+    expect(warn).toHaveBeenCalled()
+    vi.restoreAllMocks()
+  })
+
+  it('ledger read failure still refuses an invoice above the whole cap', async () => {
+    const env = makeEnv({ STRIPE_FULFILLMENT_DAILY_CAP_USD: '10' } as Partial<Env>)
+    failStripeLedgerReads(env)
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expectDailyLimitRefusal(await resolve(env, STRIPE_URL))
+    vi.restoreAllMocks()
+  })
+
+  it('an already-paid Stripe invoice still answers its not-payable state, not the limit', async () => {
+    const env = makeEnv({ STRIPE_FULFILLMENT_DAILY_CAP_USD: '120' } as Partial<Env>)
+    await setStripeSpentToday(env, 500_000_000n)
+    world.stripe = stripeSession({ state: 'fulfillment_complete' })
+    const r = await resolve(env, STRIPE_URL)
+    expect(r.status).toBe(200)
+    expect(r.body.payable).toBe(false)
+    expect(r.body.reason).not.toBe('daily_limit')
+    expect(r.body.code).toBeUndefined()
+  })
+
+  it('leaves Coinbase v1 and v3 resolve alone even when the Stripe ledger is exhausted', async () => {
+    const env = makeEnv({ STRIPE_FULFILLMENT_DAILY_CAP_USD: '120' } as Partial<Env>)
+    await setStripeSpentToday(env, 500_000_000n)
+    expect((await resolve(env, PL_URL)).body.payable).toBe(true)
+    expect((await resolve(env, PS_URL)).body.payable).toBe(true)
   })
 })
