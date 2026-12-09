@@ -163,6 +163,8 @@ export interface XmrAttempt {
   /** Set when the attempt failed after a Rozo-order write may have been sent: blocks the link until then. */
   quarantineUntil?: number
   lastView?: { state: string; providerState: string; at: number }
+  /** Alert bookkeeping only (xmr-beta-alerts.ts): condition to first-alerted time. Never read by any decision. */
+  alerts?: Record<string, number>
 }
 
 export interface XmrLinkRecord {
@@ -518,20 +520,28 @@ export type XmrOrigin = 'xmr' | 'not_xmr' | 'unknown'
  * answered without a read. A read error is `unknown`: the caller must not pay.
  */
 export async function xmrOriginOf(env: Env, linkId: string, order: any): Promise<XmrOrigin> {
+  return (await xmrOriginDetail(env, linkId, order)).origin
+}
+
+/**
+ * Same decision as xmrOriginOf, plus the matching attempt (for alert context
+ * only: the attempt never changes the origin answer).
+ */
+export async function xmrOriginDetail(env: Env, linkId: string, order: any): Promise<{ origin: XmrOrigin; attempt: XmrAttempt | null }> {
   // "off": no XMR work on the settlement path (see xmrBetaMode for the rule
   // that "off" is only set when no swap has been in flight for long enough).
-  if (xmrBetaMode(env) === 'off') return 'not_xmr'
+  if (xmrBetaMode(env) === 'off') return { origin: 'not_xmr', attempt: null }
   const chain = String(order?.source?.chainId ?? order?.source_chain_id ?? '')
   const token = String(order?.source?.tokenSymbol ?? order?.source_token_symbol ?? '').toUpperCase()
-  if ((chain !== '8453' && chain !== '42161') || token !== 'USDC') return 'not_xmr'
+  if ((chain !== '8453' && chain !== '42161') || token !== 'USDC') return { origin: 'not_xmr', attempt: null }
   const id = typeof order?.id === 'string' ? order.id : ''
-  if (!id || !hasAtomicStore(env)) return 'not_xmr'
+  if (!id || !hasAtomicStore(env)) return { origin: 'not_xmr', attempt: null }
   try {
     const rec = await readLinkRecord(env, linkId)
-    const hit = rec.attempts.some((a) => a.rozoPaymentId === id && (a.state === 'active' || a.state === 'released'))
-    return hit ? 'xmr' : 'not_xmr'
+    const hit = rec.attempts.find((a) => a.rozoPaymentId === id && (a.state === 'active' || a.state === 'released')) ?? null
+    return hit ? { origin: 'xmr', attempt: hit } : { origin: 'not_xmr', attempt: null }
   } catch {
-    return 'unknown'
+    return { origin: 'unknown', attempt: null }
   }
 }
 

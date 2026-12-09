@@ -33,7 +33,8 @@ import { claimInvoiceKey, readInvoiceClaim } from './invoice-claim'
 import { acquireCoinbaseExecGate, coinbaseExplicitlyUnsettled, readCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exec-gate'
 import { findExistingOrder } from './existing-order'
 import { lookupBudget } from './existing-order-endpoint'
-import { xmrOriginOf } from './xmr-beta-store'
+import { xmrOriginDetail } from './xmr-beta-store'
+import { formatXmrIdBlock, reportXmrGuardNote, xmrIdsForOrder, xmrIdsOf, type XmrAlertIds, type XmrGuardNote } from './xmr-beta-alerts'
 import { XMR_SHORTFALL_COVER_BPS } from './xmr-beta-pricing'
 import { checkoutDeliveryPaused, recordPausedDelivery } from './checkout-control'
 import { OPENROUTER_APP_ID, readPaymentStatus } from './existing-order'
@@ -436,6 +437,13 @@ export interface InvoiceFailureAlertParams {
   detail?: string
   /** Wallet the balance refers to. Default FUNDER_WALLET (legacy text). */
   funderAddress?: string
+  /**
+   * Rozo order behind this invoice. When given, sendInvoiceFailureAlert looks
+   * up whether it is an XMR Beta order and appends the XMR ID block.
+   */
+  rozoPaymentId?: string | null
+  /** XMR ids already known by the caller (skips the lookup). */
+  xmr?: XmrAlertIds | null
 }
 
 function fmtUsdcAtomic(atomic: bigint | null | undefined): string {
@@ -487,7 +495,11 @@ export function buildInvoiceFailureAlert(params: InvoiceFailureAlertParams): str
   lines.push(action)
   // Final defensive pass over the whole message (idempotent on already-
   // masked forms — the `…` breaks every pattern).
-  return maskAddresses(lines.join('\n'))
+  const masked = maskAddresses(lines.join('\n'))
+  // XMR Beta order: the ID block (public ids only, checked character by
+  // character in formatXmrIdBlock), after masking so a long provider swap id
+  // is not shortened as if it were an address.
+  return params.xmr ? `${masked}\nXMR Beta order:\n${formatXmrIdBlock(params.xmr)}` : masked
 }
 
 // Never throws. Missing token degrades to a structured warn log so the
@@ -509,7 +521,9 @@ export async function sendInvoiceFailureAlert(
       )
       return
     }
-    await sendAlert(env, redactForAlert(buildInvoiceFailureAlert(params)))
+    // XMR context (one bounded store read, failure path only; null on any error).
+    const xmr = params.xmr !== undefined ? params.xmr : await xmrIdsForOrder(env, params.plId, params.rozoPaymentId)
+    await sendAlert(env, redactForAlert(buildInvoiceFailureAlert({ ...params, xmr })))
   } catch (err) {
     console.warn(
       `[webhook] invoice failure alert error (non-fatal): ${
@@ -1237,6 +1251,16 @@ export async function settleCoinbaseEvent(
     eventType,
     eventAppId: evt.data?.appId ?? null,
   })
+  // XMR Beta: one alert per order and guard outcome (hold reason or covered
+  // shortfall). Reporting only: the decision above is already made. Runs in
+  // the background when possible so it never delays the pay path.
+  if (binding.xmr) {
+    const report = reportXmrGuardNote(env, binding.xmr)
+    if (waitUntil) waitUntil(report)
+    else await report
+  }
+  const xmrIds: XmrAlertIds | null | undefined = binding.xmr ? binding.xmr.ids : undefined
+  const alertRozoId = (binding.ok && typeof binding.order?.id === 'string' ? binding.order.id : null) ?? rozoPaymentId ?? null
   if (!binding.ok) {
     if (binding.terminal) {
       rec.status = 'order_binding_failed'
@@ -1248,6 +1272,7 @@ export async function settleCoinbaseEvent(
         detail: { reason: binding.reason },
       })
       await sendInvoiceFailureAlert(env, {
+        rozoPaymentId: alertRozoId, xmr: xmrIds,
         kind: 'order_binding_failed',
         plId,
         invoiceAtomic: binding.invoiceAtomic ?? null,
@@ -1364,6 +1389,7 @@ export async function settleCoinbaseEvent(
     })
     console.error(`[webhook] funder tier refused for ${plId}: ${tierRefusal}`)
     await sendInvoiceFailureAlert(env, {
+      rozoPaymentId: alertRozoId, xmr: xmrIds,
       kind: 'order_binding_failed',
       plId,
       invoiceAtomic,
@@ -1428,6 +1454,7 @@ export async function settleCoinbaseEvent(
       // Ops alert: the caller HAS paid (payout landed) but we can't settle
       // the Coinbase link. sendInvoiceFailureAlert never throws.
       await sendInvoiceFailureAlert(env, {
+        rozoPaymentId: alertRozoId, xmr: xmrIds,
         kind: 'failed_insufficient_balance',
         plId,
         invoiceAtomic,
@@ -1468,6 +1495,7 @@ export async function settleCoinbaseEvent(
         rec.status = 'failed_insufficient_balance'
         rec.failureReason = 'coinbase daily settlement cap reached'
         await sendInvoiceFailureAlert(env, {
+          rozoPaymentId: alertRozoId, xmr: xmrIds,
           kind: 'daily_cap_reached',
           plId,
           invoiceAtomic,
@@ -1511,6 +1539,7 @@ export async function settleCoinbaseEvent(
     rec.failureReason = `invoice already claimed by ${claim.holder.channel} channel`
     rec.events.push({ kind: 'claimed_by_other_channel', at: new Date().toISOString() })
     await sendInvoiceFailureAlert(env, {
+      rozoPaymentId: alertRozoId, xmr: xmrIds,
       kind: 'failed_pay_invoice',
       plId,
       invoiceAtomic,
@@ -1583,6 +1612,7 @@ export async function settleCoinbaseEvent(
     rec.failureReason = 'Coinbase invoice could not be confirmed unpaid and payable before signing'
     rec = await saveRecordGuarded(env, plId, rec)
     await sendInvoiceFailureAlert(env, {
+      rozoPaymentId: alertRozoId, xmr: xmrIds,
       kind: 'failed_pay_invoice', plId, invoiceAtomic, funderBalanceAtomic: balance, funderAddress,
       failureReason: rec.failureReason ?? 'check Coinbase before any manual payment',
     })
@@ -1676,6 +1706,7 @@ export async function settleCoinbaseEvent(
     // Ops alert: caller paid but the Coinbase settlement call was refused.
     // sendInvoiceFailureAlert never throws.
     await sendInvoiceFailureAlert(env, {
+      rozoPaymentId: alertRozoId, xmr: xmrIds,
       kind: 'failed_pay_invoice',
       plId,
       invoiceAtomic,
@@ -1695,6 +1726,7 @@ export async function settleCoinbaseEvent(
       detail: { status: payResult.status, body: payResult.body },
     })
     await sendInvoiceFailureAlert(env, {
+      rozoPaymentId: alertRozoId, xmr: xmrIds,
       kind: 'pay_invoice_unknown',
       plId,
       invoiceAtomic,
@@ -1769,10 +1801,11 @@ const ROZO_ORDER_NOT_YET_PAID_STATUSES: ReadonlySet<string> = new Set(['payment_
 const BINDING_READ_TIMEOUT_MS = 5000
 
 export type OrderBindingResult =
-  | { ok: true; invoiceAtomic: bigint; orderDestinationAtomic: bigint; order: any }
+  // `xmr`: alerting note from the XMR receipt guard (never a decision input).
+  | { ok: true; invoiceAtomic: bigint; orderDestinationAtomic: bigint; order: any; xmr?: XmrGuardNote }
   // terminal: a definite mismatch, never pay. Not terminal: could not verify
   // right now (read failed, order still catching up); a later event retries.
-  | { ok: false; terminal: boolean; reason: string; invoiceAtomic?: bigint | null }
+  | { ok: false; terminal: boolean; reason: string; invoiceAtomic?: bigint | null; xmr?: XmrGuardNote }
 
 /**
  * Re-reads the Rozo order and the Coinbase invoice before pay-invoice and
@@ -1860,9 +1893,9 @@ async function verifyCoinbaseOrderBindingOnce(
       invoiceAtomic,
     }
   }
-  const xmrHold = await xmrReceiptGuard(env, plId, order, invoiceAtomic)
-  if (xmrHold) return xmrHold
-  return { ok: true, invoiceAtomic, orderDestinationAtomic, order }
+  const xmr = await xmrReceiptGuardDecision(env, plId, order, invoiceAtomic)
+  if (xmr.hold) return xmr.note ? { ...xmr.hold, xmr: xmr.note } : xmr.hold
+  return { ok: true, invoiceAtomic, orderDestinationAtomic, order, ...(xmr.note ? { xmr: xmr.note } : {}) }
 }
 
 /**
@@ -1888,30 +1921,64 @@ export async function xmrReceiptGuard(
   order: any,
   invoiceAtomic: bigint,
 ): Promise<OrderBindingResult | null> {
-  const origin = await xmrOriginOf(env, plId, order)
-  if (origin === 'not_xmr') return null
+  return (await xmrReceiptGuardDecision(env, plId, order, invoiceAtomic)).hold
+}
+
+/**
+ * The receipt guard decision (`hold`, unchanged) plus a note for alerting
+ * (`note`): which hold reason applied, or that a shortfall was covered. The
+ * note never influences `hold`.
+ */
+export async function xmrReceiptGuardDecision(
+  env: Env,
+  plId: string,
+  order: any,
+  invoiceAtomic: bigint,
+): Promise<{ hold: OrderBindingResult | null; note: XmrGuardNote | null }> {
+  const { origin, attempt } = await xmrOriginDetail(env, plId, order)
+  if (origin === 'not_xmr') return { hold: null, note: null }
+  const rozoPaymentId = typeof order?.id === 'string' ? order.id : null
+  const note = (kind: XmrGuardNote['kind'], receivedAtomic: bigint | null): XmrGuardNote => ({
+    kind,
+    linkId: plId,
+    rozoPaymentId,
+    ids: attempt ? xmrIdsOf(attempt, plId) : null,
+    receivedAtomic,
+    invoiceAtomic,
+    coverBps: XMR_SHORTFALL_COVER_BPS,
+  })
   if (origin === 'unknown') {
-    return { ok: false, terminal: false, reason: 'XMR origin unverifiable (swap record unreadable); not paid, retried' }
+    return {
+      hold: { ok: false, terminal: false, reason: 'XMR origin unverifiable (swap record unreadable); not paid, retried' },
+      note: note('hold_record_unreadable', null),
+    }
   }
   const raw = order?.source?.amountReceived ?? order?.source_amount_received ?? null
   const received = raw === null || raw === undefined ? null : parseUsdcAtomic(String(raw))
   if (received === null) {
-    return { ok: false, terminal: false, reason: 'XMR order: confirmed amount received unreadable' }
+    return {
+      hold: { ok: false, terminal: false, reason: 'XMR order: confirmed amount received unreadable' },
+      note: note('hold_amount_unreadable', null),
+    }
   }
   // Rozo covers a shortfall up to XMR_SHORTFALL_COVER_BPS of the invoice
   // (founder 2026-12-09); anything below that is held for a human.
   if (received * 10_000n < invoiceAtomic * (10_000n - XMR_SHORTFALL_COVER_BPS)) {
     return {
-      ok: false,
-      terminal: true,
-      reason: `XMR order: confirmed receipt ${received} more than ${XMR_SHORTFALL_COVER_BPS} bps below invoice ${invoiceAtomic} (held, not paid)`,
-      invoiceAtomic,
+      hold: {
+        ok: false,
+        terminal: true,
+        reason: `XMR order: confirmed receipt ${received} more than ${XMR_SHORTFALL_COVER_BPS} bps below invoice ${invoiceAtomic} (held, not paid)`,
+        invoiceAtomic,
+      },
+      note: note('hold_shortfall', received),
     }
   }
   if (received < invoiceAtomic) {
     console.warn(`[xmr-beta] shortfall covered pl=${plId} received=${received} invoice=${invoiceAtomic} covered=${invoiceAtomic - received}`)
+    return { hold: null, note: note('covered', received) }
   }
-  return null
+  return { hold: null, note: null }
 }
 
 // ── Fast capture confirmation after pay-invoice ────────────────────────────
