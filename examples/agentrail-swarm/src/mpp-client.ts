@@ -256,8 +256,9 @@ export async function payWithSwarmGuard(opts: {
   const settleStatus = paid.headers.get("x-payment-settle-status");
   const requestId = paid.headers.get("x-request-id") ?? undefined;
   const settlementTx = paid.headers.get("x-payment-tx") ?? undefined;
+  const is2xx = paid.status >= 200 && paid.status < 300;
   const settled =
-    settleStatus === "settled" || (settleStatus === null && paid.status !== 402);
+    settleStatus === "settled" || (settleStatus !== "failed" && is2xx);
 
   opts.guard.attachReceipt(requestId, settlementTx);
 
