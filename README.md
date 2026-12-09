@@ -221,8 +221,9 @@ session url>" }` (the older `url` key works too) reads the link (read-only)
 and quotes its amount, which is authoritative; the answer adds `creditsUsd`.
 `{ "amountUsd": "50.00" }` still works. A link quote spends its quote round of
 the shared-egress budget before the link lookup, and reports, read-only, an
-active swap (409 `XMR_SWAP_ACTIVE` with its `orderId`) or one being created
-or a checkout mid-update (409 `ORDER_IN_PROGRESS`). `/order` accepts
+active swap (409 `XMR_SWAP_ACTIVE`, no order detail: resume through `/order`,
+which returns the active order as `reused: true`) or one being created or a
+checkout mid-update (409 `ORDER_IN_PROGRESS`). `/order` accepts
 `paymentLink` as well.
 
 Refund address is optional on `/order`. Omitted (absent, null or blank): only

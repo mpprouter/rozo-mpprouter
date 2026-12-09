@@ -529,7 +529,7 @@ function pickLink(body: Record<string, unknown>): unknown | null {
 
 /**
  * Quote-time, read-only view of the link's XMR state: an active swap answers
- * 409 XMR_SWAP_ACTIVE (with its orderId, for the status page), a claim in
+ * 409 XMR_SWAP_ACTIVE (no order detail), a claim in
  * progress or in quarantine, or a checkout request mutating the link right
  * now, answers 409 ORDER_IN_PROGRESS. null = nothing in the way (or the
  * record could not be read: advisory only).
@@ -543,7 +543,12 @@ async function quoteTimeLinkState(env: Env, linkId: string): Promise<Response | 
   }
   const now = Date.now()
   const a = latestAttempt(rec)
-  if (a && a.state === 'active' && attemptLocks(a, now)) return swapActive(a)
+  // No orderId or any other order detail here: the quote must not become a
+  // way to discover an order. Resuming stays on /order (which needs the full
+  // order request and returns the active order as `reused: true`).
+  if (a && a.state === 'active' && attemptLocks(a, now)) {
+    return fail(409, 'XMR_SWAP_ACTIVE', 'An XMR payment is already in progress for this payment link. Continue it instead of paying again.')
+  }
   if ((a && attemptLocks(a, now)) || Object.keys(liveLeases(rec, now)).length > 0) return inProgress()
   return null
 }

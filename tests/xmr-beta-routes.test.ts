@@ -1511,7 +1511,14 @@ describe('link-first quote (founder change request 2026-12-09)', () => {
     expect(o.status).toBe(200)
     const intents = w.intentsCreates.length
     const active = await quote({ paymentLink: LINK })
-    expect([active.status, active.body.code, active.body.orderId]).toEqual([409, 'XMR_SWAP_ACTIVE', o.body.orderId])
+    expect([active.status, active.body.code]).toEqual([409, 'XMR_SWAP_ACTIVE'])
+    // No order detail leaks through the quote.
+    expect(Object.keys(active.body).sort()).toEqual(['code', 'message', 'ok'])
+    expect(JSON.stringify(active.body)).not.toContain(o.body.orderId)
+    expect(JSON.stringify(active.body)).not.toContain(DEPOSIT)
+    // Resuming stays on /order: the same order comes back as reused.
+    const resumed = await order({ paymentLink: LINK, refundAddress: REFUND })
+    expect([resumed.status, resumed.body.reused, resumed.body.orderId]).toEqual([200, true, o.body.orderId])
     expect(w.intentsCreates.length).toBe(intents)
     expect(w.wagyuCreates).toHaveLength(1)
   })
