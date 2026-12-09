@@ -115,7 +115,7 @@ export async function sendXmrAlert(env: Env, title: string, lines: readonly stri
   const text = [`[MPP Router] XMR Beta: ${title}`, ...lines, ...(ids ? [formatXmrIdBlock(ids)] : [])].join('\n')
   try {
     if (!alertSinkConfigured(env)) {
-      console.warn(`[xmr-beta] alert skipped (no alert channel): ${text.slice('[MPP Router] XMR Beta: '.length)}`)
+      console.warn(`[xmr-beta] alert skipped (no alert channel): ${String(redactForAlert(text)).slice('[MPP Router] XMR Beta: '.length)}`)
       return false
     }
     // True only when the channel confirmed delivery: callers keep a condition
