@@ -36,7 +36,7 @@ describe('read-only supplier advisor',()=>{
     const out=await res.json() as any
     expect(out.providers).toEqual({bitrefill:{status:'ok'},cryptorefills:{status:'ok'}})
     expect(out.fx).toMatchObject({rate:'50000',from:'BTC',to:'USDC',source:expect.stringMatching(/^https:\/\/api.coinbase.com/)})
-    expect(out.offers[0]).toMatchObject({coin:'BTC',price:'0.00063256',indicative_price_usdc:'31.628',total:null,purchase_status:'reference_only'})
+    expect(out.offers[0]).toMatchObject({coin:'BTC',price:'0.00063256',price_as_of:null,indicative_price_usdc:'31.628',total:null,purchase_status:'reference_only'})
     expect(out.comparison).toEqual([])
     expect(calls).toHaveLength(3)
   })

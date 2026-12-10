@@ -10,6 +10,8 @@ The Checkout Agent calls `GET /v1/gift-advisor` over HTTPS. Configure the same p
 
 Each supplier status is independent. A failed supplier request or FX lookup leaves other results available. The server only makes GET requests to fixed supplier catalog/price endpoints and the public Coinbase BTC exchange-rate endpoint. Return amounts as decimal strings. The `fx` object's `checked_at` is the UTC time the exchange rate was retrieved. `indicative_price_usdc` is an indicative product-price conversion. Buyer totals, fees, and provider expiry stay null when unknown. A listed coin, inventory flag or converted price cannot establish a settlement rail. Provider loyalty points are kept separate from amounts. Only comparable verified buyer totals can enter `comparison`. Finite data packages match the selected country, volume and validity. Coverage/carriers, hotspot permission and activation conditions may still differ.
 
+Each offer's `checked_at` records when the Router read the catalog. The provider's price generation time is unknown (`price_as_of: null`). The observed Bitrefill response included an HTTP Date and a dynamic CDN response, but no product-price timestamp or expiry. Upstream caches or pricing schedules may make a catalog price older than its retrieval time.
+
 The returned identifiers select a product for the existing purchase service. Before that service can issue a payable quote it must apply its own buyer, recipient, country, SKU, payment-method, limits and admission checks. For Cryptorefills this includes reading the exact SKU again and verifying the provider's returned method. A request for USDC on Base can return USDC on Morph. Such an offer is for reference and cannot enter the Base purchase flow.
 
 ## Read-only verification

@@ -10,7 +10,7 @@ export type Offer = {
   gb: number | null; days: number | null; stock: 'available' | 'sold_out'
   purchase_status: 'reference_only' | 'eligible_for_quote'; price: string | null
   coin: string; network: string | null; service_fee: string | null; network_fee: string | null
-  total: string | null; checked_at: string; expires_at: string | null; source: string
+  total: string | null; checked_at: string; price_as_of: string | null; expires_at: string | null; source: string
   supplier_points: string | null; limitations: string[]
 }
 
@@ -64,7 +64,7 @@ export function publicOffer(q: Query, provider: Provider, source: URL, productId
   return { provider, category:q.category, country:q.country, brand:q.brand, source:source.href,
     product_id:productId, package_id:packageId, face:null, face_currency:null, gb:null, days:null,
     stock:'available', purchase_status:'reference_only', price:null, coin:q.coin, network:null,
-    service_fee:null, network_fee:null, total:null, supplier_points:null, checked_at:new Date().toISOString(), expires_at:null,
+    service_fee:null, network_fee:null, total:null, supplier_points:null, checked_at:new Date().toISOString(), price_as_of:null, expires_at:null,
     limitations:['catalog_estimate','fees_unknown', ...(q.category==='esim' ? ['carrier_hotspot_activation_terms_unverified'] : [])] }
 }
 export function matchesSpec(row: Offer, q: Query): boolean {
