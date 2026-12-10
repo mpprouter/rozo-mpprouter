@@ -211,3 +211,47 @@ orders already paid:
 Full code rollback: revert the commits; existing orders with `settlement`
 would then be invisible to the legacy routes (they already refuse them) and
 need operator handling.
+
+## Cryptorefills channel
+
+The shared buyer API accepts an explicit Cryptorefills selection. Use
+`GET /v1/catalog?provider=cryptorefills&country=US&query=Netflix` or the
+same provider and country parameters on a catalog detail request. The
+authorized purchase SKU list is separate from the read-only advisor catalog.
+
+For a quote send `provider: "cryptorefills"`, the catalog product UUID,
+`brand`, `country`, `face_amount`, the Base USDC source, and
+`delivery: {channel: "email", email: "<buyer-confirmed recipient>"}`.
+Show the provider, product, face, total in Base USDC, wallet gas disclosure,
+recipient and quote expiry to the buyer. The private response includes the
+SHA-256 receipt of the quote ID, a NUL byte, and the exact email address.
+The provider emails delivery information to this recipient. Confirm via
+the existing orders endpoint with the quote ID, wallet payment method and
+email delivery channel. The supplier validates the recipient and price again
+before the single create. The buyer pays the supplier directly.
+
+The customer must see Cryptorefills branding and the Powered by Cryptorefills
+disclosure on the confirmation screen. To admit new orders the operator must
+enable the purchase API, buyer/Passkey pilot and
+`GIFT_CRYPTOR_NEW_ORDERS`, choose `GIFT_CRYPTOR_CHANNEL` (public or
+partner), and set `GIFT_CRYPTOR_PRODUCTS` to admitted product UUIDs.
+Partner mode additionally requires the contracted partner ID and auth token.
+Use the supplier switch to pause new orders, retaining the shared buyer and
+claim configuration so existing orders can still be recovered. No production
+configuration is included here.
+
+The public adapter posts to /v5/orders. The partner adapter posts to
+/v6/partner/orders. Status is read from the original order using its
+server-side encrypted order token; the shared owner-only Passkey path reveals
+the encrypted card. An unknown create without an upstream ID stays in manual
+review because the supplier documents no idempotent create or query by local
+ID. Resolve against the supplier before making a replacement purchase.
+
+The tested purchase category is an admitted Netflix gift card. eSIMs and
+mobile top-ups remain reference-only pending validation of installation payloads
+and operator-specific fulfillment receipts. Network, fees, source and
+denomination must match the selected offer. Tests use mock supplier
+validation/create/status responses, including delayed delivery, changed
+network and price, an ambiguous create and a blocked receiver. Live buyer
+receipt, partner commission, payment and code delivery still require separate
+acceptance.

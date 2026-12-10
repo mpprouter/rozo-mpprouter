@@ -45,6 +45,8 @@ import { BITREFILL_FEE_BPS, bitrefillReceiverRefusal, readBitrefillFacts } from 
 import { STABLE_SOURCES, parseNativeSources, supportedSources, isBtcOnchain } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 
+import { CryptorefillsOrders, type CrOrder } from './cryptorefills-orders'
+
 const OPENROUTER_APP_ID = 'merchant_openrouter'
 const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
 const CELO_CHAIN = '42220'
@@ -77,13 +79,14 @@ type Attempt = {
   invoice?: PilotInvoice; order_id?: string; created: number
 }
 type Quote = {
+  provider?: 'bitrefill'
   quote_id: string; owner: string; attempt: string; product_id: string; package_id: string
   face: { amount: string; currency: string }; source: Source; pricing: Pricing; invoice_id: string; invoice_amount: string
   pay_by: number; expires_at: number; funder: string
 }
 export type PaymentInstructions = { rozoPaymentId: string; chainId: string; tokenSymbol: string; tokenAddress: string; amount: string; receiverAddress: string; memo?: string }
 export type FunderOrder = {
-  settlement: 'funder'; order_id: string; owner: string; wallet: string; created: number; changed: number; state: string
+  provider?:'bitrefill'; settlement: 'funder'; order_id: string; owner: string; wallet: string; created: number; changed: number; state: string
   claim_mode: 'passkey'; claim_keys: []; quote_id: string
   product: { product_id: string; brand: string; country: string; face_currency: string; face_amount: string; package_id: string }
   selection: BitrefillProductSelection; invoice: PilotInvoice; pricing: Pricing; source: Source; funder: string
@@ -165,7 +168,8 @@ export function orderStages(o: FunderOrder, t = now()) {
 // ── The ledger-side API ──────────────────────────────────────────────────────
 export class PurchaseLedger {
   private inflight = new Map<string, Promise<Attempt | null>>()
-  constructor(private host: PurchaseHost) {}
+  readonly cryptorefills: CryptorefillsOrders
+  constructor(private host: PurchaseHost) { this.cryptorefills = new CryptorefillsOrders(host) }
   private get store() { return this.host.store }
   private get env() { return this.host.env }
 
@@ -210,7 +214,7 @@ export class PurchaseLedger {
     const url = new URL(req.url)
     if (route === '/catalog' && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalog(ctx, url.searchParams))
     const detail = route.match(/^\/catalog\/([a-z0-9][a-z0-9_-]{0,127})$/)
-    if (detail && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalogDetail(ctx, detail[1]))
+    if (detail && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalogDetail(ctx, detail[1],url.searchParams))
     if (ctx.kind === 'anon') return perr(401, 'UNAUTHENTICATED')
     if (route === '/quotes' && method === 'POST') return this.scoped(ctx, 'quote', () => this.quote(ctx, body))
     if (route === '/orders' && method === 'POST') return this.scoped(ctx, 'order:create', () => this.createOrder(ctx, req.headers.get('idempotency-key') ?? '', body))
@@ -339,6 +343,8 @@ export class PurchaseLedger {
   private async catalog(ctx: Ctx, q: URLSearchParams): Promise<Response> {
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
+    if(q.get('provider')==='cryptorefills')return this.cryptorefills.catalog(q)
+    if(q.has('provider')&&q.get('provider')!=='bitrefill')return perr(422,'INPUT_REQUIRED',{fields:['provider']})
     const query = (q.get('query') ?? '').trim(), country = (q.get('country') ?? '').trim().toUpperCase(), category = (q.get('category') ?? '').trim()
     const badQuery = query.length > 64 || !/^[\p{L}\p{N} ._-]*$/u.test(query)
     if (badQuery || (country && !/^[A-Z]{2}$/.test(country))) return perr(422, 'INPUT_REQUIRED', { fields: [badQuery ? 'query' : 'country'] })
@@ -361,9 +367,11 @@ export class PurchaseLedger {
     }
     return pjson({ items })
   }
-  private async catalogDetail(ctx: Ctx, productId: string): Promise<Response> {
+  private async catalogDetail(ctx: Ctx, productId: string,params:URLSearchParams): Promise<Response> {
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
+    if(params.get('provider')==='cryptorefills')return this.cryptorefills.catalog(params,productId)
+    if(params.has('provider')&&params.get('provider')!=='bitrefill')return perr(422,'INPUT_REQUIRED',{fields:['provider']})
     const p = catalogProducts(this.env).find(x => x.product_id === productId)
     if (!p) return perr(404, 'NOT_FOUND')
     const d = await this.detail(p)
@@ -404,7 +412,7 @@ export class PurchaseLedger {
 
   private quoteView(q: Quote, status: 'payable' | 'indicative', extra: Record<string, unknown> = {}) {
     return {
-      quote_id: q.quote_id, status, product_id: q.product_id, package_id: q.package_id,
+      provider:'bitrefill',quote_id: q.quote_id, status, product_id: q.product_id, package_id: q.package_id,
       face: q.face, supplier: { amount: q.pricing.supplier, currency: 'USDC' },
       service_fee: { amount: q.pricing.fee, currency: 'USDC', bps: q.pricing.fee_bps },
       total: { amount: q.pricing.total, currency: 'USDC' }, source: q.source,
@@ -414,7 +422,7 @@ export class PurchaseLedger {
   }
   private indicative(product: { product_id: string; face_currency: string }, packageId: string, face: string | null, source: Source, reason: string) {
     return pjson({
-      quote_id: null, status: 'indicative', reason, product_id: product.product_id, package_id: packageId,
+      provider:'bitrefill',quote_id: null, status: 'indicative', reason, product_id: product.product_id, package_id: packageId,
       face: { amount: face, currency: product.face_currency }, supplier: { amount: null, currency: 'USDC' },
       service_fee: { amount: null, currency: 'USDC', bps: BITREFILL_FEE_BPS }, total: { amount: null, currency: 'USDC' }, source,
       network_fee_note: 'Indicative only: no supplier invoice is frozen. Request a new quote to get a payable price.', expires_at: null,
@@ -422,6 +430,11 @@ export class PurchaseLedger {
   }
 
   private async quote(ctx: Ctx, b: Record<string, unknown>): Promise<Response> {
+    if(b.provider==='cryptorefills'){
+      const wallet=await this.eligibleWallet(ctx)
+      return wallet?this.cryptorefills.quote(ctx.owner,wallet,b):perr(404,'NOT_FOUND')
+    }
+    if(b.provider==='bitrefill'){const {provider,...selection}=b;b=selection}
     const missing = ['product_id', 'package_id', 'source'].filter(k => absent(b[k]))
     if (missing.length) return perr(422, 'INPUT_REQUIRED', { fields: missing })
     const extra = Object.keys(b).filter(k => !['product_id', 'package_id', 'source'].includes(k))
@@ -466,7 +479,7 @@ export class PurchaseLedger {
       const old = prior ? await tx.get<Quote>('pq:' + prior) : undefined
       if (old && old.expires_at > now()) return old
       const q: Quote = {
-        quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: pkg.package_id,
+        provider:'bitrefill',quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: pkg.package_id,
         face: { amount: pkg.face_amount, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
         pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, payBy - PURCHASE_MIN_PAY_WINDOW_MS)), funder: pre.funder,
       }
@@ -580,6 +593,7 @@ export class PurchaseLedger {
     if (typeof b.payment_method !== 'string' || !delivery || typeof delivery !== 'object' || Array.isArray(delivery) || typeof delivery.channel !== 'string' || Object.keys(delivery).length !== 1)
       return perr(422, 'INPUT_REQUIRED', { fields: typeof b.payment_method !== 'string' ? ['payment_method'] : ['delivery'] })
     const qid = b.quote_id
+    if(delivery.channel==='email' && b.payment_method==='wallet' && await this.store.get('crq:'+qid)) return this.cryptorefills.create(ctx.owner,key,qid,()=>this.eligibleWallet(ctx))
     const fp = await hash(JSON.stringify(['purchase-v1', qid, b.payment_method, delivery.channel]))
     const idem = 'po-idem:' + ctx.owner + ':' + key, byQuote = 'po-quote:' + ctx.owner + ':' + qid
     // Recovery first: never creates anything, never calls out. A changed
@@ -622,7 +636,7 @@ export class PurchaseLedger {
       else if (await this.host.slotFull(s)) return 'limit' as const
       else nextSlots = slots
       const o: FunderOrder = {
-        settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet, created: t, changed: t, state: 'opening',
+        provider:'bitrefill',settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet, created: t, changed: t, state: 'opening',
         claim_mode: 'passkey', claim_keys: [], quote_id: q.quote_id,
         product: { product_id: product.product_id, brand: BRAND_LABEL[product.brand] ?? product.brand, country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id },
         selection: a.selection, invoice: a.invoice, pricing: q.pricing, source: q.source, funder: q.funder,
@@ -880,6 +894,7 @@ export class PurchaseLedger {
 
   /** Alarm: bounded batch of funder orders with pending work, plus slot hygiene. */
   async alarm() {
+    await this.cryptorefills.alarm()
     await this.releaseStaleInvoices()
     const all = await this.store.get<string[]>('purchase-active') ?? []
     if (!all.length) return
@@ -924,7 +939,7 @@ export class PurchaseLedger {
           : payment_status === 'expired' ? { type: 'requote' }
             : fulfillment_status === 'completed' ? { type: 'none' } : { type: 'wait', poll_after_seconds: 15 }
     return {
-      order_id: o.order_id, product_id: o.product.product_id, brand: o.product.brand, country: o.product.country, package_id: o.product.package_id,
+      provider:'bitrefill',order_id: o.order_id, product_id: o.product.product_id, brand: o.product.brand, country: o.product.country, package_id: o.product.package_id,
       face: { amount: o.product.face_amount, currency: o.product.face_currency },
       total: { amount: o.pricing.total, currency: 'USDC' }, service_fee: { amount: o.pricing.fee, currency: 'USDC', bps: o.pricing.fee_bps },
       payment_status, ...o.funding_verified && o.paid_amount && { paid: { amount: o.paid_amount, currency: o.payment?.tokenSymbol ?? 'USDC' } },
@@ -936,7 +951,9 @@ export class PurchaseLedger {
   }
 
   private async readOrder(ctx: Ctx, oid: string): Promise<Response> {
-    let o = await this.store.get<FunderOrder>('o:' + oid)
+    const stored=await this.store.get<FunderOrder|CrOrder>('o:' + oid)
+    if(stored?.settlement==='cryptorefills')return this.cryptorefills.read(ctx.owner,oid)
+    let o=stored
     // Anyone else, and any legacy order: 404, never 403.
     if (!o || o.settlement !== 'funder' || o.owner !== ctx.owner) return perr(404, 'NOT_FOUND')
     if (this.needsWork(o) && !['ready', 'claimed'].includes(o.state)) {
@@ -953,7 +970,12 @@ export class PurchaseLedger {
   private async listOrders(ctx: Ctx): Promise<Response> {
     const ids = (await this.store.get<string[]>('purchase-orders:' + ctx.owner) ?? []).slice(-20).reverse()
     const orders = []
-    for (const id of ids) { const o = await this.store.get<FunderOrder>('o:' + id); if (o && o.owner === ctx.owner && o.settlement === 'funder') orders.push(this.orderView(o)) }
+    for (const id of ids) {
+      const o=await this.store.get<FunderOrder|CrOrder>('o:'+id)
+      if(!o || o.owner!==ctx.owner) continue
+      if(o.settlement==='funder') orders.push(this.orderView(o))
+      if(o.settlement==='cryptorefills'){const view=await this.cryptorefills.read(ctx.owner,id,false);if(view.ok) orders.push(await view.json())}
+    }
     return pjson({ orders })
   }
 

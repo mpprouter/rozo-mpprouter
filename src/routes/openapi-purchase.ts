@@ -3,6 +3,8 @@
  * docs/gift-purchase-api.md). Merged into the static document by openapi.ts.
  * tests/gift-purchase-api.test.ts checks route / path parity both ways.
  */
+import { CR_QUOTE_SCHEMA } from '../gift-cards/cryptorefills-schema'
+
 const ref = (name: string) => ({ $ref: '#/components/schemas/' + name })
 const json = (schema: unknown, example?: unknown, examples?: Record<string, { value: unknown }>) => ({
   'application/json': { schema, ...(example !== undefined && { example }), ...(examples && { examples }) },
@@ -14,6 +16,7 @@ const E409 = err('Conflict: idempotency key reused with another body, quote alre
 const E422 = err('Missing or invalid input. `fields` names them; `allowed` lists accepted values when known.', { error: 'INPUT_REQUIRED', fields: ['package_id'], allowed: { package_id: ['netflix-usa<&>30', 'netflix-usa<&>60'] } })
 const E429 = { description: 'Rate limited. Honour Retry-After.', headers: { 'Retry-After': { schema: { type: 'integer' } } }, content: json(ref('PurchaseError'), { error: 'RATE_LIMITED' }) }
 const E503 = err('New purchases are paused (funder path off, new orders paused, purchase not enabled for the product). Existing orders keep their status, settlement and claim.', { error: 'PURCHASE_PAUSED', reason: 'funder_send_off' })
+const providerFilter={name:'provider',in:'query',schema:{type:'string',enum:['bitrefill','cryptorefills']}}
 const bearer = [{ buyerBearer: [] }]
 const orderId = { name: 'order_id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }
 
@@ -46,7 +49,7 @@ export const purchaseOpenApiPaths = {
       operationId: 'listGiftCatalog', tags: ['Gift purchase'], summary: 'Search approved gift card products',
       description: 'Only approved products appear. Anonymous when the catalog is public; otherwise a buyer credential is required.',
       security: [{}, { buyerBearer: [] }],
-      parameters: [
+      parameters: [providerFilter,
         { name: 'query', in: 'query', schema: { type: 'string', maxLength: 64 } },
         { name: 'country', in: 'query', schema: { type: 'string', pattern: '^[A-Z]{2}$' } },
         { name: 'category', in: 'query', schema: { type: 'string', enum: ['gift_card'] } },
@@ -64,7 +67,7 @@ export const purchaseOpenApiPaths = {
     get: {
       operationId: 'getGiftProduct', tags: ['Gift purchase'], summary: 'Live packages and purchase schema of one product',
       security: [{}, { buyerBearer: [] }],
-      parameters: [{ name: 'product_id', in: 'path', required: true, schema: { type: 'string' } }],
+      parameters: [providerFilter,{name:'country',in:'query',description:'Required for Cryptorefills',schema:{type:'string',pattern:'^[A-Z]{2}$'}},{ name: 'product_id', in: 'path', required: true, schema: { type: 'string' } }],
       responses: {
         '200': { description: 'Product detail', content: json(ref('CatalogDetail'), undefined, {
           netflix: { value: { ...catalogItem, packages: [{ package_id: 'netflix-usa<&>30', face_amount: '30' }, { package_id: 'netflix-usa<&>60', face_amount: '60' }], purchase_schema: { type: 'object', required: ['product_id', 'package_id', 'source'] } } },
@@ -77,7 +80,7 @@ export const purchaseOpenApiPaths = {
   '/v1/quotes': {
     post: {
       operationId: 'createGiftQuote', tags: ['Gift purchase'], summary: 'Price one package for one payment source',
-      description: '`payable` only when a real unpaid supplier invoice is frozen for this buyer and package with enough pay window left. Otherwise `indicative` (no invoice).',
+      description: 'Bitrefill freezes an unpaid invoice. Cryptorefills validates a recipient-bound quote without opening an order and revalidates it at confirmation.',
       security: bearer,
       requestBody: { required: true, content: json(ref('QuoteRequest'), undefined, {
         netflix: { value: { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', source: { chainId: '8453', tokenSymbol: 'USDC' } } },
@@ -151,19 +154,19 @@ export const purchaseOpenApiPaths = {
 const money = (currency?: string) => ({ type: 'object', required: ['amount', 'currency'], properties: { amount: { type: ['string', 'null'], pattern: '^\\d+(\\.\\d+)?$' }, currency: currency ? { const: currency } : { type: 'string' } } })
 
 export const purchaseOpenApiSchemas = {
-  PurchaseError: { type: 'object', required: ['error'], properties: { error: { type: 'string', enum: ['UNAUTHENTICATED', 'NOT_FOUND', 'INPUT_REQUIRED', 'UNSUPPORTED_SOURCE', 'IDEMPOTENCY_CONFLICT', 'QUOTE_ALREADY_ORDERED', 'REQUOTE_REQUIRED', 'ORDER_LIMIT_REACHED', 'DELEGATION_LIMIT_REACHED', 'RATE_LIMITED', 'PURCHASE_PAUSED', 'JSON_REQUIRED', 'BODY_TOO_LARGE', 'HTTPS_REQUIRED'] }, reason: { type: 'string' }, fields: { type: 'array', items: { type: 'string' } }, allowed: { type: 'object' } } },
+  PurchaseError: { type: 'object', required: ['error'], properties: { error: { type: 'string', enum: ['UNAUTHENTICATED', 'NOT_FOUND', 'INPUT_REQUIRED', 'UNSUPPORTED_SOURCE', 'IDEMPOTENCY_CONFLICT', 'QUOTE_ALREADY_ORDERED', 'REQUOTE_REQUIRED', 'ORDER_LIMIT_REACHED', 'DELEGATION_LIMIT_REACHED', 'RATE_LIMITED', 'PURCHASE_PAUSED', 'JSON_REQUIRED', 'BODY_TOO_LARGE', 'HTTPS_REQUIRED', 'SUPPLIER_UNAVAILABLE','UNSUPPORTED_DELIVERY','VALIDATION_FAILED'] }, reason: { type: 'string' }, fields: { type: 'array', items: { type: 'string' } }, allowed: { type: 'object' } } },
   CatalogItem: { type: 'object', required: ['product_id', 'brand', 'category', 'country', 'face_currency', 'inventory_status', 'purchase_status'], properties: { product_id: { type: 'string' }, brand: { type: 'string' }, category: { const: 'gift_card' }, country: { type: 'string' }, face_currency: { type: 'string' }, inventory_status: { enum: ['available', 'sold_out', 'unknown'] }, observed_at: { type: ['string', 'null'], format: 'date-time' }, purchase_status: { enum: ['browse_only', 'buyable'] } } },
   CatalogDetail: { allOf: [ref('CatalogItem'), { type: 'object', required: ['packages', 'purchase_schema'], properties: { packages: { type: 'array', items: { type: 'object', required: ['package_id', 'face_amount'], properties: { package_id: { type: 'string' }, face_amount: { type: 'string' } } } }, purchase_schema: { type: 'object', description: 'JSON Schema of the quote request for this product, with allowed values.' } } }] },
-  QuoteRequest: { type: 'object', required: ['product_id', 'package_id', 'source'], additionalProperties: false, properties: { product_id: { type: 'string' }, package_id: { type: 'string' }, source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string' }, tokenSymbol: { type: 'string' } } } } },
-  Quote: { type: 'object', required: ['quote_id', 'status', 'face', 'supplier', 'service_fee', 'total', 'source', 'expires_at'], properties: { quote_id: { type: ['string', 'null'] }, status: { enum: ['payable', 'indicative'] }, reason: { type: 'string' }, product_id: { type: 'string' }, package_id: { type: 'string' }, face: money(), supplier: money('USDC'), service_fee: { allOf: [money('USDC'), { type: 'object', properties: { bps: { type: 'integer' } } }] }, total: money('USDC'), source: { type: 'object', properties: { chainId: { type: 'string' }, tokenSymbol: { type: 'string' } } }, network_fee_note: { type: 'string' }, expires_at: { type: ['string', 'null'], format: 'date-time' } } },
-  OrderRequest: { type: 'object', required: ['quote_id', 'payment_method', 'delivery'], additionalProperties: false, properties: { quote_id: { type: 'string', format: 'uuid' }, payment_method: { const: 'wallet' }, delivery: { type: 'object', required: ['channel'], properties: { channel: { const: 'chat' } } } } },
+  QuoteRequest: {oneOf:[{ type: 'object', required: ['product_id', 'package_id', 'source'], additionalProperties: false, properties: { provider:{const:'bitrefill'},product_id: { type: 'string' }, package_id: { type: 'string' }, source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string' }, tokenSymbol: { type: 'string' } } } } },CR_QUOTE_SCHEMA]},
+  Quote: { type: 'object', required: ['quote_id', 'status', 'face', 'supplier', 'service_fee', 'total', 'source', 'expires_at'], properties: { provider:{enum:['bitrefill','cryptorefills']},delivery:{type:'object',properties:{channel:{const:'email'},recipient_digest:{type:'string',pattern:'^[0-9a-f]{64}$'}}},quote_id: { type: ['string', 'null'] }, status: { enum: ['payable', 'indicative'] }, reason: { type: 'string' }, product_id: { type: 'string' }, package_id: { type: 'string' }, face: money(), supplier: money('USDC'), service_fee: { allOf: [money('USDC'), { type: 'object', properties: { bps: { type: 'integer' } } }] }, total: money('USDC'), source: { type: 'object', properties: { chainId: { type: 'string' }, tokenSymbol: { type: 'string' } } }, network_fee_note: { type: 'string' }, expires_at: { type: ['string', 'null'], format: 'date-time' } } },
+  OrderRequest: { type: 'object', required: ['quote_id', 'payment_method', 'delivery'], additionalProperties: false, properties: { quote_id: { type: 'string', format: 'uuid' }, payment_method: { const: 'wallet' }, delivery: { type: 'object', required: ['channel'], properties: { channel: { enum: ['chat','email'] } } } } },
   NextAction: { oneOf: [
-    { type: 'object', required: ['type', 'payment', 'pay_by'], properties: { type: { const: 'pay' }, pay_by: { type: 'string', format: 'date-time' }, payment: { type: 'object', required: ['rozoPaymentId', 'chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress'], properties: { rozoPaymentId: { type: 'string' }, chainId: { type: 'string' }, tokenSymbol: { type: 'string' }, tokenAddress: { type: 'string' }, amount: { type: 'string' }, receiverAddress: { type: 'string' }, memo: { type: 'string' } } } } },
+    { type: 'object', required: ['type', 'payment', 'pay_by'], properties: { type: { const: 'pay' }, pay_by: { type: 'string', format: 'date-time' }, payment: { type: 'object', required: ['chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress'], properties: { rozoPaymentId: { type: 'string' }, chainId: { type: 'string' }, tokenSymbol: { type: 'string' }, tokenAddress: { type: 'string' }, amount: { type: 'string' }, receiverAddress: { type: 'string' }, memo: { type: 'string' } } } } },
     { type: 'object', required: ['type', 'url'], properties: { type: { const: 'open_owner_claim_page' }, url: { type: 'string', format: 'uri' } } },
     { type: 'object', required: ['type'], properties: { type: { enum: ['wait', 'requote', 'contact_support', 'none'] }, poll_after_seconds: { type: 'integer' } } },
   ] },
   Order: { type: 'object', required: ['order_id', 'payment_status', 'payout', 'supplier_settlement', 'fulfillment_status', 'next_action'], properties: {
-    order_id: { type: 'string', format: 'uuid' }, product_id: { type: 'string' }, brand: { type: 'string' }, country: { type: 'string' }, package_id: { type: 'string' },
+    provider:{enum:['bitrefill','cryptorefills']},order_id: { type: 'string', format: 'uuid' }, product_id: { type: 'string' }, brand: { type: 'string' }, country: { type: 'string' }, package_id: { type: 'string' },
     face: money(), total: money('USDC'), service_fee: money('USDC'), paid: money(),
     payment_status: { enum: ['awaiting_funds', 'received', 'review_required', 'expired'] },
     payout: { type: 'object', required: ['status'], properties: { status: { enum: ['none', 'started', 'completed'] }, tx_hash: { type: 'string' } } },

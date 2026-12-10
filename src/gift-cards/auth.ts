@@ -49,6 +49,11 @@ export interface GiftEnv {
   // every name is default off. See docs/gift-purchase-api.md.
   GIFT_PURCHASE_API_ENABLED?: string
   GIFT_PURCHASE_PRODUCTS?: string
+  GIFT_CRYPTOR_NEW_ORDERS?: string
+  GIFT_CRYPTOR_PRODUCTS?: string
+  GIFT_CRYPTOR_CHANNEL?: string
+  CRYPTOR_PARTNER_ID?: string
+  CRYPTOR_PARTNER_TOKEN?: string
   GIFT_CATALOG_PUBLIC?: string
 }
 export type GiftAuthMode='simulation'|'readonly-catalog'|'pilot'

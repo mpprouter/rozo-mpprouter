@@ -16,7 +16,7 @@
  */
 import type { GiftEnv } from './auth'
 import { exactHttpsOrigin } from './authority'
-import { pilotConfig } from './pilot'
+import { pilotConfig, purchaseIdentityConfig } from './pilot'
 
 export const CLAIM_CHALLENGE_PREFIX = 'rozo-gift-claim-v1:'
 export const CLAIM_CHALLENGE_TTL_MS = 120_000
@@ -88,7 +88,7 @@ export function passkeyNewOrdersEnabled(env: GiftEnv): boolean {
  */
 export function passkeyClaimConfig(env: GiftEnv): PasskeyClaimConfig | null {
   try {
-    if (env.GIFT_PILOT_PASSKEY_CLAIM_ENABLED !== 'true' || !pilotConfig(env)) return null
+    if (env.GIFT_PILOT_PASSKEY_CLAIM_ENABLED !== 'true' || !(pilotConfig(env) || ((env.GIFT_CRYPTOR_CHANNEL === 'public' || env.GIFT_CRYPTOR_CHANNEL === 'partner') && purchaseIdentityConfig(env)))) return null
     if (!env.GIFT_PASSKEY_CLAIM_PUBLIC_KEY || !edKey.test(env.GIFT_PASSKEY_CLAIM_PUBLIC_KEY)) return null
     const challengeKey = env.GIFT_PASSKEY_CHALLENGE_KEY ?? '', verifyKey = env.GIFT_PILOT_CLAIM_VERIFY_KEY ?? ''
     if (challengeKey.length < 32 || verifyKey.length < 32 || new Set([challengeKey, verifyKey, env.GIFT_PILOT_AUTHORITY_KEY]).size !== 3) return null

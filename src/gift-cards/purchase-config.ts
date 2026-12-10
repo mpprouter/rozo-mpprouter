@@ -14,7 +14,8 @@
  */
 import type { GiftEnv } from './auth'
 import { approvedCatalogProducts, type ApprovedProduct } from './bitrefill-catalog'
-import { pilotConfig } from './pilot'
+import { passkeyClaimConfig } from './passkey-claim'
+import { pilotConfig, purchaseIdentityConfig } from './pilot'
 import { RETIRED_FUNDER_ADDRESS_20261124, resolveFunder } from '../funder-address'
 import { EVM_BLOCKED_ADDRESSES } from '../evm-blocked-addresses'
 
@@ -66,4 +67,14 @@ export function funderPrecheck(env: GiftEnv, amountAtomic: bigint): FunderPreche
     return { ok: false, reason: 'funder_blocked' }
   }
   return { ok: true, funder: funder.address, tier: funder.tier }
+}
+
+
+/** Admission for a fresh Cryptorefills quote. Status and claims do not use this switch. */
+export function cryptorefillsAdmitted(env: GiftEnv, product: string): boolean {
+  const channel=env.GIFT_CRYPTOR_CHANNEL
+  return purchaseApiEnabled(env) && env.GIFT_CRYPTOR_NEW_ORDERS==='true' && env.GIFT_NEW_ORDERS_PAUSED!=='true' &&
+    !!purchaseIdentityConfig(env) && !!passkeyClaimConfig(env) &&
+    env.GIFT_CRYPTOR_PRODUCTS?.split(',').map(x=>x.trim()).includes(product)===true &&
+    (channel==='public' || channel==='partner' && !!env.CRYPTOR_PARTNER_TOKEN && !!env.CRYPTOR_PARTNER_ID)
 }

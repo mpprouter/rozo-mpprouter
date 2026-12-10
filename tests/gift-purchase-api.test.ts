@@ -104,6 +104,8 @@ async function fixture(over: Record<string, unknown> = {}) {
   const calls: Record<string, number> = {}
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
   const bitrefill = { invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string> }
+  const cr={ id:crypto.randomUUID(), product:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email:'buyer@example.test', token:'synthetic-private-order-token',
+    price:'30.08', method:'USDC-BASE', receiver:SINK, payment:'WalletCreated', state:'WaitingForPayment', timeout:false, rejected:false, changed:false }
   const intents = { rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
@@ -116,6 +118,24 @@ async function fixture(over: Record<string, unknown> = {}) {
     const method = init?.method ?? (typeof input === 'object' ? input.method : undefined) ?? 'GET'
     const raw = init?.body ? String(init.body) : ''
     const body = raw && raw.startsWith('{') ? JSON.parse(raw) : undefined
+    if(url.origin==='https://api.cryptorefills.com'){
+      count('cr:'+method+':'+url.pathname)
+      const product={product_id:cr.product,denomination:'30 USD',is_dynamic:false,coin:'USDC',coin_amount:cr.price,payment_method:cr.method,delivery_type:'by_email'}
+      const deliverable={brand_name:'Netflix',country_code:'US',denomination:'30 USD',beneficiary_account:cr.email,...(cr.state==='Done'&&{pin_code:FAKE_CODE})}
+      const result={coin:'USDC',coin_amount:cr.changed?'31.00':cr.price,is_payment_processor_external:false,summary:{coin_amount_to_pay_in_crypto:cr.price},deliveries:[{id:'line1',kind:'giftcard',deliverable}]}
+      const status={...result,order_id:cr.id,order_state:cr.state,payment_state:cr.payment,wallet_address:cr.receiver,created_at:Math.floor(Date.now()/1000),network:'Base'}
+      if(url.pathname==='/v5/products/country/US')return Response.json([{country_code:'US',family:'Netflix',kind:'giftcard',is_out_of_stock:false,products:[product]}])
+      if(url.pathname==='/v5/orders/validations'){
+        expect(body.user.email).toBe(cr.email)
+        return Response.json({...result,problems:cr.rejected?[{problem:'OUT_OF_STOCK'}]:[]})
+      }
+      if(url.pathname==='/v5/orders' && method==='POST'){
+        if(cr.timeout)throw Error('unknown create outcome')
+        return Response.json({...status,order_token:cr.token})
+      }
+      if(url.pathname==='/v5/orders/'+cr.id && method==='GET' && url.searchParams.get('ot')===cr.token)return Response.json(status)
+      return new Response(null,{status:404})
+    }
     if (url.origin === 'https://api.bitrefill.com') {
       const b = BRANDS.find(x => url.pathname === '/v2/products/' + x.product)
       if (b) { count('bitrefill:product'); return Response.json({ data: { id: b.product, name: b.name, country_code: bitrefill.detailCountry[b.product] ?? 'US', currency: 'USD', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: b.packages.map(([package_id, value]) => ({ package_id, value })) } }) }
@@ -274,7 +294,7 @@ async function fixture(over: Record<string, unknown> = {}) {
   const order = (id: string) => store.data.get('o:' + id) as any
   const rowOf = (id: string) => intents.rows.get('bitrefill_' + order(id).invoice.invoice_id)
   const fetches = () => net.mock.calls.length
-  return { api, bind, webhook, env, store, kv, ledger, calls, bitrefill, intents, authority, landing, pay, rpc, order, rowOf, fetches, responses, net }
+  return { api, bind, webhook, env, store, kv, ledger, calls, bitrefill, cr, intents, authority, landing, pay, rpc, order, rowOf, fetches, responses, net }
 }
 type F = Awaited<ReturnType<typeof fixture>>
 
@@ -997,5 +1017,97 @@ describe('managed marker on the Intents order (re-review)', () => {
     const v = (await f.api('GET', '/v1/orders/' + o.order_id)).json
     expect(v).toMatchObject({ fulfillment_status: 'review_required', case_reason: 'GIFT_MARKER_MISMATCH' })
     expect(v.next_action.type).not.toBe('pay')
+  })
+})
+
+
+describe('Cryptorefills confirmed purchase on the shared buyer ledger', () => {
+  async function setup(){
+    const f=await fixture({BITREFILL_API_KEY:undefined,GIFT_CRYPTOR_NEW_ORDERS:'true',GIFT_CRYPTOR_CHANNEL:'public',GIFT_CRYPTOR_PRODUCTS:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'})
+    await f.bind()
+    const form={provider:'cryptorefills',product_id:f.cr.product,brand:'Netflix',country:'US',face_amount:'30',source:{chainId:'8453',tokenSymbol:'USDC'},delivery:{channel:'email',email:f.cr.email}}
+    const quote=await f.api('POST','/v1/quotes',{body:form})
+    expect(quote.json).toMatchObject({provider:'cryptorefills',status:'payable',total:{amount:'30.08'}})
+    expect(quote.json.delivery.recipient_digest).toBe(await hash(quote.json.quote_id+'\0'+f.cr.email))
+    const detail=await f.api('GET','/v1/catalog/'+f.cr.product+'?provider=cryptorefills&country=US')
+    expect(detail.json).toMatchObject({provider:'cryptorefills',brand:'Netflix',purchase_status:'buyable'})
+    expect(f.calls['cr:POST:/v5/orders']??0).toBe(0)
+    const confirm=(idem='cr-confirm-key')=>f.api('POST','/v1/orders',{idem,body:{quote_id:quote.json.quote_id,payment_method:'wallet',delivery:{channel:'email'}}})
+    return {f,confirm}
+  }
+  it('creates once across keys, resumes after pause, hides another owner and privately delivers after payment',async()=>{
+    const {f,confirm}=await setup()
+    const [one,two]=await Promise.all([confirm(),confirm('cr-second-key')])
+    expect([one.status,two.status].sort()).toEqual([200,201])
+    const id=one.json.order_id
+    expect(id).toBe(two.json.order_id)
+    expect(f.calls['cr:POST:/v5/orders']).toBe(1)
+    const path='/v1/orders/'+id
+    expect((await f.api('GET',path,{cred:{jws:SUB2}})).status).toBe(404)
+    expect((await f.api('GET','/v1/orders',{cred:{jws:SUB2}})).json.orders).toEqual([])
+    f.env.GIFT_CRYPTOR_NEW_ORDERS='false'
+    expect((await confirm()).json.order_id).toBe(id)
+    expect((await f.api('GET',path)).json.next_action).toMatchObject({type:'pay',payment:{amount:'30.08',chainId:'8453'}})
+    f.cr.payment='PaymentReceived';f.cr.state='WaitingForDelivery';step()
+    expect((await f.api('GET',path)).json).toMatchObject({payment_status:'received',fulfillment_status:'processing'})
+    f.cr.state='Done';step()
+    expect((await f.api('GET',path)).json.next_action.type).toBe('open_owner_claim_page')
+    const pk=await newPasskey()
+    f.landing.signers.set(b64(pk.id),{key:pk.keys.publicKey,wallet:WALLET})
+    expect(f.responses.join('')).not.toContain(FAKE_CODE)
+    expect(f.responses.join('')).not.toContain(f.cr.email)
+    expect(f.responses.join('')).not.toContain(f.cr.token)
+    const storage=JSON.stringify([...f.store.data])
+    for(const secret of [f.cr.email,f.cr.token,FAKE_CODE])expect(storage).not.toContain(secret)
+    expect((await claimCode(f,id,pk)).json.code).toBe(FAKE_CODE)
+    expect(f.calls['cr:POST:/v5/orders']).toBe(1)
+  })
+  it('recovers an unknown create with no second POST and no supplier switch',async()=>{
+    const {f,confirm}=await setup()
+    f.cr.timeout=true
+    const a=await confirm(), b=await confirm('cr-recovery-key')
+    expect(a.json).toMatchObject({case_reason:'SUPPLIER_CREATE_OUTCOME_UNKNOWN',fulfillment_status:'review_required'})
+    expect(b.json.order_id).toBe(a.json.order_id)
+    expect(f.calls['cr:POST:/v5/orders']).toBe(1)
+    expect(f.calls['bitrefill:invoice']??0).toBe(0)
+  })
+  it('refuses changed settlement network and non-admitted categories before create',async()=>{
+    const {f,confirm}=await setup()
+    f.cr.method='USDC-MORPH'
+    expect((await confirm()).status).toBeGreaterThanOrEqual(400)
+    for(const brand of ['China Mobile','eSIM']){
+      const r=await f.api('POST','/v1/quotes',{body:{provider:'cryptorefills',product_id:f.cr.product,brand,country:'US',face_amount:'30',source:{chainId:'8453',tokenSymbol:'USDC'},delivery:{channel:'email',email:f.cr.email}}})
+      expect(r.status).toBe(422)
+    }
+    expect(f.calls['cr:POST:/v5/orders']??0).toBe(0)
+  })
+  it('rejects email on Bitrefill and chat on Cryptorefills before any purchase', async () => {
+    const f=await fixture({GIFT_CRYPTOR_NEW_ORDERS:'true',GIFT_CRYPTOR_CHANNEL:'public',GIFT_CRYPTOR_PRODUCTS:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'})
+    await f.bind()
+    const bf=(await f.api('POST','/v1/quotes',{body:quoteBody(BRANDS[0])})).json
+    const cr=(await f.api('POST','/v1/quotes',{body:{provider:'cryptorefills',product_id:f.cr.product,brand:'Netflix',country:'US',face_amount:'30',source:{chainId:'8453',tokenSymbol:'USDC'},delivery:{channel:'email',email:f.cr.email}}})).json
+    expect(bf.status).toBe('payable')
+    expect(cr.status).toBe('payable')
+    for (const [id,ch] of [[bf.quote_id,'email'],[cr.quote_id,'chat']]){
+      const result=await f.api('POST','/v1/orders',{idem:'wrong-channel-'+ch,body:{quote_id:id,payment_method:'wallet',delivery:{channel:ch}}})
+      expect([404,409,422]).toContain(result.status)
+      expect(result.json.order_id).toBeUndefined()
+    }
+    expect(f.calls['cr:POST:/v5/orders']??0).toBe(0)
+    expect(f.calls['intents:create']??0).toBe(0)
+    expect((await f.api('GET','/v1/orders')).json.orders).toHaveLength(0)
+  })
+  it('keeps a blocked payment receiver in review and recovers that order on repeat',async()=>{
+    const {f,confirm}=await setup()
+    f.cr.receiver=BASE_USDC
+    const a=await confirm(),b=await confirm()
+    expect(a.json).toMatchObject({case_reason:'SUPPLIER_ORDER_MISMATCH',next_action:{type:'contact_support'}})
+    expect(b.json.order_id).toBe(a.json.order_id)
+    expect(f.calls['cr:POST:/v5/orders']).toBe(1)
+  })
+  it.each(['rejected','changed'] as const)('validations returning %s require reconfirmation with zero external creates',async(reason)=>{
+    const {f,confirm}=await setup();f.cr[reason]=true
+    expect((await confirm()).json.error).toBe('REQUOTE_REQUIRED')
+    expect(f.calls['cr:POST:/v5/orders']??0).toBe(0)
   })
 })
