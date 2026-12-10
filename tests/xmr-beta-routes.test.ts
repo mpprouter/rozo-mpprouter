@@ -17,7 +17,9 @@ import {
   handleXmrBetaStatus,
   resetXmrStatusCache,
   resetXmrCorruptAlertThrottle,
+  xmrMerchantOf,
 } from '../src/routes/xmr-beta'
+import { isOpenRouterQuote } from '../src/routes/openclaw-attribution'
 import { createSwap, resetXmrProviderCaches } from '../src/routes/xmr-beta-providers'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { handleTronTonAlphaOption } from '../src/routes/tron-ton-alpha'
@@ -75,6 +77,8 @@ interface World {
   forceLookupMiss: boolean
   linkLookups: number
   linkState: 'ok' | 'paid' | 'expired' | 'missing'
+  /** Merchant name the link lookup (quote-invoice) returns. */
+  merchant: string
 }
 
 interface Gate { p: Promise<void>; open: () => void; reached: Promise<void>; hit: () => void }
@@ -120,6 +124,7 @@ function resetWorld(): void {
     forceLookupMiss: false,
     linkLookups: 0,
     linkState: 'ok',
+    merchant: 'OpenRouter, Inc',
   }
   kvHold = null
 }
@@ -145,8 +150,21 @@ function installFetch(): void {
       if (w.linkState === 'paid') return new Response('payment session is not payable: PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED', { status: 409 })
       if (w.linkState === 'expired') return new Response('payment link expired', { status: 410 })
       if (w.linkState === 'missing') return new Response('not found', { status: 404 })
-      const id = /pl_[A-Za-z0-9]+/.exec(String(body?.url ?? body?.payment_id ?? ''))?.[0] ?? PL
-      return jsonRes({ invoice: { amount: w.linkAmount }, merchant: 'OpenRouter, Inc', linkId: id })
+      const id = /pl_[A-Za-z0-9]+|paymentSession_[0-9a-f-]{36}/.exec(String(body?.url ?? body?.payment_id ?? ''))?.[0] ?? PL
+      return jsonRes({ invoice: { amount: w.linkAmount }, merchant: w.merchant, linkId: id })
+    }
+    if (url.includes('payments.coinbase.com/next-api/payment-sessions/')) {
+      // v3 payment session (the shape Venice links have, read live 2026-12-10).
+      const id = /paymentSession_[0-9a-f-]{36}/.exec(url)?.[0] ?? ''
+      return jsonRes({
+        paymentSessionId: id,
+        status: 'PAYMENT_SESSION_STATUS_CREATED',
+        amount: w.linkAmount,
+        asset: 'usdc',
+        createdAt: new Date(Date.now() - 60_000).toISOString(),
+        expiresAt: new Date(Date.now() + w.linkLifeMs).toISOString(),
+        customerDisplay: { merchantName: w.merchant },
+      })
     }
     if (url.includes('payments.coinbase.com/next-api/')) {
       const id = /pl_[A-Za-z0-9]+/.exec(url)?.[0] ?? PL
@@ -1549,6 +1567,121 @@ describe('link-first quote (founder change request 2026-12-09)', () => {
     const o = await order({ paymentLink: LINK, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
     expect(o.status).toBe(200)
     expect(o.body.estimatedUsdc).toMatch(/^\d+\.\d{2}$/)
+  })
+})
+
+describe('merchant allowlist: OpenRouter and Venice.ai (founder 2026-12-10)', () => {
+  const SESSION = 'paymentSession_0f6e4c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b'
+  const V3_LINK = `https://payments.coinbase.com/payment-sessions/${SESSION}`
+
+  it('xmrMerchantOf: OpenRouter keeps its matcher, Venice is one exact string, everything else is refused', () => {
+    for (const name of ['OpenRouter, Inc', 'OpenRouter Inc', 'OpenRouter, Inc.', 'openrouter', ' OpenRouter, Inc ']) {
+      expect(xmrMerchantOf(name), name).toBe('openrouter')
+    }
+    // Same verdict as the matcher OpenRouter was admitted with before Venice.
+    for (const name of ['OpenRouter, Inc', 'OpenRouter', 'Venice.ai', 'Porkbun,LLC', 'OpenRouter Labs']) {
+      expect(xmrMerchantOf(name) === 'openrouter', name).toBe(isOpenRouterQuote(name))
+    }
+    expect(xmrMerchantOf('Venice.ai')).toBe('venice')
+    for (const name of [
+      'venice.ai', 'VENICE.AI', 'Venice.ai ', ' Venice.ai', 'Venice.ai Inc', 'Venice AI', 'Venice', 'Venice.ai​',
+      'Vеnice.ai', // Cyrillic e
+      'Venice.ai, OpenRouter', 'Porkbun,LLC', 'Interserver Inc.', 'Unknown merchant', '', 'OpenRouter Labs',
+    ]) {
+      expect(xmrMerchantOf(name), JSON.stringify(name)).toBeNull()
+    }
+    expect(xmrMerchantOf(null)).toBeNull()
+    expect(xmrMerchantOf(undefined)).toBeNull()
+    expect(xmrMerchantOf(42)).toBeNull()
+  })
+
+  it('a Venice v3 link: quote, order and status work end to end, same pricing and app id as OpenRouter', async () => {
+    w.merchant = 'Venice.ai'
+    w.linkAmount = '50.00'
+    const q = await quote({ paymentLink: V3_LINK })
+    expect(q.status).toBe(200)
+    expect(q.body).toMatchObject({ ok: true, merchantName: 'Venice.ai', invoiceAmountUsd: '50.00', grossUsd: '51.50', requiredUsdc: '50.50', providerFeeBps: 300 })
+    const o = await order({ paymentLink: V3_LINK, refundAddress: REFUND, quoteId: q.body.quoteId, acceptedXmrAmount: q.body.xmrAmount, acceptedProvider: q.body.provider })
+    expect(o.status).toBe(200)
+    expect(o.body).toMatchObject({ merchantName: 'Venice.ai', invoiceAmountUsd: '50.00', depositAddress: DEPOSIT })
+    // The ordinary Rozo order: Coinbase line app id, bound to the session id,
+    // titled for Venice, USDC on the chosen chain.
+    expect(w.intentsCreates).toHaveLength(1)
+    const created = w.intentsCreates[0]
+    expect(created.appId).toBe('merchant_openrouter')
+    expect(created.orderId).toBe(SESSION)
+    expect(created.display.merchantName).toBe('Venice.ai')
+    expect(created.source.tokenSymbol).toBe('USDC')
+    expect(w.wagyuCreates).toHaveLength(1)
+    expect(w.wagyuCreates[0].toAddress).toBe(created.source.chainId === '8453' ? RECEIVE_BASE : RECEIVE_ARB)
+    const s = await status(o.body.orderId as string)
+    expect(s.body).toMatchObject({ ok: true, merchantName: 'Venice.ai', invoiceAmountUsd: '50.00', state: 'awaiting_deposit' })
+  })
+
+  it('Venice uses the same pricing as OpenRouter for the same invoice amount', async () => {
+    w.linkAmount = '120.00'
+    const or = await quote({ paymentLink: LINK })
+    w.merchant = 'Venice.ai'
+    const ve = await quote({ paymentLink: V3_LINK })
+    expect([or.status, ve.status]).toEqual([200, 200])
+    for (const k of ['credits', 'grossUsd', 'requiredUsdc', 'providerFeeBps', 'feeLabel', 'invoiceAmountUsd', 'creditsUsd']) {
+      expect(ve.body[k], k).toEqual(or.body[k])
+    }
+  })
+
+  it('any other Coinbase merchant, and lookalike names, are refused before any provider or order work', async () => {
+    for (const name of ['Porkbun,LLC', 'venice.ai', 'Venice.ai Inc', 'Venice AI', 'Vеnice.ai', 'Unknown merchant']) {
+      w.merchant = name
+      const calls = w.providerCalls
+      const q = await quote({ paymentLink: V3_LINK })
+      expect([q.status, q.body.code], name).toEqual([400, 'LINK_NOT_SUPPORTED'])
+      expect(q.body.message).toBe('XMR Beta supports OpenRouter and Venice payment links only.')
+      const o = await order({ paymentLink: V3_LINK, refundAddress: REFUND, quoteId: 'xq_000000000000000000000000', acceptedXmrAmount: '0.1', acceptedProvider: 'wagyu' })
+      expect([o.status, o.body.code], name).toEqual([400, 'LINK_NOT_SUPPORTED'])
+      expect(w.providerCalls, name).toBe(calls)
+    }
+    expect(w.intentsCreates).toHaveLength(0)
+    expect(w.wagyuCreates).toHaveLength(0)
+    expect(w.changenowCreates).toHaveLength(0)
+  })
+
+  it('a Venice link with too little life is refused with a Venice-specific message; the rule is the same 100 minutes', async () => {
+    w.merchant = 'Venice.ai'
+    w.linkLifeMs = 99 * 60_000
+    const short = await quote({ paymentLink: V3_LINK })
+    expect([short.status, short.body.code]).toEqual([422, 'LINK_EXPIRING'])
+    expect(short.body.message).toBe('This payment link expires too soon for an XMR payment. Create a new payment link on Venice and try again.')
+    w.linkLifeMs = 101 * 60_000
+    expect((await quote({ paymentLink: V3_LINK })).status).toBe(200)
+    // OpenRouter wording unchanged.
+    w.merchant = 'OpenRouter, Inc'
+    w.linkLifeMs = 99 * 60_000
+    expect((await quote({ paymentLink: LINK })).body.message).toBe('This payment link expires too soon for an XMR payment. Create a new payment link on OpenRouter and try again.')
+  })
+
+  it('Venice amounts: the same minimum and maximum apply; only the wording differs', async () => {
+    w.merchant = 'Venice.ai'
+    w.linkAmount = '29.99'
+    const small = await quote({ paymentLink: V3_LINK })
+    expect(small.body).toMatchObject({ code: 'AMOUNT_TOO_SMALL', minUsd: '30.00', message: 'The minimum XMR Beta payment is $30.00.' })
+    w.linkAmount = '30.00'
+    expect((await quote({ paymentLink: V3_LINK })).status).toBe(200)
+    w.linkAmount = '1165.05'
+    expect((await quote({ paymentLink: V3_LINK })).body.code).toBe('AMOUNT_TOO_LARGE')
+    w.merchant = 'OpenRouter, Inc'
+    w.linkAmount = '29.99'
+    expect((await quote({ paymentLink: LINK })).body.message).toBe('The minimum XMR Beta purchase is $30.00 of credits.')
+  })
+
+  it('a Rozo order re-read under another app id is still refused (app id check unchanged)', async () => {
+    w.merchant = 'Venice.ai'
+    const q = await quote({ paymentLink: V3_LINK })
+    expect(q.status).toBe(200)
+    const realSet = w.rows.set.bind(w.rows)
+    w.rows.set = ((k: string, v: any) => realSet(k, { ...v, appId: 'merchant_other' })) as any
+    const o = await order({ paymentLink: V3_LINK, refundAddress: REFUND, quoteId: q.body.quoteId, acceptedXmrAmount: q.body.xmrAmount, acceptedProvider: q.body.provider })
+    expect([o.status, o.body.code]).toEqual([502, 'ROZO_ORDER_FAILED'])
+    expect(w.wagyuCreates).toHaveLength(0)
   })
 })
 
