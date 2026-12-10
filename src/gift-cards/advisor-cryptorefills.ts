@@ -55,6 +55,7 @@ async function catalog(q: Query, fetcher: typeof fetch, method?: string, targetI
       const pm = pricing.payment_method
       if (pm !== q.coin && !pm.startsWith(q.coin+'-')) continue
       row.source = source.href
+      row.checked_at = new Date().toISOString()
       row.network = pm === q.coin ? (pm==='BTC'?'BITCOIN':null) : pm.slice(q.coin.length+1)
       row.supplier_points = decimal(pricing.points)
       row.price = decimal(pricing.coin_amount)

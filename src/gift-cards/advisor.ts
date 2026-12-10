@@ -44,8 +44,9 @@ export function compareTotals(offers:Offer[]) {
   return [...groups.entries()].flatMap(([key,rows])=>{
     if (new Set(rows.map(r=>r.provider)).size<2) return []
     rows.sort((a,b)=>units(a.total!)<units(b.total!)?-1:units(a.total!)>units(b.total!)?1:0)
+    const lowest = rows.filter((row,index) => rows.findIndex(r=>r.provider===row.provider)===index)
     const [, , ,spec,coin,network]=JSON.parse(key)
-    return [{spec,coin,network,ranked:rows.map(r=>({provider:r.provider,total:r.total})),difference:fromUnits(units(rows[rows.length-1].total!)-units(rows[0].total!))}]
+    return [{spec,coin,network,ranked:lowest.map(r=>({provider:r.provider,total:r.total})),difference:fromUnits(units(lowest[lowest.length-1].total!)-units(lowest[0].total!))}]
   })
 }
 

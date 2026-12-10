@@ -100,7 +100,7 @@ describe('read-only supplier advisor',()=>{
     const row={...publicOffer(q,'bitrefill',source,'sku','pkg'),stock:'available' as const,purchase_status:'eligible_for_quote' as const,
       face:'30',face_currency:'USD',network:'BASE',service_fee:'0.01',network_fee:'0',total:'30.100001'}
     const other={...row,provider:'cryptorefills' as const,total:'30.100000999999'}
-    expect(compareTotals([row,other,{...other,network:'MORPH'},{...other,face:'60'},{...other,total:null}])).toEqual([
+    expect(compareTotals([row,other,{...other,total:'42'},{...other,network:'MORPH'},{...other,face:'60'},{...other,total:null}])).toEqual([
       {spec:'30 USD',coin:'USDC',network:'BASE',ranked:[{provider:'cryptorefills',total:other.total},{provider:'bitrefill',total:row.total}],difference:'0.000000000001'}])
   })
 })
