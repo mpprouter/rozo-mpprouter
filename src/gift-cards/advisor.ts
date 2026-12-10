@@ -1,3 +1,4 @@
+import { netflixUsPlans } from './netflix-plans'
 import { timingSafeEqualStr } from '../utils/timing-safe'
 import { catalogProducts, cryptorefillsAdmitted, funderPrecheck, purchaseProductIds } from './purchase-config'
 import type { GiftEnv } from './auth'
@@ -71,9 +72,10 @@ export async function giftAdvisor(req:Request, env:AdvisorEnv, fetcher:typeof fe
   if (!timingSafeEqualStr(req.headers.get('x-gift-advisor-key'),env.GIFT_ADVISOR_KEY)) return reply({error:'unauthenticated'},401)
   const q=parseQuery(new URL(req.url).searchParams)
   if (!q) return reply({error:'invalid_query'},400)
-  const [bf,cr]=await Promise.all([
+  const [bf,cr,netflix_plans]=await Promise.all([
     collect(bitrefillOffers(q,env.GIFT_READONLY_BITREFILL_KEY??env.BITREFILL_API_KEY,fetcher)),
     collect(cryptorefillsOffers(q,fetcher)),
+    q.category==='gift_card' && q.country==='US' && q.brand==='Netflix' ? netflixUsPlans(fetcher) : null,
   ])
   const offers=[...bf.offers,...cr.offers]
   for (const r of bf.offers) {
@@ -91,7 +93,7 @@ export async function giftAdvisor(req:Request, env:AdvisorEnv, fetcher:typeof fe
     }
   }
   const fx=await indicativeFx(offers,q,fetcher)
-  return reply({checked_at:new Date().toISOString(),providers:{bitrefill:{status:bf.status},cryptorefills:{status:cr.status}},
+  return reply({checked_at:new Date().toISOString(),netflix_plans,providers:{bitrefill:{status:bf.status},cryptorefills:{status:cr.status}},
     offers:offers.map(r=>({...r,indicative_price_usdc:r.price && r.coin==='BTC' && fx
       ? fromUnits(units(r.price)*units(fx.rate)/10n**12n) : r.coin==='USDC'?r.price:null})),fx,comparison:compareTotals(offers)})
 }

@@ -17,6 +17,7 @@ function providers(cr:unknown= [group], bf:unknown={data:bfProduct}) {
     expect(init?.redirect).toBe('error')
     const u=new URL(String(url))
     calls.push(u.hostname+u.pathname)
+    if (u.hostname==='help.netflix.com') return new Response('Pricing (US Dollar) <b>Standard with ads</b>: $10.01 / month Standard: $20.02 / month Premium: $30.03 / month')
     if (u.hostname==='api.coinbase.com') return Response.json({data:{currency:'BTC',rates:{USDC:'50000'}}})
     if (u.hostname==='api.bitrefill.com') return bf instanceof Response ? bf : Response.json(bf)
     expect(u.hostname).toBe('api.cryptorefills.com')
@@ -41,7 +42,7 @@ describe('read-only supplier advisor',()=>{
       const ok=await worker.fetch(request(us),env as never,context as never)
       expect(ok.status).toBe(200)
       expect((await ok.json() as any).offers).toHaveLength(2)
-      expect(calls).toHaveLength(3)
+      expect(calls).toHaveLength(4)
     } finally {vi.unstubAllGlobals()}
   })
   it('preserves original quote currencies, timestamps the conversion, and never ranks incomplete totals',async()=>{
@@ -49,10 +50,11 @@ describe('read-only supplier advisor',()=>{
     const res=await giftAdvisor(request(us),env,fetcher)
     const out=await res.json() as any
     expect(out.providers).toEqual({bitrefill:{status:'ok'},cryptorefills:{status:'ok'}})
+    expect(out.netflix_plans).toMatchObject({ads:'10.01',standard:'20.02',premium:'30.03',source:'https://help.netflix.com/en/node/24926/us'})
     expect(out.fx).toMatchObject({rate:'50000',from:'BTC',to:'USDC',source:expect.stringMatching(/^https:\/\/api.coinbase.com/)})
     expect(out.offers[0]).toMatchObject({coin:'BTC',price:'0.00063256',price_as_of:null,indicative_price_usdc:'31.628',total:null,purchase_status:'reference_only'})
     expect(out.comparison).toEqual([])
-    expect(calls).toHaveLength(3)
+    expect(calls).toHaveLength(4)
   })
   it('survives one upstream failure and excludes sold-out offers from ranking',async()=>{
     const {fetcher}=providers([{...group,is_out_of_stock:true}],new Response(null,{status:403}))
@@ -102,6 +104,17 @@ describe('read-only supplier advisor',()=>{
     const other={...row,provider:'cryptorefills' as const,total:'30.100000999999'}
     expect(compareTotals([row,other,{...other,total:'42'},{...other,network:'MORPH'},{...other,face:'60'},{...other,total:null}])).toEqual([
       {spec:'30 USD',coin:'USDC',network:'BASE',ranked:[{provider:'cryptorefills',total:other.total},{provider:'bitrefill',total:row.total}],difference:'0.000000000001'}])
+  })
+})
+
+describe('Netflix US plan readback',()=>{
+  it('preserves both catalogs if Netflix changes its markup or becomes unavailable',async()=>{
+    const {fetcher}=providers()
+    const changing:typeof fetch=(url,init)=>String(url).includes('help.netflix.com') ?
+      Promise.resolve(new Response('wrong currency or stale markup')) : fetcher(url,init)
+    const result=await (await giftAdvisor(request(us),env,changing)).json() as any
+    expect(result.netflix_plans).toBeNull()
+    expect(result.offers).toHaveLength(2)
   })
 })
 
