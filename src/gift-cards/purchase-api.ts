@@ -341,6 +341,7 @@ export class PurchaseLedger {
     }
   }
   private async catalog(ctx: Ctx, q: URLSearchParams): Promise<Response> {
+    if (q.get('provider')!=='cryptorefills' && !pilotConfig(this.env)) return perr(503,'PURCHASE_PAUSED')
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
     if(q.get('provider')==='cryptorefills')return this.cryptorefills.catalog(q)
@@ -368,6 +369,7 @@ export class PurchaseLedger {
     return pjson({ items })
   }
   private async catalogDetail(ctx: Ctx, productId: string,params:URLSearchParams): Promise<Response> {
+    if (params.get('provider')!=='cryptorefills' && !pilotConfig(this.env)) return perr(503,'PURCHASE_PAUSED')
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
     if(params.get('provider')==='cryptorefills')return this.cryptorefills.catalog(params,productId)
@@ -434,6 +436,7 @@ export class PurchaseLedger {
       const wallet=await this.eligibleWallet(ctx)
       return wallet?this.cryptorefills.quote(ctx.owner,wallet,b):perr(404,'NOT_FOUND')
     }
+    if (!pilotConfig(this.env)) return perr(503,'PURCHASE_PAUSED')
     if(b.provider==='bitrefill'){const {provider,...selection}=b;b=selection}
     const missing = ['product_id', 'package_id', 'source'].filter(k => absent(b[k]))
     if (missing.length) return perr(422, 'INPUT_REQUIRED', { fields: missing })
@@ -600,6 +603,7 @@ export class PurchaseLedger {
     // payment method or delivery on an ordered quote is a 409 here.
     const recovered = await this.recoverOrder(ctx, idem, byQuote, fp)
     if (recovered) return recovered
+    if (!pilotConfig(this.env)) return perr(503,'PURCHASE_PAUSED')
     if (b.payment_method !== 'wallet') return perr(422, 'INPUT_REQUIRED', { fields: ['payment_method'], allowed: { payment_method: ['wallet'] } })
     if (delivery.channel !== 'chat') return perr(422, 'INPUT_REQUIRED', { fields: ['delivery'], allowed: { delivery: [{ channel: 'chat' }] } })
     const q = await this.store.get<Quote>('pq:' + qid)
@@ -894,7 +898,7 @@ export class PurchaseLedger {
 
   /** Alarm: bounded batch of funder orders with pending work, plus slot hygiene. */
   async alarm() {
-    await this.cryptorefills.alarm()
+    try { await this.cryptorefills.alarm() } catch { /* isolate supplier storage and polling failures */ }
     await this.releaseStaleInvoices()
     const all = await this.store.get<string[]>('purchase-active') ?? []
     if (!all.length) return

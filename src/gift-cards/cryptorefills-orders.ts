@@ -3,6 +3,7 @@
 import { CR_QUOTE_FIELDS, CR_QUOTE_SCHEMA } from './cryptorefills-schema'
 import { hash, type GiftEnv } from './auth'
 import { cryptorefillsOffers, readCryptorefillsSelection } from './advisor-cryptorefills'
+import { parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { bitrefillReceiverRefusal } from '../routes/bitrefill-binding'
 import { PILOT_ASSETS, purchaseIdentityConfig } from './pilot'
 import { cryptorefillsAdmitted } from './purchase-config'
@@ -11,7 +12,9 @@ import {
   pjson,
   perr,
   PURCHASE_INVOICE_RATE_PER_HOUR,
+  PURCHASE_INVOICE_RATE_PER_DAY,
   PURCHASE_QUOTE_TTL_MS,
+  PURCHASE_MIN_PAY_WINDOW_MS,
   type PurchaseHost,
 } from './purchase-api'
 
@@ -37,7 +40,7 @@ type Quote = {
   channel: Channel
   total: string
   dynamic: boolean
-  contact: Seal
+  contact?: Seal
   expires: number
 }
 export type CrOrder = {
@@ -60,6 +63,8 @@ export type CrOrder = {
     | 'claimed'
     | 'expired'
     | 'manual_review'
+    | 'closed'
+    | 'refund_review'
   upstream_id?: string
   access?: Seal
   receiver?: string
@@ -95,9 +100,9 @@ async function unseal(key: CryptoKey, id: string, sealed: Seal) {
 }
 async function request(env: GiftEnv, channel: Channel, path: string, body?: Bag): Promise<Bag> {
   const headers: Record<string, string> = { Accept: 'application/json', 'Content-Type': 'application/json' }
-  if (env.CRYPTOR_PARTNER_ID) headers['X-Cr-Application'] = env.CRYPTOR_PARTNER_ID
   if (channel === 'partner') {
     if (!env.CRYPTOR_PARTNER_TOKEN || !env.CRYPTOR_PARTNER_ID) throw Error('partner unavailable')
+    headers['X-Cr-Application'] = env.CRYPTOR_PARTNER_ID
     headers['X-CR-API-Auth-Token'] = env.CRYPTOR_PARTNER_TOKEN
   }
   const r = await fetch(ORIGIN + path, {
@@ -174,6 +179,25 @@ async function validate(env: GiftEnv, q: Quote, email: string) {
     !!line(data, q, email)
   )
 }
+/** Epoch seconds or an explicitly zoned ISO timestamp from the specific supplier order. */
+function paymentDeadline(data: Bag, openedAt: number, channel: Channel): number | null {
+  const created = typeof data.created_at === 'number' ? data.created_at * 1000 : NaN
+  if (!Number.isSafeInteger(created) || created > Date.now() + 1000 || created < openedAt - 60000) return null
+  const raw = data.expires_at
+  const expires =
+    typeof raw === 'number'
+      ? raw * 1000
+      : typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(raw)
+        ? Date.parse(raw)
+        : NaN
+  // Public v5 direct wallet orders have a documented 30-minute window.
+  // The partner contract does not establish the same fallback.
+  const publicWindow = created + 30 * 60000
+  if (raw === undefined) return channel === 'public' ? publicWindow - PURCHASE_MIN_PAY_WINDOW_MS : null
+  if (!Number.isSafeInteger(expires) || expires <= Date.now()) return null
+  return Math.min(expires, publicWindow) - PURCHASE_MIN_PAY_WINDOW_MS
+}
+
 function supplierView(q: Quote) {
   return {
     provider: q.provider,
@@ -192,6 +216,21 @@ export class CryptorefillsOrders {
   constructor(private host: PurchaseHost) {}
   private get s() {
     return this.host.store
+  }
+  private async admitQuote(owner: string) {
+    const now = Date.now(),
+      hour = Math.floor(now / 3600000),
+      day = Math.floor(now / 86400000)
+    return this.s.transaction(async (tx) => {
+      const buyerKey = 'cr-hour:' + owner
+      const buyer = await tx.get<{ window: number; count: number }>(buyerKey)
+      const global = await tx.get<{ window: number; count: number }>('cr-day')
+      const used = buyer?.window === hour ? buyer.count : 0,
+        daily = global?.window === day ? global.count : 0
+      if (used >= PURCHASE_INVOICE_RATE_PER_HOUR || daily >= PURCHASE_INVOICE_RATE_PER_DAY) return false
+      await tx.put({ [buyerKey]: { window: hour, count: used + 1 }, 'cr-day': { window: day, count: daily + 1 } })
+      return true
+    })
   }
   /** The shared catalog's explicit provider filter; list only admitted SKUs. */
   async catalog(params: URLSearchParams, productId?: string): Promise<Response> {
@@ -263,6 +302,7 @@ export class CryptorefillsOrders {
     const channel = this.host.env.GIFT_CRYPTOR_CHANNEL
     if ((channel !== 'public' && channel !== 'partner') || !cryptorefillsAdmitted(this.host.env, product))
       return perr(503, 'PURCHASE_PAUSED')
+    if (!(await this.admitQuote(owner))) return perr(429, 'RATE_LIMITED')
     try {
       const selection = await readCryptorefillsSelection({
         country,
@@ -273,13 +313,9 @@ export class CryptorefillsOrders {
         payment_method: 'USDC-BASE',
       })
       if (selection.delivery_type !== 'by_email') return perr(422, 'UNSUPPORTED_DELIVERY')
-      const amt = exactDecimal(selection.price)
-      if (
-        amt === null ||
-        amt <= 0n ||
-        amt > purchaseIdentityConfig(this.host.env)!.maxFaceAtomic * 1000000000000n ||
-        !/^\d+(?:\.\d{1,6})?$/.test(selection.price)
-      )
+      if (!/^\d+(?:\.\d{1,6})?$/.test(selection.price)) return perr(409, 'REQUOTE_REQUIRED')
+      const amount = parseUsdcAtomic(selection.price)
+      if (amount <= 0n || amount > purchaseIdentityConfig(this.host.env)!.maxFaceAtomic)
         return perr(409, 'REQUOTE_REQUIRED')
       const id = crypto.randomUUID()
       const q: Quote = {
@@ -299,15 +335,10 @@ export class CryptorefillsOrders {
         expires: Date.now() + PURCHASE_QUOTE_TTL_MS,
       }
       if (!(await validate(this.host.env, q, email))) return perr(409, 'VALIDATION_FAILED')
-      // Unconfirmed quotes contain a private recipient. Keep only live quotes for this buyer.
       await this.s.transaction(async (tx) => {
-        const index = 'cr-pending-quotes:' + owner
-        const pending = (await tx.get<{ id: string; expires: number }[]>(index)) ?? []
-        const live = pending.filter((entry) => entry.expires > Date.now())
-        for (const entry of pending) if (entry.expires <= Date.now()) await tx.delete('crq:' + entry.id)
-        // Bounded with the same quota as provider invoice attempts.
-        if (live.length >= PURCHASE_INVOICE_RATE_PER_HOUR) throw Error('quote limit reached')
-        await tx.put({ ['crq:' + id]: q, [index]: [...live, { id, expires: q.expires }] })
+        const pending = (await tx.get<{ id: string; expires: number }[]>('cr-pending')) ?? []
+        await tx.put({ ['crq:' + id]: q, 'cr-pending': [...pending, { id, expires: q.expires }] })
+        if ((await tx.getAlarm()) === null) await tx.setAlarm(Date.now() + 60000)
       })
       return pjson({
         ...supplierView(q),
@@ -346,6 +377,8 @@ export class CryptorefillsOrders {
     if (q.channel !== this.host.env.GIFT_CRYPTOR_CHANNEL || !cryptorefillsAdmitted(this.host.env, q.product_id))
       return perr(503, 'PURCHASE_PAUSED')
     if (q.expires <= Date.now() || (await eligible()) !== q.wallet) return perr(409, 'REQUOTE_REQUIRED')
+    if (!q.contact || parseUsdcAtomic(q.total) > purchaseIdentityConfig(this.host.env)!.maxFaceAtomic)
+      return perr(409, 'REQUOTE_REQUIRED')
     const email = await unseal(await this.host.contentKey(), 'contact:' + qid, q.contact)
     try {
       const fresh = await readCryptorefillsSelection({
@@ -395,9 +428,9 @@ export class CryptorefillsOrders {
       const link = { fp, oid: id }
       await tx.put({
         ['o:' + id]: o,
-        ['cr-pending-quotes:' + owner]: (
-          (await tx.get<{ id: string; expires: number }[]>('cr-pending-quotes:' + owner)) ?? []
-        ).filter((entry) => entry.id !== qid),
+        'cr-pending': ((await tx.get<{ id: string; expires: number }[]>('cr-pending')) ?? []).filter(
+          (entry) => entry.id !== qid,
+        ),
         [idem]: link,
         [byQuote]: link,
         ['purchase-orders:' + owner]: [...((await tx.get<string[]>('purchase-orders:' + owner)) ?? []), id],
@@ -434,15 +467,15 @@ export class CryptorefillsOrders {
       )
         await this.patch(o, { ...meta, state: 'manual_review', case_reason: 'SUPPLIER_ORDER_MISMATCH' })
       else {
-        const started = Number(data.created_at) * 1000
-        if (!Number.isSafeInteger(started) || started > Date.now() + 1000 || started < o.created - 60000)
+        const deadline = paymentDeadline(data, o.created, q.channel)
+        if (!deadline || deadline <= Date.now())
           await this.patch(o, { ...meta, state: 'manual_review', case_reason: 'SUPPLIER_WINDOW_UNKNOWN' })
         else
           await this.patch(o, {
             ...meta,
             state: 'awaiting_payment',
             receiver: data.wallet_address,
-            pay_by: started + 30 * 60000,
+            pay_by: deadline,
           })
       }
     } catch {
@@ -462,6 +495,14 @@ export class CryptorefillsOrders {
     return this.s.transaction(async (tx) => {
       const cur = await tx.get<CrOrder>('o:' + o.order_id)
       if (cur?.settlement !== 'cryptorefills' || cur.state !== o.state || cur.changed !== o.changed) return
+      if (patch.state === 'ready' || patch.state === 'expired') {
+        const q = await tx.get<Quote>('crq:' + o.quote_id)
+        if (q?.contact) {
+          const { contact, ...receipt } = q
+          await tx.put('crq:' + o.quote_id, receipt)
+        }
+        patch = { ...patch, access: undefined }
+      }
       await tx.put('o:' + o.order_id, { ...cur, ...patch, changed: Math.max(Date.now(), cur.changed + 1) })
     })
   }
@@ -494,7 +535,13 @@ export class CryptorefillsOrders {
         })
       return
     }
-    if (!o.access || !o.upstream_id || ['manual_review', 'expired'].includes(o.state)) return
+    if (
+      !q.contact ||
+      !o.access ||
+      !o.upstream_id ||
+      ['manual_review', 'closed', 'refund_review', 'expired'].includes(o.state)
+    )
+      return
     const due = await this.s.transaction(async (tx) => {
       const last = (await tx.get<number>('ppoll:' + o.order_id)) ?? 0
       if (Date.now() - last < 10000) return false
@@ -515,6 +562,22 @@ export class CryptorefillsOrders {
       return
     }
     if (
+      o.state === 'awaiting_payment' &&
+      data.order_state === 'WaitingForPayment' &&
+      data.payment_state === 'WalletCreated' &&
+      data.expires_at !== undefined
+    ) {
+      const deadline = paymentDeadline(data, o.created, q.channel)
+      if (!deadline || deadline <= Date.now()) {
+        await this.patch(o, { state: 'manual_review', case_reason: 'SUPPLIER_WINDOW_UNKNOWN' })
+        return
+      }
+      if (o.pay_by && deadline < o.pay_by) {
+        await this.patch(o, { pay_by: deadline, status_unavailable_since: undefined })
+        return
+      }
+    }
+    if (
       o.status_unavailable_since &&
       data.order_state === 'WaitingForPayment' &&
       o.state === 'awaiting_payment' &&
@@ -524,6 +587,12 @@ export class CryptorefillsOrders {
       return
     }
     const state = data.order_state
+    // A partial transfer is no longer an ordinary unpaid invoice. Keep the
+    // supplier reference; never ask the buyer to pay the original total again.
+    if (state === 'PartialPaymentStarted' || data.payment_state === 'PartialPaymentStarted') {
+      await this.patch(o, { state: 'manual_review', case_reason: 'SUPPLIER_PARTIAL_PAYMENT' })
+      return
+    }
     if (
       ['Expired', 'PaymentFailed', 'PaymentSetupFailed', 'Refunded', 'Canceled', 'WaitingForManualAction'].includes(
         String(state),
@@ -535,7 +604,7 @@ export class CryptorefillsOrders {
       })
       return
     }
-    if (state === 'PaymentStarted' || data.payment_state === 'PartialPaymentStarted') {
+    if (state === 'PaymentStarted') {
       if (!o.paid) await this.patch(o, { state: 'payment_started' })
       return
     }
@@ -569,19 +638,20 @@ export class CryptorefillsOrders {
     return {
       ...supplierView(q),
       order_id: o.order_id,
+      quote_id: q.quote_id,
       order_state: o.state,
       payment_status: o.paid
         ? 'received'
         : o.state === 'expired'
           ? 'expired'
-          : o.state === 'manual_review'
+          : ['manual_review', 'refund_review'].includes(o.state)
             ? 'review_required'
             : 'awaiting_funds',
       fulfillment_status: ready
         ? 'ready_to_claim'
         : o.state === 'claimed'
           ? 'completed'
-          : o.state === 'manual_review'
+          : ['manual_review', 'refund_review'].includes(o.state)
             ? 'review_required'
             : o.paid
               ? 'processing'
@@ -605,11 +675,11 @@ export class CryptorefillsOrders {
           }
         : ready
           ? { type: 'open_owner_claim_page', url: this.host.env.GIFT_CLAIM_ORIGIN + '/claim-pk/' + o.order_id }
-          : o.state === 'manual_review'
+          : ['manual_review', 'refund_review'].includes(o.state)
             ? { type: 'contact_support' }
             : o.state === 'expired'
               ? { type: 'requote' }
-              : o.state === 'claimed'
+              : ['claimed', 'closed'].includes(o.state)
                 ? { type: 'none' }
                 : { type: 'wait', poll_after_seconds: 15 },
     }
@@ -626,18 +696,40 @@ export class CryptorefillsOrders {
     return pjson(await this.view(o, q), status)
   }
   async alarm() {
+    try {
+      await this.s.transaction(async (tx) => {
+        const pending = (await tx.get<{ id: string; expires: number }[]>('cr-pending')) ?? []
+        const expired = pending.filter((x) => x.expires <= Date.now())
+        if (!expired.length) return
+        for (const entry of expired) await tx.delete('crq:' + entry.id)
+        await tx.put(
+          'cr-pending',
+          pending.filter((x) => x.expires > Date.now()),
+        )
+      })
+    } catch {
+      /* Cleanup can retry independently of active orders. */
+    }
     const ids = (await this.s.get<string[]>('cr-active')) ?? []
     for (const id of ids) {
-      const o = await this.s.get<CrOrder>('o:' + id),
-        q = o && (await this.s.get<Quote>('crq:' + o.quote_id))
-      if (o && q) await this.refreshSafe(o, q)
-      if (!o || ['expired', 'manual_review'].includes(o.state) || (o.state === 'claimed' && !o.delivery))
-        await this.s.transaction(async (tx) => {
-          await tx.put(
-            'cr-active',
-            ((await tx.get<string[]>('cr-active')) ?? []).filter((x) => x !== id),
-          )
-        })
+      try {
+        const o = await this.s.get<CrOrder>('o:' + id),
+          q = o && (await this.s.get<Quote>('crq:' + o.quote_id))
+        if (o && q) await this.refreshSafe(o, q)
+        if (
+          !o ||
+          ['expired', 'manual_review', 'closed', 'refund_review'].includes(o.state) ||
+          (o.state === 'claimed' && !o.delivery)
+        )
+          await this.s.transaction(async (tx) => {
+            await tx.put(
+              'cr-active',
+              ((await tx.get<string[]>('cr-active')) ?? []).filter((x) => x !== id),
+            )
+          })
+      } catch {
+        /* One storage or supplier failure must not block other orders. */
+      }
     }
   }
 }

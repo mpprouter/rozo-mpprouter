@@ -247,6 +247,24 @@ the encrypted card. An unknown create without an upstream ID stays in manual
 review because the supplier documents no idempotent create or query by local
 ID. Resolve against the supplier before making a replacement purchase.
 
+Both providers share the existing lifetime pilot order budget (`GIFT_PILOT_MAX_ORDERS`).
+A confirmed reservation consumes a slot, including an expired or completed
+order. An authorized operator can explicitly release a reviewed slot using the
+existing signed resolution flow. Buyer retries recover the original reservation.
+
+For public v5 direct-wallet orders, the supplier gives buyers 30 minutes from
+order creation. The Router uses the supplier's creation timestamp and honors
+an earlier explicit expiry. It stops displaying payment instructions five
+minutes before the cutoff. Partner orders require an explicit deadline.
+After a partial payment the buyer receives a support action on the original
+order. See the [Cryptorefills developer reference](https://www.cryptorefills.com/en/api-docs/developers).
+
+Quote admission is rate limited before supplier validation. The order alarm
+deletes expired unused quotes, including their encrypted recipients. On delivery
+or confirmed expiry the Router drops the encrypted recipient and supplier
+order token. Orders in review retain encrypted reconciliation data. The
+recipient digest belongs only in the private quote response.
+
 The tested purchase category is an admitted Netflix gift card. eSIMs and
 mobile top-ups remain reference-only pending validation of installation payloads
 and operator-specific fulfillment receipts. Network, fees, source and
