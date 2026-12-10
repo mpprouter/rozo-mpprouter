@@ -1,6 +1,7 @@
 /**
- * XMR Beta: pay an OpenRouter Coinbase invoice with Monero through a
- * third-party swap provider (Wagyu or ChangeNOW, auto-routed).
+ * XMR Beta: pay an OpenRouter or Venice.ai Coinbase invoice with Monero
+ * through a third-party swap provider (Wagyu or ChangeNOW, auto-routed).
+ * The merchant allowlist is XMR-only (xmrMerchantOf below).
  *
  *   POST /v1/services/rozo-agent-api/xmr-beta/quote   read-only, creates nothing
  *   POST /v1/services/rozo-agent-api/xmr-beta/order   at most ONE swap per link
@@ -240,6 +241,32 @@ function background(p: Promise<unknown>, waitUntil?: WaitUntil): Promise<void> {
 
 // ── Payment link ─────────────────────────────────────────────────────────────
 
+/**
+ * Merchants XMR Beta pays. XMR-only: the ordinary checkout path pays any
+ * Coinbase merchant, and create-invoice keeps using isOpenRouterQuote for
+ * attribution, unchanged.
+ *
+ * Matched on the merchant name returned by the link lookup (quote-invoice),
+ * which is the name Coinbase itself shows for the link
+ * (customerDisplay.merchantName on v3 sessions, merchant.name on v1 links),
+ * never on anything the user typed. OpenRouter keeps exactly the matcher it
+ * was admitted with before Venice was added. Venice is one exact,
+ * case-sensitive string: no trimming, no case folding, no substring, so a
+ * lookalike name ("venice.ai", "Venice.ai Inc", "Venice AI") is refused.
+ * Any other merchant is refused.
+ */
+export type XmrMerchant = 'openrouter' | 'venice'
+export const XMR_VENICE_MERCHANT_NAME = 'Venice.ai'
+const XMR_MERCHANT_LABEL: Readonly<Record<XmrMerchant, string>> = { openrouter: 'OpenRouter', venice: 'Venice' }
+const SUPPORTED_LINKS_MESSAGE = 'XMR Beta supports OpenRouter and Venice Coinbase payment links only.'
+
+export function xmrMerchantOf(merchant: unknown): XmrMerchant | null {
+  if (typeof merchant !== 'string') return null
+  if (isOpenRouterQuote(merchant)) return 'openrouter'
+  if (merchant === XMR_VENICE_MERCHANT_NAME) return 'venice'
+  return null
+}
+
 interface ResolvedLink {
   linkId: string
   url: string
@@ -249,19 +276,19 @@ interface ResolvedLink {
   test: boolean
 }
 
-/** The OpenRouter Coinbase link, its authoritative amount and enough life left. */
+/** An allowlisted merchant's Coinbase link, its authoritative amount and enough life left. */
 async function resolveLink(env: Env, rawUrl: unknown): Promise<{ ok: true; link: ResolvedLink } | { ok: false; res: Response }> {
   const bad = (status: number, code: string, message: string) => ({ ok: false as const, res: fail(status, code, message) })
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return bad(400, 'INVALID_LINK', 'Paste the OpenRouter payment link.')
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return bad(400, 'INVALID_LINK', 'Paste the OpenRouter or Venice payment link.')
   const { normalized, error, provider_detected } = normalizePayInvoiceBody({ url: rawUrl })
   if (!normalized || error) return bad(400, 'INVALID_LINK', 'Could not read the payment link.')
   if (provider_detected === 'stripe_crypto') {
-    return bad(400, 'LINK_NOT_SUPPORTED', 'XMR Beta supports OpenRouter Coinbase payment links only.')
+    return bad(400, 'LINK_NOT_SUPPORTED', SUPPORTED_LINKS_MESSAGE)
   }
   const paymentId = 'payment_id' in normalized ? String(normalized.payment_id) : null
   if (paymentId !== null && isTestPaymentId(paymentId)) {
     if (env.XMR_BETA_ALLOW_TEST_LINKS !== 'true') {
-      return bad(400, 'LINK_NOT_SUPPORTED', 'XMR Beta supports OpenRouter Coinbase payment links only.')
+      return bad(400, 'LINK_NOT_SUPPORTED', SUPPORTED_LINKS_MESSAGE)
     }
     const cents = await verifyTestPaymentId(env.ROZO_TEST_LINK_SECRET, paymentId)
     if (cents === null) return bad(400, 'INVALID_LINK', 'Invalid test payment id.')
@@ -301,16 +328,18 @@ async function resolveLink(env: Env, rawUrl: unknown): Promise<{ ok: true; link:
   if (!COINBASE_INVOICE_KEY.test(linkId) || !merchant || !amount) {
     return bad(502, 'QUOTE_FETCH_FAILED', 'Could not read the payment link right now. Try again shortly.')
   }
-  if (!isOpenRouterQuote(merchant)) {
-    return bad(400, 'LINK_NOT_SUPPORTED', 'XMR Beta supports OpenRouter payment links only.')
+  const xmrMerchant = xmrMerchantOf(merchant)
+  if (xmrMerchant === null) {
+    return bad(400, 'LINK_NOT_SUPPORTED', 'XMR Beta supports OpenRouter and Venice payment links only.')
   }
   const creditsCents = invoiceAmountToCents(amount)
   if (creditsCents === null) return bad(400, 'LINK_NOT_SUPPORTED', 'This payment link amount is not supported.')
-  // The link must outlive deposit + swap + settlement. Unknown expiry fails closed.
+  // The link must outlive deposit + swap + settlement. Unknown expiry fails
+  // closed. Same rule for every merchant (read from Coinbase, not the user).
   const expiresAt = await resolveCoinbaseLinkExpiry(linkId)
   const life = expiresAt ? Date.parse(expiresAt) - Date.now() : NaN
   if (!Number.isFinite(life) || life < XMR_MIN_LINK_LIFE_MS) {
-    return bad(422, 'LINK_EXPIRING', 'This payment link expires too soon for an XMR payment. Create a new payment link on OpenRouter and try again.')
+    return bad(422, 'LINK_EXPIRING', `This payment link expires too soon for an XMR payment. Create a new payment link on ${XMR_MERCHANT_LABEL[xmrMerchant]} and try again.`)
   }
   return { ok: true, link: { linkId, url: rawUrl.trim(), creditsCents, amount, merchant, test: false } }
 }
@@ -367,7 +396,12 @@ export async function computeQuote(
   const limits = xmrLimits(env)
   const minUsd = centsToUsd(limits.minCreditsCents)
   if (creditsCents < limits.minCreditsCents) {
-    return { ok: false, res: fail(422, 'AMOUNT_TOO_SMALL', `The minimum XMR Beta purchase is $${minUsd} of credits.`, { minUsd }) }
+    // Same minimum for every merchant: it applies to the invoice amount. Only
+    // OpenRouter's invoice is a purchase of credits.
+    const message = xmrMerchantOf(merchant) === 'venice'
+      ? `The minimum XMR Beta payment is $${minUsd}.`
+      : `The minimum XMR Beta purchase is $${minUsd} of credits.`
+    return { ok: false, res: fail(422, 'AMOUNT_TOO_SMALL', message, { minUsd }) }
   }
   const grossCents = grossCentsFor(creditsCents)
   if (grossCents > limits.maxGrossCents) {
@@ -766,6 +800,8 @@ async function ensureRozoOrder(
     row &&
     status === 'payment_unpaid' &&
     typeof row.orderId === 'string' && baseLinkIdOf(row.orderId) === link.linkId &&
+    // create-invoice books every Coinbase-link order under OPENROUTER_APP_ID,
+    // whatever the merchant (Venice links included), so this holds for both.
     row.appId === OPENROUTER_APP_ID &&
     String(rs.chainId) === String(chainId) &&
     String(rs.tokenSymbol ?? '').toUpperCase() === 'USDC' &&
