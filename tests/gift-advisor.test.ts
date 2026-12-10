@@ -30,6 +30,20 @@ function request(query:string, method='GET', auth=key) {
 }
 const us='category=gift_card&brand=Netflix&country=US&face=30&coin=USDC&network=BASE'
 describe('read-only supplier advisor',()=>{
+  it('routes the normal Worker GET through its server-key gate', async()=>{
+    const worker=(await import('../src/index')).default
+    const {fetcher,calls}=providers(), context={waitUntil:()=>{},passThroughOnException:()=>{}}
+    vi.stubGlobal('fetch',fetcher)
+    try {
+      const blocked=await worker.fetch(request(us,'GET','wrong'),env as never,context as never)
+      expect(blocked.status).toBe(401)
+      expect(calls).toEqual([])
+      const ok=await worker.fetch(request(us),env as never,context as never)
+      expect(ok.status).toBe(200)
+      expect((await ok.json() as any).offers).toHaveLength(2)
+      expect(calls).toHaveLength(3)
+    } finally {vi.unstubAllGlobals()}
+  })
   it('preserves original quote currencies, timestamps the conversion, and never ranks incomplete totals',async()=>{
     const {fetcher,calls}=providers()
     const res=await giftAdvisor(request(us),env,fetcher)
