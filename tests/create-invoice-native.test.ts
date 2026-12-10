@@ -786,6 +786,44 @@ describe('rotating an unpaid order to or from a native coin', () => {
     expect(json.sourceRotated).toBe(true)
   })
 
+  describe('keepExistingSource: true', () => {
+    for (const [label, existing, requested, mkEnv] of [
+      ['stablecoin -> native', stableRow, { chainId: '56', tokenSymbol: 'BNB' }, env],
+      ['native -> stablecoin', nativeRow, { chainId: '8453', tokenSymbol: 'USDC' }, env],
+      ['stablecoin -> Lightning', stableRow, { chainId: 'lightning', tokenSymbol: 'BTC' }, env],
+      ['Lightning -> stablecoin (rotate-out enabled)', lightningRow, { chainId: '8453', tokenSymbol: 'USDC' }, envLnOut],
+    ] as const) {
+      it(`${label}: no /checkout, existing order returned with caller_keeps_source`, async () => {
+        mockUpstream(existing, () => { throw new Error('/checkout must not be called') })
+        const { status, json } = await post(handleCreateInvoice, {
+          payment_id: LINK, source: requested, keepExistingSource: true,
+        }, mkEnv())
+        expect(status).toBe(200)
+        expect(checkoutCalls).toHaveLength(0)
+        expect(json).toMatchObject({
+          ok: true,
+          reused: true,
+          sourceMismatch: true,
+          rozoPaymentId: 'rozo-pay-existing',
+          paymentLink: 'https://pay.rozo.ai/old',
+          source: readSource(existing),
+        })
+        expect(json.sourceRotated).toBeUndefined()
+        expect(json.warnings.some((w: string) => w.includes('(caller_keeps_source)'))).toBe(true)
+      })
+    }
+
+    it('Lightning rotate-out gated: outcome identical to the request without the flag', async () => {
+      mockUpstream(lightningRow, () => { throw new Error('/checkout must not be called') })
+      const body = { payment_id: LINK, source: { chainId: '8453', tokenSymbol: 'USDC' } }
+      const plain = await post(handleCreateInvoice, body, env())
+      const kept = await post(handleCreateInvoice, { ...body, keepExistingSource: true }, env())
+      expect(kept.status).toBe(plain.status)
+      expect(kept.json).toEqual(plain.json)
+      expect(kept.json.warnings.some((w: string) => w.includes('(lightning_not_rotatable)'))).toBe(true)
+    })
+  })
+
   it('a non-Lightning checkoutNotAllowed keeps its own label', async () => {
     mockUpstream(stableRow, () => new Response(JSON.stringify({ error: { code: 'checkoutNotAllowed', message: 'eurc' } }), { status: 400 }))
     const { json } = await post(handleCreateInvoice, {

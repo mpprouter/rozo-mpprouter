@@ -503,6 +503,30 @@ describe('Coinbase link whose earlier order expired', () => {
     expect([...orders.keys()]).toEqual([LINK])
   })
 
+  it('two first-ever creates with different sources and keepExistingSource: the loser gets the winner, nothing rotates', async () => {
+    createDelay = 5
+    const env = makeEnv()
+    const [a, b] = await Promise.all([
+      create(env, { source: { chainId: '8453', tokenSymbol: 'USDC' }, keepExistingSource: true }),
+      create(env, { source: { chainId: '42161', tokenSymbol: 'USDC' }, keepExistingSource: true }),
+    ])
+    expect(a.status).toBe(200)
+    expect(b.status).toBe(200)
+    expect(a.json.rozoPaymentId).toBe(b.json.rozoPaymentId)
+    expect([...orders.keys()]).toEqual([LINK])
+    const winnerSource = { chainId: orders.get(LINK).source.chainId, tokenSymbol: orders.get(LINK).source.tokenSymbol }
+    expect(a.json.source).toMatchObject(winnerSource)
+    expect(b.json.source).toMatchObject(winnerSource)
+    expect(a.json.sourceRotated).toBeUndefined()
+    expect(b.json.sourceRotated).toBeUndefined()
+    const fetchMock = globalThis.fetch as unknown as { mock: { calls: any[][] } }
+    const checkoutCalls = fetchMock.mock.calls.filter(([input]) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      return u.includes('/checkout')
+    })
+    expect(checkoutCalls).toHaveLength(0)
+  })
+
   it('first-ever create is unchanged: base orderId, no scan', async () => {
     const { status, json } = await create()
     expect(status).toBe(200)
