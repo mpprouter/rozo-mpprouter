@@ -845,7 +845,7 @@ describe('verified-pay-in — tiered funders', () => {
     FUNDER_T3A_ADDRESS: '0x3000000000000000000000000000000000000003',
     FUNDER_T3B_ADDRESS: T3B,
     FUNDER_T3_BACKEND: 'isolated',
-    FUNDER_T2_MAX_USD: '210',
+    FUNDER_T2_MAX_USD: '210.000001',
   } as Partial<Env>
   const T3A = '0x3000000000000000000000000000000000000003'
   /** eth_call bodies that read the balance of `addr` (balanceOf calldata carries it). */

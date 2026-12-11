@@ -84,11 +84,12 @@
     { "kind": "x402", "amount": "1000000", "t2max": "2000000", "expect": "T1" },
     { "kind": "bitrefill", "amount": "1000000", "t2max": "2000000", "expect": "T3B" },
     { "kind": "stripe", "amount": "1000000", "t2max": "2000000", "band": "T3B", "expect": "LEGACY" },
-    { "kind": "coinbase", "amount": "209990000", "t2max": "210000000", "expect": "T2" },
-    { "kind": "coinbase", "amount": "209999999", "t2max": "210000000", "expect": "T2" },
-    { "kind": "coinbase", "amount": "210000000", "t2max": "210000000", "expect": "T3A" },
-    { "kind": "coinbase", "amount": "210000001", "t2max": "210000000", "expect": "T3A" },
-    { "kind": "coinbase", "amount": "150000000", "t2max": "210000000", "expect": "T2" }
+    { "kind": "coinbase", "amount": "209990000", "t2max": "210000001", "expect": "T2" },
+    { "kind": "coinbase", "amount": "209999999", "t2max": "210000001", "expect": "T2" },
+    { "kind": "coinbase", "amount": "210000000", "t2max": "210000001", "expect": "T2" },
+    { "kind": "coinbase", "amount": "210000001", "t2max": "210000001", "expect": "T3A" },
+    { "kind": "coinbase", "amount": "210010000", "t2max": "210000001", "expect": "T3A" },
+    { "kind": "coinbase", "amount": "150000000", "t2max": "210000001", "expect": "T2" }
   ],
   "legacy": [
     { "tier": "T1", "backend": "legacy", "legacy": false },
@@ -146,12 +147,13 @@
     { "kind": "coinbase", "amount": "10500000", "backend": "legacy", "t2max": "2000000", "expect": "LEGACY" },
     { "kind": "stripe", "amount": "10500000", "backend": "isolated", "t2max": "2000000", "expect": "LEGACY" },
     { "kind": "coinbase", "amount": "1200000000", "backend": "isolated", "t2max": "5000000000", "expect": "T2" },
-    { "kind": "coinbase", "amount": "209990000", "backend": "isolated", "t2max": "210000000", "expect": "T2" },
-    { "kind": "coinbase", "amount": "209999999", "backend": "isolated", "t2max": "210000000", "expect": "T2" },
-    { "kind": "coinbase", "amount": "210000000", "backend": "isolated", "t2max": "210000000", "expect": "T3A" },
-    { "kind": "tron_ton_alpha", "amount": "210000000", "backend": "isolated", "t2max": "210000000", "expect": "T3A" },
-    { "kind": "tron_ton_alpha", "amount": "209990000", "backend": "isolated", "t2max": "210000000", "expect": "T2" },
-    { "kind": "stripe", "amount": "210000000", "backend": "isolated", "t2max": "210000000", "expect": "LEGACY" }
+    { "kind": "coinbase", "amount": "209990000", "backend": "isolated", "t2max": "210000001", "expect": "T2" },
+    { "kind": "coinbase", "amount": "210000000", "backend": "isolated", "t2max": "210000001", "expect": "T2" },
+    { "kind": "coinbase", "amount": "210000001", "backend": "isolated", "t2max": "210000001", "expect": "T3A" },
+    { "kind": "coinbase", "amount": "210010000", "backend": "isolated", "t2max": "210000001", "expect": "T3A" },
+    { "kind": "tron_ton_alpha", "amount": "210000000", "backend": "isolated", "t2max": "210000001", "expect": "T2" },
+    { "kind": "tron_ton_alpha", "amount": "210010000", "backend": "isolated", "t2max": "210000001", "expect": "T3A" },
+    { "kind": "stripe", "amount": "210010000", "backend": "isolated", "t2max": "210000001", "expect": "LEGACY" }
   ],
   "noOrderCoinbase": [
     { "source": "upi", "amount": "1", "backend": "isolated", "expect": "T3A" },

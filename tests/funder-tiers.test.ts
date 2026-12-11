@@ -611,7 +611,7 @@ describe('payments with no intents order (coupon, UPI, admin pay)', () => {
 })
 
 describe('UPI and coupon Coinbase invoices, no intents order (founder 2026-12-11: T3A at any amount)', () => {
-  const ISO = { ...TIER_ENV, FUNDER_T3_BACKEND: 'isolated', FUNDER_T2_MAX_USD: '210' }
+  const ISO = { ...TIER_ENV, FUNDER_T3_BACKEND: 'isolated', FUNDER_T2_MAX_USD: '210.000001' }
   const T3A_OK = { ok: true, tier: 'T3A', address: T3A, expectedFunder: T3A }
 
   it('mirrored noOrderCoinbase vectors', () => {
@@ -656,21 +656,22 @@ describe('UPI and coupon Coinbase invoices, no intents order (founder 2026-12-11
   })
 })
 
-describe('FUNDER_T2_MAX_USD "210" (founder 2026-12-11), ordinary order-backed Coinbase invoices', () => {
-  const B210 = { ...TIER_ENV, FUNDER_T3_BACKEND: 'isolated', FUNDER_T2_MAX_USD: '210' }
+describe('FUNDER_T2_MAX_USD "210.000001" (founder 2026-12-11), ordinary order-backed Coinbase invoices', () => {
+  const B210 = { ...TIER_ENV, FUNDER_T3_BACKEND: 'isolated', FUNDER_T2_MAX_USD: '210.000001' }
 
-  it('wrangler.toml sets exactly "210"', async () => {
+  it('wrangler.toml sets exactly "210.000001"', async () => {
     const { readFileSync } = await import('node:fs')
     const toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8')
-    expect(toml).toMatch(/^FUNDER_T2_MAX_USD = "210"/m)
+    expect(toml).toMatch(/^FUNDER_T2_MAX_USD = "210\.000001"/m)
   })
 
-  it('invoice 209.99 and 209.999999 -> T2; exactly 210.00 -> T3A (decided on the invoice amount)', () => {
-    expect(funderT2MaxAtomic(B210)).toBe(210_000_000n)
+  it('invoice 209.99 and 210.00 -> T2; 210.000001 and 210.01 -> T3A (decided on the invoice amount)', () => {
+    expect(funderT2MaxAtomic(B210)).toBe(210_000_001n)
     for (const kind of ['coinbase', 'tron_ton_alpha']) {
       expect(resolveFunder(B210, kind, USD(209.99)), kind).toMatchObject({ ok: true, tier: 'T2', address: T2 })
-      expect(resolveFunder(B210, kind, 209_999_999n), kind).toMatchObject({ ok: true, tier: 'T2', address: T2 })
-      expect(resolveFunder(B210, kind, USD(210)), kind).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
+      expect(resolveFunder(B210, kind, USD(210)), kind).toMatchObject({ ok: true, tier: 'T2', address: T2 })
+      expect(resolveFunder(B210, kind, 210_000_001n), kind).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
+      expect(resolveFunder(B210, kind, USD(210.01)), kind).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
     }
   })
 
