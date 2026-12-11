@@ -47,6 +47,9 @@ let createCalls: string[]
 let scanCalls: string[]
 /** tx-match answer per Rozo order id; default nothing_found for that order. */
 let scanAnswer: (id: string) => Response
+/** POST /payments/:id/checkout calls (Rozo ids) and the answer for them. */
+let checkoutCalls: string[]
+let checkoutAnswer: (id: string, body: any) => Response
 /** Quote upstream answer. */
 let quoteAnswer: () => Response
 /** Status GET /payments/:id returns, by Rozo id (post-create re-check). */
@@ -77,6 +80,15 @@ function installFetchMock() {
   nextId = 1
   createDelay = 0
   scanAnswer = (id) => scanBody(id, 'nothing_found')
+  checkoutCalls = []
+  // Default /checkout: upstream re-prices the row in place and restarts its deadline.
+  checkoutAnswer = (id, body) => {
+    const row = [...orders.values()].find((r) => r.id === id)
+    if (!row) return new Response('{"error":{"code":"paymentNotFound"}}', { status: 404 })
+    row.expiresAt = FUTURE
+    row.source = { ...row.source, chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, receiverAddress: '0xNEWADDR' }
+    return Response.json(row)
+  }
   quoteAnswer = () =>
     Response.json({ invoice: { amount: '10.5' }, merchant: 'OpenRouter, Inc', linkId: LINK })
   vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
@@ -96,6 +108,11 @@ function installFetchMock() {
       const oid = decodeURIComponent(u.split('/').pop() ?? '')
       const row = orders.get(oid)
       return row ? Response.json(row) : new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+    }
+    if (u.includes('/checkout') && init?.method === 'POST') {
+      const id = decodeURIComponent(u.split('/payments/')[1]?.split('/')[0] ?? '')
+      checkoutCalls.push(id)
+      return checkoutAnswer(id, JSON.parse(String(init?.body ?? '{}')))
     }
     if (u.includes('/payment-api') && init?.method === 'POST' && !u.includes('/checkout')) {
       const body = JSON.parse(String(init?.body ?? '{}'))
@@ -285,8 +302,21 @@ describe('Coinbase link whose earlier order expired', () => {
     expect(json.confirmed).toBe(false)
   })
 
-  it('past expiresAt but upstream has not closed it (payment_unpaid) -> PAYMENT_EXPIRED unconfirmed, no scan, no order', async () => {
+  it('past expiresAt, not closed yet, on a network no scan can prove (Stellar) -> PAYMENT_EXPIRED unconfirmed, no scan, no order', async () => {
+    seedOrder(LINK, { status: 'payment_unpaid', source: { chainId: '1500', tokenSymbol: 'USDC', amount: '10.5' } })
+    const { status, json } = await create(makeEnv(), { source: { chainId: '1500', tokenSymbol: 'USDC' } })
+    expect(status).toBe(409)
+    expect(json.code).toBe('PAYMENT_EXPIRED')
+    expect(json.confirmed).toBe(false)
+    expect(json.reason).toBe('previous_order_not_closed')
+    expect(scanCalls).toEqual([])
+    expect(createCalls).toEqual([])
+    expect(checkoutCalls).toEqual([])
+  })
+
+  it('stale stablecoin order whose scan is unverifiable -> the old PAYMENT_EXPIRED answer, never /checkout', async () => {
     seedOrder(LINK, { status: 'payment_unpaid' })
+    scanAnswer = () => new Response('boom', { status: 500 })
     const { status, json } = await create()
     expect(status).toBe(409)
     expect(json.code).toBe('PAYMENT_EXPIRED')
@@ -294,12 +324,14 @@ describe('Coinbase link whose earlier order expired', () => {
     expect(json.reason).toBe('previous_order_not_closed')
     expect(json.continuation).toEqual({ state: 'checking_previous_payment', retryAfterSeconds: 30, sourcePaymentId: orders.get(LINK).id, source: { chainId: '8453', tokenSymbol: 'USDC' } })
     expect(json.message).not.toMatch(/few minutes|link has expired/)
-    expect(scanCalls).toEqual([])
+    expect(scanCalls).toEqual([orders.get(LINK).id])
     expect(createCalls).toEqual([])
+    expect(checkoutCalls).toEqual([])
   })
 
   it('continuation source identifies the latest preference separately from the blocking older order', async () => {
-    const first = seedOrder(LINK, { status: 'payment_unpaid' })
+    // Stellar: no scan can prove it unfunded, so it is not re-quoted and keeps blocking.
+    const first = seedOrder(LINK, { status: 'payment_unpaid', source: { chainId: '1500', tokenSymbol: 'USDC', amount: '10.5' } })
     const latest = seedOrder(`${LINK}__retry2`, { source: { chainId: '56', tokenSymbol: 'USDT' } })
     const { status, json } = await create()
     expect(status).toBe(409)
@@ -704,5 +736,167 @@ describe('rowFundingEvidence', () => {
   })
   it('flags snake_case raw fields too', () => {
     expect(rowFundingEvidence({ source_tx_hash: '0x1' })).toBe('source.txHash')
+  })
+})
+
+describe('stablecoin order past its deadline that upstream has not closed yet (re-quote in place)', () => {
+  // Founder 2026-12-11 「ok. agree」: proven unfunded -> a fresh quote at once,
+  // on the SAME order (no second order), instead of waiting up to ~65 minutes
+  // for expire_stale_unpaid_orders_v3.
+  // tx-match reports the order's live status: still payment_unpaid here.
+  beforeEach(() => { scanAnswer = (id) => scanBody(id, 'nothing_found', 'payment_unpaid') })
+
+  it('same coin, proven unfunded -> /checkout on the same order, quoteRefreshed, no new order', async () => {
+    const old = seedOrder(LINK, { status: 'payment_unpaid' })
+    const { status, json } = await create(makeEnv(), { keepExistingSource: true })
+    expect(status).toBe(200)
+    expect(json.ok).toBe(true)
+    expect(json.rozoPaymentId).toBe(old.id)
+    expect(json.quoteRefreshed).toBe(true)
+    expect(json.expiresAt).toBe(FUTURE)
+    expect(scanCalls).toEqual([old.id])
+    expect(checkoutCalls).toEqual([old.id])
+    expect(createCalls).toEqual([])
+    expect(json.warnings.join(' ')).toMatch(/passed its payment deadline/)
+  })
+
+  it('another stablecoin, proven unfunded -> the same order is rotated to it', async () => {
+    const old = seedOrder(LINK, { status: 'payment_unpaid' })
+    const { status, json } = await create(makeEnv(), { source: { chainId: '42161', tokenSymbol: 'USDT' }, keepExistingSource: true })
+    expect(status).toBe(200)
+    expect(json.rozoPaymentId).toBe(old.id)
+    expect(json.sourceRotated).toBe(true)
+    expect(checkoutCalls).toEqual([old.id])
+    expect(createCalls).toEqual([])
+  })
+
+  it('the scan must still read payment_unpaid; a status change -> no /checkout', async () => {
+    seedOrder(LINK, { status: 'payment_unpaid' })
+    scanAnswer = (id) => scanBody(id, 'already_paid', 'payment_payin_completed')
+    const { status } = await create()
+    expect(status).toBe(409)
+    expect(checkoutCalls).toEqual([])
+    expect(createCalls).toEqual([])
+  })
+
+  it.each(['funds_on_expected_chain', 'funds_on_other_chain', 'swept_unattributed', 'funds_in_other_token', 'funds_in_substitute_token'])(
+    'scan finds %s on the stale order -> no /checkout, no order',
+    async (verdict) => {
+      seedOrder(LINK, { status: 'payment_unpaid' })
+      scanAnswer = (id) => scanBody(id, verdict, 'payment_unpaid')
+      const { status, json } = await create()
+      expect(status).toBe(409)
+      expect(json.code).toBe('PAYMENT_EXPIRED')
+      expect(checkoutCalls).toEqual([])
+      expect(createCalls).toEqual([])
+    },
+  )
+
+  it('row funding evidence -> ORDER_ALREADY_ACTIVE, no scan, no /checkout', async () => {
+    seedOrder(LINK, { status: 'payment_unpaid', source: { chainId: '8453', tokenSymbol: 'USDC', amount: '10.5', txHash: '0xabc' } })
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.reason).toBe('previous_order_funded')
+    expect(scanCalls).toEqual([])
+    expect(checkoutCalls).toEqual([])
+  })
+
+  it('an earlier expired sibling that the scan finds funded blocks the re-quote', async () => {
+    const funded = seedOrder(LINK, { id: 'old-base' })
+    seedOrder(`${LINK}__retry2`, { status: 'payment_unpaid', id: 'stale-r2' })
+    scanAnswer = (id) => scanBody(id, id === funded.id ? 'funds_on_other_chain' : 'nothing_found', id === funded.id ? 'payment_expired' : 'payment_unpaid')
+    const { status } = await create()
+    expect(status).toBe(409)
+    expect(checkoutCalls).toEqual([])
+    expect(createCalls).toEqual([])
+  })
+
+  it.each([
+    ['refused (statusChanged), re-read still expired', () => new Response('{"error":{"code":"statusChanged","message":"x"}}', { status: 409 })],
+    ['5xx, nothing written', () => new Response('boom', { status: 502 })],
+    ['network error', () => { throw new Error('down') }],
+  ])('/checkout %s -> the old PAYMENT_EXPIRED answer, never the stale order as payable', async (_k, answer) => {
+    const old = seedOrder(LINK, { status: 'payment_unpaid' })
+    checkoutAnswer = answer as any
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.code).toBe('PAYMENT_EXPIRED')
+    expect(json.confirmed).toBe(false)
+    expect(json.rozoPaymentId).toBe(old.id)
+    expect(json.paymentLink).toBeUndefined()
+    expect(createCalls).toEqual([])
+  })
+
+  it('lost /checkout response but the re-read shows a live deadline -> counted as re-quoted', async () => {
+    const old = seedOrder(LINK, { status: 'payment_unpaid' })
+    checkoutAnswer = (id) => {
+      const row = [...orders.values()].find((r) => r.id === id)
+      row.expiresAt = FUTURE
+      return new Response('upstream timeout', { status: 504 })
+    }
+    const { status, json } = await create()
+    expect(status).toBe(200)
+    expect(json.rozoPaymentId).toBe(old.id)
+    expect(json.quoteRefreshed).toBe(true)
+  })
+
+  it('/checkout lands but a payin appeared meanwhile -> PAYMENT_DETECTED, no instructions', async () => {
+    seedOrder(LINK, { status: 'payment_unpaid' })
+    checkoutAnswer = (id) => {
+      const row = [...orders.values()].find((r) => r.id === id)
+      row.expiresAt = FUTURE
+      row.source = { ...row.source, txHash: '0xlate' }
+      return Response.json(row)
+    }
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(JSON.stringify(json)).toMatch(/PAYMENT_DETECTED|paymentDetected/i)
+  })
+
+  it('/checkout answers paid status -> ORDER_ALREADY_ACTIVE', async () => {
+    seedOrder(LINK, { status: 'payment_unpaid' })
+    checkoutAnswer = (id) => {
+      const row = [...orders.values()].find((r) => r.id === id)
+      return Response.json({ ...row, expiresAt: FUTURE, status: 'payment_payin_completed' })
+    }
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.error.code).toBe('ORDER_ALREADY_ACTIVE')
+  })
+
+  it('Solana stablecoin order, address untouched -> re-quoted in place', async () => {
+    const old = seedSolanaOrder(LINK, { amount: '10.5' })
+    old.status = 'payment_unpaid'
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain', 'payment_unpaid')
+    const { status, json } = await create(makeEnv(), { source: { chainId: '900', tokenSymbol: 'USDC' } })
+    expect(status).toBe(200)
+    expect(json.quoteRefreshed).toBe(true)
+    expect(checkoutCalls).toEqual([old.id])
+  })
+
+  it('stale order under different pricing -> the old PAYMENT_EXPIRED answer, never /checkout', async () => {
+    seedOrder(LINK, { status: 'payment_unpaid', source: { chainId: '8453', tokenSymbol: 'USDC', amount: '10.61' } })
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.code).toBe('PAYMENT_EXPIRED')
+    expect(json.confirmed).toBe(false)
+    expect(checkoutCalls).toEqual([])
+    expect(createCalls).toEqual([])
+  })
+
+  it('Solana stablecoin order with a credit on its address -> no /checkout', async () => {
+    const old = seedSolanaOrder(LINK)
+    old.status = 'payment_unpaid'
+    solana.tokenAccounts[0].amount = '1'
+    scanAnswer = (id) => scanBody(id, 'unsupported_chain', 'payment_unpaid')
+    const { status } = await create(makeEnv(), { source: { chainId: '900', tokenSymbol: 'USDC' } })
+    expect(status).toBe(409)
+    expect(checkoutCalls).toEqual([])
+  })
+
+  it('a native order is not taken by this path', async () => {
+    seedOrder(LINK, { status: 'payment_unpaid', source: { chainId: '8453', tokenSymbol: 'ETH', amount: '0.003' } })
+    await create()
+    expect(checkoutCalls).toEqual([])
   })
 })

@@ -193,7 +193,7 @@ function blocked(row: any, reason: RelinkBlockReason): RelinkCheck {
  * Ask tx-match for the on-chain verdict of one order. Returns the verdict
  * string, or null when no definitive single-order answer came back.
  */
-async function scanVerdict(orderId: string): Promise<string | null> {
+async function scanVerdict(orderId: string, expectedStatus: string = 'payment_expired'): Promise<string | null> {
   let resp: Response
   try {
     resp = await fetch(`${TX_MATCH_URL}?q=${encodeURIComponent(orderId)}`, {
@@ -211,12 +211,25 @@ async function scanVerdict(orderId: string): Promise<string | null> {
   const only = orders[0]
   if (only?.order_id !== orderId) return null
   // The scan reads the order's status too; it must still agree.
-  if (only?.status !== 'payment_expired') return 'status_changed'
+  if (only?.status !== expectedStatus) return 'status_changed'
   return typeof only?.verdict === 'string' ? only.verdict : null
 }
 
-/** Guard one earlier order for the link. Never throws. */
-export async function checkPreviousOrderUnfunded(env: Env, row: any): Promise<RelinkCheck> {
+/**
+ * Guard one earlier order for the link. Never throws.
+ *
+ * `expiredUnpaid` (create-invoice stale stablecoin re-quote only): an order
+ * upstream still holds as payment_unpaid, but whose expiresAt has passed, is
+ * checked exactly like a payment_expired one (row evidence, then the same
+ * on-chain scan, which must still read payment_unpaid). The caller never
+ * mints a second order with this proof: it re-quotes that same order in
+ * place, so a payment that lands later is still recorded on it.
+ */
+export async function checkPreviousOrderUnfunded(
+  env: Env,
+  row: any,
+  opts: { expiredUnpaid?: boolean } = {},
+): Promise<RelinkCheck> {
   const status = row?.status ?? row?.payment_status ?? null
   const id = typeof row?.id === 'string' ? row.id : null
   if (rowFundingEvidence(row)) return blocked(row, 'previous_order_funded')
@@ -224,8 +237,11 @@ export async function checkPreviousOrderUnfunded(env: Env, row: any): Promise<Re
   // the EVM omni scan, which never covers Zcash) is the authority, and it
   // reports nothing received. Late funds there become anomaly funds.
   if (id && custodyQuoteExpiredUnfunded(row)) return { ok: true }
-  if (status !== 'payment_expired' || !id) return blocked(row, 'previous_order_not_closed')
-  const verdict = await scanVerdict(id)
+  const expiry = Date.parse(row?.expiresAt ?? '')
+  const unpaidPastExpiry =
+    opts.expiredUnpaid === true && status === 'payment_unpaid' && Number.isFinite(expiry) && expiry <= Date.now()
+  if ((status !== 'payment_expired' && !unpaidPastExpiry) || !id) return blocked(row, 'previous_order_not_closed')
+  const verdict = await scanVerdict(id, unpaidPastExpiry ? 'payment_unpaid' : 'payment_expired')
   if (verdict === null) return blocked(row, 'previous_order_unverifiable')
   if (verdict === 'status_changed') return blocked(row, 'previous_order_not_closed')
   if (SCAN_FUNDS_VERDICTS.has(verdict)) return blocked(row, 'previous_order_funds_found')
