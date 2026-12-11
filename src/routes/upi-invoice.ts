@@ -54,7 +54,7 @@ import {
   sendInvoiceFailureAlert,
   type PayInvoiceExpectedBinding,
 } from './webhook'
-import { resolveNoOrderFunder } from '../funder-address'
+import { resolveNoOrderCoinbaseFunder, resolveNoOrderFunder } from '../funder-address'
 import {
   callStripePayInvoice,
   checkStripeDailyHeadroom,
@@ -927,8 +927,12 @@ async function executeFulfillment(
   // funder as the final gate.
   // Funder tier (FUNDER_TIERS_ENABLED only; off = the legacy funder). A
   // refusal is definite: nothing was sent, the caller refunds the capture.
-  // No intents order: resolveNoOrderFunder (phase 2b: T3-sized -> legacy funder).
-  const funder = resolveNoOrderFunder(env, provider === 'stripe_crypto' ? 'stripe' : 'coinbase', invoiceAtomic)
+  // No intents order. Coinbase invoices: T3A at any amount
+  // (resolveNoOrderCoinbaseFunder, founder 2026-12-11), never T2 or the
+  // legacy funder, no fallback. Stripe invoices: resolveNoOrderFunder as before.
+  const funder = provider === 'stripe_crypto'
+    ? resolveNoOrderFunder(env, 'stripe', invoiceAtomic)
+    : resolveNoOrderCoinbaseFunder(env, 'upi', invoiceAtomic)
   if (!funder.ok) {
     await transition(env, orderId, 'failed', {
       kind: 'funder_tier_refused',
@@ -974,7 +978,16 @@ async function executeCoinbase(
 ): Promise<void> {
   let result: { ok: boolean; status: number; body: unknown }
   try {
-    result = await callAgentApiPayInvoice(env, invoiceKey, undefined, { line: 'upi_v1', ref: orderId }, expectedFunder)
+    result = await callAgentApiPayInvoice(
+      env,
+      invoiceKey,
+      undefined,
+      { line: 'upi_v1', ref: orderId },
+      expectedFunder,
+      undefined,
+      undefined,
+      'upi',
+    )
   } catch {
     // Transport failure: the executor MAY have paid. Ambiguous → unknown.
     await transition(env, orderId, 'unknown', {

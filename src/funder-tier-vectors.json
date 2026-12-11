@@ -1,5 +1,5 @@
 {
-  "_comment": "MIRRORED: identical copy in mpprouter/rozo-mpprouter src/funder-tier-vectors.json and shawnmuggle/shawn-local-skills supabase/functions/_shared/funder-tier-vectors.json. amount is USDC atomic (6 decimals) as a decimal string. expect is a tier or refuse:<reason>, the full decision (band, then order cap). band (when present) is the cap-free tier band selectFunderTier returns where expect differs. cap is the order cap for that row (USDC atomic); absent = testCap, a TEST value, not the live cap (the live cap is each repo's ORDER_CAP_USD setting). capParse: orderCapAtomicFromUsd input -> atomic output (garbage falls back to the default). t2max is the order-backed T2 boundary for that row (USDC atomic, passed to selectFunderTier / routeFunder / payFromReceivingWallet); absent = defaultT2Max, today's $200. In noOrder rows t2max is the order-backed setting in force, which routeNoOrderFunder must IGNORE (it has no boundary parameter; expect is always the fixed $200 answer). t2maxParse: t2MaxAtomicFromUsd input -> atomic output (garbage, 0 and negatives fall back to $200).",
+  "_comment": "MIRRORED: identical copy in mpprouter/rozo-mpprouter src/funder-tier-vectors.json and shawnmuggle/shawn-local-skills supabase/functions/_shared/funder-tier-vectors.json. amount is USDC atomic (6 decimals) as a decimal string. expect is a tier or refuse:<reason>, the full decision (band, then order cap). band (when present) is the cap-free tier band selectFunderTier returns where expect differs. cap is the order cap for that row (USDC atomic); absent = testCap, a TEST value, not the live cap (the live cap is each repo's ORDER_CAP_USD setting). capParse: orderCapAtomicFromUsd input -> atomic output (garbage falls back to the default). t2max is the order-backed T2 boundary for that row (USDC atomic, passed to selectFunderTier / routeFunder / payFromReceivingWallet); absent = defaultT2Max, today's $200. In noOrder rows t2max is the order-backed setting in force, which routeNoOrderFunder must IGNORE (it has no boundary parameter; expect is always the fixed $200 answer). noOrderCoinbase: routeNoOrderCoinbaseFunder(source, amount, backend, cap) for UPI and coupon Coinbase invoices (T3A at any amount, isolated backend only, no fallback). t2maxParse: t2MaxAtomicFromUsd input -> atomic output (garbage, 0 and negatives fall back to $200).",
   "defaultT2Max": "200000000",
   "t2maxParse": [
     { "in": "200", "out": "200000000" },
@@ -83,7 +83,12 @@
     { "kind": "coinbase", "amount": "10500000", "t2max": "-2000000", "expect": "T2" },
     { "kind": "x402", "amount": "1000000", "t2max": "2000000", "expect": "T1" },
     { "kind": "bitrefill", "amount": "1000000", "t2max": "2000000", "expect": "T3B" },
-    { "kind": "stripe", "amount": "1000000", "t2max": "2000000", "band": "T3B", "expect": "LEGACY" }
+    { "kind": "stripe", "amount": "1000000", "t2max": "2000000", "band": "T3B", "expect": "LEGACY" },
+    { "kind": "coinbase", "amount": "209990000", "t2max": "210000000", "expect": "T2" },
+    { "kind": "coinbase", "amount": "209999999", "t2max": "210000000", "expect": "T2" },
+    { "kind": "coinbase", "amount": "210000000", "t2max": "210000000", "expect": "T3A" },
+    { "kind": "coinbase", "amount": "210000001", "t2max": "210000000", "expect": "T3A" },
+    { "kind": "coinbase", "amount": "150000000", "t2max": "210000000", "expect": "T2" }
   ],
   "legacy": [
     { "tier": "T1", "backend": "legacy", "legacy": false },
@@ -140,7 +145,37 @@
     { "kind": "tron_ton_alpha", "amount": "10500000", "backend": "legacy", "t2max": "2000000", "expect": "LEGACY" },
     { "kind": "coinbase", "amount": "10500000", "backend": "legacy", "t2max": "2000000", "expect": "LEGACY" },
     { "kind": "stripe", "amount": "10500000", "backend": "isolated", "t2max": "2000000", "expect": "LEGACY" },
-    { "kind": "coinbase", "amount": "1200000000", "backend": "isolated", "t2max": "5000000000", "expect": "T2" }
+    { "kind": "coinbase", "amount": "1200000000", "backend": "isolated", "t2max": "5000000000", "expect": "T2" },
+    { "kind": "coinbase", "amount": "209990000", "backend": "isolated", "t2max": "210000000", "expect": "T2" },
+    { "kind": "coinbase", "amount": "209999999", "backend": "isolated", "t2max": "210000000", "expect": "T2" },
+    { "kind": "coinbase", "amount": "210000000", "backend": "isolated", "t2max": "210000000", "expect": "T3A" },
+    { "kind": "tron_ton_alpha", "amount": "210000000", "backend": "isolated", "t2max": "210000000", "expect": "T3A" },
+    { "kind": "tron_ton_alpha", "amount": "209990000", "backend": "isolated", "t2max": "210000000", "expect": "T2" },
+    { "kind": "stripe", "amount": "210000000", "backend": "isolated", "t2max": "210000000", "expect": "LEGACY" }
+  ],
+  "noOrderCoinbase": [
+    { "source": "upi", "amount": "1", "backend": "isolated", "expect": "T3A" },
+    { "source": "upi", "amount": "50000000", "backend": "isolated", "expect": "T3A" },
+    { "source": "upi", "amount": "199999999", "backend": "isolated", "expect": "T3A" },
+    { "source": "upi", "amount": "200000000", "backend": "isolated", "expect": "T3A" },
+    { "source": "upi", "amount": "300000000", "backend": "isolated", "expect": "T3A" },
+    { "source": "upi", "amount": "1200000000", "backend": "isolated", "expect": "T3A" },
+    { "source": "upi", "amount": "1200000001", "backend": "isolated", "expect": "refuse:over_order_cap" },
+    { "source": "upi", "amount": "5000000000", "backend": "isolated", "cap": "10000000000", "expect": "T3A" },
+    { "source": "coupon", "amount": "10000000", "backend": "isolated", "expect": "T3A" },
+    { "source": "coupon", "amount": "200000000", "backend": "isolated", "expect": "T3A" },
+    { "source": "coupon", "amount": "250000000", "backend": "isolated", "expect": "T3A" },
+    { "source": "coupon", "amount": "1200000001", "backend": "isolated", "expect": "refuse:over_order_cap" },
+    { "source": "upi", "amount": "0", "backend": "isolated", "expect": "refuse:invalid_amount" },
+    { "source": "upi", "amount": "-1", "backend": "isolated", "expect": "refuse:invalid_amount" },
+    { "source": "upi", "amount": "50000000", "backend": "legacy", "expect": "refuse:t3a_backend_unavailable" },
+    { "source": "coupon", "amount": "50000000", "backend": "cdp", "expect": "refuse:t3a_backend_unavailable" },
+    { "source": "coupon", "amount": "50000000", "backend": null, "expect": "refuse:t3a_backend_unavailable" },
+    { "source": "upi", "amount": "50000000", "backend": "ISOLATED", "expect": "refuse:t3a_backend_unavailable" },
+    { "source": "admin", "amount": "50000000", "backend": "isolated", "expect": "refuse:unknown_source" },
+    { "source": "stripe", "amount": "50000000", "backend": "isolated", "expect": "refuse:unknown_source" },
+    { "source": "UPI", "amount": "50000000", "backend": "isolated", "expect": "refuse:unknown_source" },
+    { "source": "", "amount": "50000000", "backend": "isolated", "expect": "refuse:unknown_source" }
   ],
   "noOrder": [
     { "kind": "coinbase", "amount": "20000000", "backend": "isolated", "expect": "T2" },

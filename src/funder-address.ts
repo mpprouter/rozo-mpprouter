@@ -27,6 +27,7 @@ import {
   orderCapAtomicFromUsd,
   payFromReceivingWallet,
   routeFunder,
+  routeNoOrderCoinbaseFunder,
   routeNoOrderFunder,
   servedByLegacyFunder,
   t2MaxAtomicFromUsd,
@@ -310,6 +311,36 @@ export function resolveNoOrderFunder(
   return { ok: true, tier: route.wallet, address: addr.address, expectedFunder: addr.address }
 }
 
+/** Sources whose Coinbase invoices (no intents order) are paid by T3A. */
+export type NoOrderCoinbaseSource = 'upi' | 'coupon'
+
+/**
+ * Which wallet pays a Coinbase invoice for an India UPI payment ('upi') or a
+ * coupon redemption ('coupon'), which have NO intents order (founder
+ * 2026-12-11): T3A at any amount up to the plain order cap, via
+ * routeNoOrderCoinbaseFunder (mirrored with the signer). Never T2, never the
+ * legacy funder, never a fallback: a refusal (including a T3 backend other
+ * than "isolated", or T3A not configured) means nothing is paid. The signer
+ * receives `no_order_source` and signs with a coinbase_no_order reference that
+ * the KMS Lambda verifies against the Coinbase invoice.
+ *
+ * Flag off: exactly resolveFunder's legacy answer, as before (no
+ * expected_funder, so no `no_order_source` is sent).
+ */
+export function resolveNoOrderCoinbaseFunder(
+  env: FunderTierEnv | null | undefined,
+  source: NoOrderCoinbaseSource,
+  amountAtomic: bigint,
+): FunderResolution {
+  if (!funderTiersEnabled(env)) return resolveFunder(env, 'coinbase', amountAtomic)
+  const route = routeNoOrderCoinbaseFunder(source, amountAtomic, env?.FUNDER_T3_BACKEND, FUNDER_ORDER_CAP_ATOMIC)
+  if (!route.ok) return { ok: false, reason: route.reason, tier: null }
+  if (route.wallet !== 'T3A') return { ok: false, reason: 't3a_backend_unavailable', tier: null }
+  const addr = funderTierAddress(env, 'T3A')
+  if (!addr.ok) return { ok: false, reason: addr.reason, tier: 'T3A' }
+  return { ok: true, tier: 'T3A', address: addr.address, expectedFunder: addr.address }
+}
+
 export type PayingFunderResolution =
   | (Extract<FunderResolution, { ok: true }> & {
       /** Where routeFunder would have sent a new order of this kind/amount. */
@@ -421,7 +452,8 @@ export function configuredFunderWallets(
     out.push(r.ok ? { tier, address: r.address } : { tier, address: null, reason: r.reason })
   }
   // Phase 2b: the legacy funder still pays legacy-destination orders (drain)
-  // and T3-sized payments with no intents order (resolveNoOrderFunder), so it
+  // and T3-sized admin payments with no intents order (resolveNoOrderFunder;
+  // UPI and coupon go to T3A, resolveNoOrderCoinbaseFunder), so it
   // is still watched.
   if (!legacyListed) out.push({ tier: 'legacy', address: BASE_FUNDER_ADDRESS })
   return out

@@ -37,9 +37,11 @@
 // parsed by t2MaxAtomicFromUsd. Unset, unparsable or not positive = $200
 // (DEFAULT_T2_MAX_EXCLUSIVE_ATOMIC), never "0 = everything to T3A". A value
 // above the order cap means every order-backed Coinbase payment routes to T2.
-// Payments with NO intents order (routeNoOrderFunder: coupon, UPI, admin pay)
-// do NOT follow it: they keep the fixed NO_ORDER_T2_MAX_EXCLUSIVE_ATOMIC
-// ($200), so lowering the setting never moves them to the legacy wallet.
+// Payments with NO intents order do NOT follow it: UPI and coupon Coinbase
+// invoices go to T3A at any amount (routeNoOrderCoinbaseFunder, founder
+// 2026-12-11); other no-order payments (admin pay, routeNoOrderFunder) keep
+// the fixed NO_ORDER_T2_MAX_EXCLUSIVE_ATOMIC ($200), so lowering the setting
+// never moves them to the legacy wallet.
 // The boundary only ROUTES new orders and picks the nominal wallet for the
 // range warning; a paid order is always paid by its recorded destination
 // (payFromReceivingWallet).
@@ -72,7 +74,9 @@ export type FunderTierRefusal =
   | "invalid_amount"
   | "unknown_kind"
   | "over_tier_cap"
-  | "over_order_cap";
+  | "over_order_cap"
+  | "unknown_source"
+  | "t3a_backend_unavailable";
 
 export type FunderTierDecision =
   | { ok: true; tier: FunderTier }
@@ -89,8 +93,9 @@ export const DEFAULT_T2_MAX_EXCLUSIVE_ATOMIC = 200_000_000n;
 /**
  * $200, fixed: the T2 boundary for payments with NO intents order
  * (routeNoOrderFunder). Deliberately NOT the FUNDER_T2_MAX_USD setting:
- * coupon / UPI / admin pay below $200 stay on T2 and from $200 go to the
- * legacy funder, whatever the order-backed boundary is.
+ * admin pay below $200 stays on T2 and from $200 goes to the legacy funder,
+ * whatever the order-backed boundary is. UPI and coupon Coinbase invoices do
+ * not use it (routeNoOrderCoinbaseFunder: T3A at any amount).
  */
 export const NO_ORDER_T2_MAX_EXCLUSIVE_ATOMIC = 200_000_000n;
 /**
@@ -269,6 +274,41 @@ export function routeNoOrderFunder(
 ): FunderRoute {
   const r = routeFunder(kind, amountAtomic, t3Backend, orderCapAtomic, NO_ORDER_T2_MAX_EXCLUSIVE_ATOMIC);
   return r.ok && (r.wallet === "T3A" || r.wallet === "T3B") ? { ok: true, wallet: "LEGACY" } : r;
+}
+
+/**
+ * Coinbase invoices paid with NO intents order on behalf of an India UPI
+ * payment ("upi") or a coupon redemption ("coupon") (founder 2026-12-11): any
+ * amount up to the order cap is paid by T3A, never by T2 or LEGACY, and
+ * nothing falls back to another wallet. The KMS T3A signer accepts these with
+ * a "coinbase_no_order" reference and verifies the Coinbase invoice itself
+ * (unpaid, exact amount, one signature per invoice). Only the isolated KMS
+ * backend can sign that reference, so any other backend (including
+ * "legacy") refuses "t3a_backend_unavailable".
+ *   source not "upi" / "coupon"         -> refuse "unknown_source"
+ *   amount not a positive integer       -> refuse "invalid_amount"
+ *   amount above the order cap          -> refuse "over_order_cap"
+ *   backend not T3_ISOLATED_BACKEND     -> refuse "t3a_backend_unavailable"
+ *   otherwise                           -> T3A
+ * Every other no-order payment (admin pay, Stripe, Bitrefill) keeps
+ * routeNoOrderFunder. `orderCapAtomic` is the plain order cap (ORDER_CAP_USD),
+ * never a Coinbase or stablecoin cap.
+ */
+export const NO_ORDER_T3A_SOURCES: readonly string[] = ["upi", "coupon"];
+/** The FUNDER_T3_BACKEND value of the AWS KMS Lambda signer (phase 2b). */
+export const T3_ISOLATED_BACKEND = "isolated";
+
+export function routeNoOrderCoinbaseFunder(
+  source: string,
+  amountAtomic: bigint,
+  t3Backend: string | undefined,
+  orderCapAtomic: bigint,
+): FunderRoute {
+  if (!NO_ORDER_T3A_SOURCES.includes(source)) return { ok: false, reason: "unknown_source" };
+  if (typeof amountAtomic !== "bigint" || amountAtomic <= 0n) return { ok: false, reason: "invalid_amount" };
+  if (amountAtomic > effectiveOrderCap(orderCapAtomic)) return { ok: false, reason: "over_order_cap" };
+  if (t3Backend !== T3_ISOLATED_BACKEND) return { ok: false, reason: "t3a_backend_unavailable" };
+  return { ok: true, wallet: "T3A" };
 }
 
 /**

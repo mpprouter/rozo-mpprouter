@@ -248,11 +248,12 @@ FUNDER_T1_ADDRESS = "0xCf7d0149De9d57C1B5c5fc52B917aA6817E50242"   # x402 only (
 FUNDER_T2_ADDRESS = "0x963bd9c6F6d18c816f6DDBB75456E499c0CF7Fc3"   # Coinbase invoices below FUNDER_T2_MAX_USD
 # Order-backed T2 boundary in USD (exclusive): OpenRouter Coinbase and TRON /
 # TON alpha orders below it are received and paid by T2, at or above by T3A.
-# Unset or invalid = 200. Coupon / UPI / admin pay (no intents order) keep a
+# Unset or invalid = 200. Coupon and India UPI Coinbase invoices (no intents
+# order) are paid by T3A at any amount (founder 2026-12-11); admin pay keeps a
 # fixed $200 boundary. Orders already created are always paid by their
-# recorded destination. Lowering: set the signer project's FUNDER_T2_MAX_USD
-# first, then deploy this. Rollback: set back to "200" and deploy.
-FUNDER_T2_MAX_USD = "105.000001"  # 2026-12-01 14:42 UTC (founder): Coinbase invoice amount <= $105.00 stays on T2, above goes to the KMS wallet T3A (the boundary is exclusive, so 105.000001 keeps exactly 105.000000 on T2). Rollback: "20"; full rollback "3500.000001" with FUNDER_T3_BACKEND "legacy".
+# recorded destination. Changing: set the signer project's FUNDER_T2_MAX_USD
+# first, then deploy this. Rollback: set back to the previous value and deploy.
+FUNDER_T2_MAX_USD = "210"  # 2026-12-11 (founder): Coinbase invoice amount below $210.00 stays on T2, exactly $210.00 or more goes to the KMS wallet T3A (exclusive boundary on the invoice amount). Previous value "105.000001" (2026-12-01). Full rollback "3500.000001" with FUNDER_T3_BACKEND "legacy".
 # Phase 2b (infra/tier-signer CUTOVER-2B.md in shawn-local-skills): T3A / T3B
 # are the AWS KMS wallets signed by the rozo-tier-signer Lambda. Deploy this
 # ONLY after the signer project runs FUNDER_T3_BACKEND=isolated (signer first:
