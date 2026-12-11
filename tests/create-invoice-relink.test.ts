@@ -811,6 +811,32 @@ describe('stablecoin order past its deadline that upstream has not closed yet (r
     expect(createCalls).toEqual([])
   })
 
+  it('an earlier expired sibling revived by a late payment during the re-quote -> ORDER_ALREADY_ACTIVE, no instructions', async () => {
+    const sibling = seedOrder(LINK, { id: 'old-base' })
+    seedOrder(`${LINK}__retry2`, { status: 'payment_unpaid', id: 'stale-r2' })
+    scanAnswer = (id) => scanBody(id, 'nothing_found', id === sibling.id ? 'payment_expired' : 'payment_unpaid')
+    const base = checkoutAnswer
+    checkoutAnswer = (id, body) => {
+      statusOverride.set(sibling.id, 'payment_payin_completed')
+      return base(id, body)
+    }
+    const { status, json } = await create()
+    expect(status).toBe(409)
+    expect(json.error.code).toBe('ORDER_ALREADY_ACTIVE')
+    expect(json.paymentLink).toBeUndefined()
+  })
+
+  it('an earlier expired sibling still expired at the re-read -> the re-quote is handed out', async () => {
+    const sibling = seedOrder(LINK, { id: 'old-base' })
+    const stale = seedOrder(`${LINK}__retry2`, { status: 'payment_unpaid', id: 'stale-r2' })
+    scanAnswer = (id) => scanBody(id, 'nothing_found', id === sibling.id ? 'payment_expired' : 'payment_unpaid')
+    const { status, json } = await create()
+    expect(status).toBe(200)
+    expect(json.rozoPaymentId).toBe(stale.id)
+    expect(json.quoteRefreshed).toBe(true)
+    expect(createCalls).toEqual([])
+  })
+
   it.each([
     ['refused (statusChanged), re-read still expired', () => new Response('{"error":{"code":"statusChanged","message":"x"}}', { status: 409 })],
     ['5xx, nothing written', () => new Response('boom', { status: 502 })],

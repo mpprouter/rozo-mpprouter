@@ -2847,6 +2847,7 @@ async function handleCreateInvoiceTimed(
     // proven unfunded) chosen for an in-place re-quote: it is never handed
     // back as payable unless /checkout gives it a live deadline again.
     let expiredRequote = false
+    let expiredRequoteSiblings: any[] = []
     if (payinIntent) {
       if (liveContract) {
         existing = liveContract.row
@@ -2890,6 +2891,9 @@ async function handleCreateInvoiceTimed(
         timer.mark('relink')
         existing = stale.row
         expiredRequote = true
+        // Re-read right before the re-quoted order is handed out: a late
+        // payment can revive one of them meanwhile (replacedRowsBlock).
+        expiredRequoteSiblings = others
       } else {
         const refused = await freshCreate(entries.filter((e) => e.slot !== 'contract'))
         if (refused) return refused
@@ -3136,6 +3140,16 @@ async function handleCreateInvoiceTimed(
           status: readPaymentStatus(row),
           expiresAt: row?.expiresAt ?? existingExpiresAt,
         })
+      }
+      // The other earlier orders for this bill passed the guard before the
+      // re-quote; re-read them now, as the fresh-create path does, so a late
+      // payment that revived one of them is never answered with a second set
+      // of payment instructions.
+      if (expiredRequote && expiredRequoteSiblings.length > 0) {
+        replacedRows = expiredRequoteSiblings
+        const blocked = await replacedRowsBlock()
+        replacedRows = []
+        if (blocked) return blocked
       }
 
       // BTC rail invariant on the row we are about to hand back.
