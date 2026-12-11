@@ -1530,7 +1530,10 @@ describe('POST /coupon/redeem — tiered funders', () => {
     FUNDER_T2_ADDRESS: T2,
     FUNDER_T3A_ADDRESS: '0x3000000000000000000000000000000000000003',
     FUNDER_T3B_ADDRESS: '0x4000000000000000000000000000000000000004',
+    FUNDER_T3_BACKEND: 'isolated',
+    FUNDER_T2_MAX_USD: '210.000001',
   }
+  const T3A = '0x3000000000000000000000000000000000000003'
   function capture(fetchMock: typeof globalThis.fetch) {
     const seen = { payBodies: [] as any[], balanceOf: [] as string[] }
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1555,20 +1558,56 @@ describe('POST /coupon/redeem — tiered funders', () => {
     expect(seen.balanceOf).toEqual(['0x282be0c42e5c944b0285cec363117ab077cc084a'])
   })
 
-  it('flag on: $20 Coinbase invoice -> T2 balance and expected_funder T2', async () => {
-    const { env, fetchMock } = makeEnv()
+  it('flag on: $10 Coinbase invoice -> T3A balance, expected_funder T3A, no_order_source coupon (founder 2026-12-11)', async () => {
+    const { env, fetchMock } = makeEnv({ quoteBody: { invoice: { amount: '10' }, merchant: 'OpenRouter', linkId: 'pl_test123' } })
+    Object.assign(env, TIERS)
+    const seen = capture(fetchMock)
+    const code = await issueCoupon(env, '10')
+    const resp = await handleRedeemCoupon(redeemReq(code), env)
+    expect(resp.status).toBe(200)
+    expect(seen.payBodies).toEqual([{ payment_id: 'pl_test123', expected_funder: T3A, no_order_source: 'coupon' }])
+    expect(seen.balanceOf).toEqual([T3A.toLowerCase()])
+  })
+
+  it('flag on: $250 Coinbase invoice -> T3A (never the legacy funder)', async () => {
+    const { env, fetchMock } = makeEnv({ quoteBody: { invoice: { amount: '250' }, merchant: 'OpenRouter', linkId: 'pl_test123' } })
+    Object.assign(env, TIERS)
+    const seen = capture(fetchMock)
+    const code = await issueCoupon(env, '250')
+    const resp = await handleRedeemCoupon(redeemReq(code), env)
+    expect(resp.status).toBe(200)
+    expect(seen.payBodies).toEqual([{ payment_id: 'pl_test123', expected_funder: T3A, no_order_source: 'coupon' }])
+    expect(seen.balanceOf).toEqual([T3A.toLowerCase()])
+  })
+
+  it('flag on: T3A short -> 503, coupon rolled back to issued, no payment attempt from T2 or legacy', async () => {
+    const { env, fetchMock, calls } = makeEnv({ balanceHex: '0x' + (5_000_000n).toString(16) })
     Object.assign(env, TIERS)
     const seen = capture(fetchMock)
     const code = await issueCoupon(env)
     const resp = await handleRedeemCoupon(redeemReq(code), env)
-    expect(resp.status).toBe(200)
-    expect(seen.payBodies).toEqual([{ payment_id: 'pl_test123', expected_funder: T2 }])
-    expect(seen.balanceOf).toEqual([T2.toLowerCase()])
+    expect(resp.status).toBe(503)
+    expect(calls.pay).toBe(0)
+    expect(seen.payBodies).toEqual([])
+    expect(seen.balanceOf).toEqual([T3A.toLowerCase()])
+    expect(await couponState(env, code)).toBe('issued')
+  })
+
+  it('flag on: T3 backend legacy refuses, the coupon stays issued, nothing paid', async () => {
+    const { env, fetchMock, calls } = makeEnv()
+    Object.assign(env, { ...TIERS, FUNDER_T3_BACKEND: 'legacy' })
+    capture(fetchMock)
+    const code = await issueCoupon(env)
+    const resp = await handleRedeemCoupon(redeemReq(code), env)
+    expect(resp.status).toBe(503)
+    expect(((await resp.json()) as any).reason).toBe('t3a_backend_unavailable')
+    expect(calls.pay).toBe(0)
+    expect(await couponState(env, code)).toBe('issued')
   })
 
   it('flag on: a missing tier refuses, the coupon stays issued, nothing paid', async () => {
     const { env, fetchMock, calls } = makeEnv()
-    Object.assign(env, { ...TIERS, FUNDER_T2_ADDRESS: undefined })
+    Object.assign(env, { ...TIERS, FUNDER_T3A_ADDRESS: undefined })
     capture(fetchMock)
     const code = await issueCoupon(env)
     const resp = await handleRedeemCoupon(redeemReq(code), env)

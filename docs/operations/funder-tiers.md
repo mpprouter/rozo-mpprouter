@@ -31,11 +31,19 @@ an order already created is paid by its recorded payout destination, and an
 amount outside that wallet's nominal range only warns (`resolvePayingFunder`,
 range warning computed with the same setting).
 
-Payments with no intents order (coupon, UPI, admin pay) use
+Coinbase invoices paid for an India UPI payment or a coupon redemption (no
+intents order) use `resolveNoOrderCoinbaseFunder` (`routeNoOrderCoinbaseFunder`,
+mirrored; 2026-12-11): T3A at any amount up to `ORDER_CAP_USD`, only with
+`FUNDER_T3_BACKEND` "isolated", never T2 or the legacy funder and never a
+fallback. The pay request carries `no_order_source` ("upi" or "coupon"); the
+signer sends the KMS signer a `coinbase_no_order` reference, and the KMS
+signer verifies the Coinbase invoice itself and signs at most once per
+invoice.
+
+Other payments with no intents order (admin pay, Stripe) use
 `resolveNoOrderFunder` (`routeNoOrderFunder`, mirrored): the same table at a
 FIXED $200 boundary (`NO_ORDER_T2_MAX_EXCLUSIVE_ATOMIC`, never the setting),
-except that T3A / T3B become the legacy funder, because the phase 2b KMS T3
-signer only signs against a paid-out intents order received by its wallet.
+except that T3A / T3B become the legacy funder.
 
 Changing the boundary: lowering (e.g. to "2"), set the signer env first, then
 deploy the router; raising back, either order. Every intermediate state is
@@ -101,7 +109,8 @@ All plain `[vars]` (public addresses), commented out in `wrangler.toml`:
 With the flag on, Coinbase and Stripe settles also send `rozo_payment_id`
 (the intents order whose payout went to the selected wallet) so a T3 signer
 can verify the order read-only. Bitrefill already sends it; coupon, UPI and
-admin pay have no order and send none.
+admin pay have no order and send none (coupon and UPI Coinbase invoices send
+`no_order_source` instead).
 
 `X402_TOPUP_RECEIVER`, when set, still overrides the x402 top-up receiver;
 otherwise it defaults to T1 while the flag is on.

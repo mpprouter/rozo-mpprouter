@@ -9,6 +9,7 @@ import {
   isSignerNotPaidOutYet,
   orderPaidOutForSigner,
   resolvePayingFunder,
+  type NoOrderCoinbaseSource,
 } from '../funder-address'
 import { reportFunderRangeWarning } from '../utils/funder-range-warning'
 import { watchSignedCollector, type PayLine } from './coinbase-collector-watch'
@@ -600,13 +601,15 @@ export function withExpectedFunder<T extends Record<string, unknown>>(
   expectedFunder: string | undefined,
   rozoPaymentId?: string,
   paymentKind?: string,
-): T | (T & { expected_funder: string; rozo_payment_id?: string; payment_kind?: string }) {
+  noOrderSource?: NoOrderCoinbaseSource,
+): T | (T & { expected_funder: string; rozo_payment_id?: string; payment_kind?: string; no_order_source?: NoOrderCoinbaseSource }) {
   if (!expectedFunder) return body
   return {
     ...body,
     expected_funder: expectedFunder,
     ...(rozoPaymentId ? { rozo_payment_id: rozoPaymentId } : {}),
     ...(paymentKind ? { payment_kind: paymentKind } : {}),
+    ...(noOrderSource ? { no_order_source: noOrderSource } : {}),
   }
 }
 
@@ -626,6 +629,10 @@ export async function callAgentApiPayInvoice(
   // FUNDER_TIERS_ENABLED only, alpha business orders only: `payment_kind`
   // ("tron_ton_alpha"), sent only together with expectedFunder.
   paymentKind?: string,
+  // FUNDER_TIERS_ENABLED only (sent only together with expectedFunder), no
+  // intents order: 'upi' or 'coupon' for a Coinbase invoice paid by T3A
+  // (resolveNoOrderCoinbaseFunder). Sent as `no_order_source`.
+  noOrderSource?: NoOrderCoinbaseSource,
 ): Promise<{ ok: boolean; status: number; body: any }> {
   // Hard fund-safety guard: a test order is paid by nobody. Thrown (not a
   // soft failure) so no caller can mistake it for a retryable error.
@@ -643,6 +650,7 @@ export async function callAgentApiPayInvoice(
         expectedFunder,
         rozoPaymentId,
         paymentKind,
+        noOrderSource,
       ),
     ),
   })

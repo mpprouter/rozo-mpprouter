@@ -72,6 +72,7 @@ import {
   FUNDER_TIER_REFUSED_CODE,
   funderRefusalMessage,
   funderRefusalStatus,
+  resolveNoOrderCoinbaseFunder,
   resolveNoOrderFunder,
 } from '../funder-address'
 import { claimInvoiceKey, releaseInvoiceClaim } from './invoice-claim'
@@ -1709,11 +1710,14 @@ export async function handleRedeemCoupon(request: Request, env: Env): Promise<Re
   // webhook path; agentapi re-checks the funder balance as the final gate.
   // The reservation is for the INVOICE amount (what is actually paid).
   // Funder tier (FUNDER_TIERS_ENABLED only; off = the legacy funder). No
-  // order is involved here: the selected wallet just pays (resolveNoOrderFunder:
-  // in phase 2b T3-sized payments stay on the legacy funder, the KMS T3
-  // signer needs an intents order). A refusal gives the coupon back before
-  // anything is reserved, claimed or sent.
-  const funder = resolveNoOrderFunder(env, isStripe ? 'stripe' : 'coinbase', invoiceAtomic)
+  // order is involved here. Coinbase invoices: T3A at any amount
+  // (resolveNoOrderCoinbaseFunder, founder 2026-12-11; the KMS signer verifies
+  // the Coinbase invoice itself), never T2 or the legacy funder, no fallback.
+  // Stripe: resolveNoOrderFunder as before. A refusal gives the coupon back
+  // before anything is reserved, claimed or sent.
+  const funder = isStripe
+    ? resolveNoOrderFunder(env, 'stripe', invoiceAtomic)
+    : resolveNoOrderCoinbaseFunder(env, 'coupon', invoiceAtomic)
   if (!funder.ok) {
     await rollbackToIssued(`funder tier refused: ${funder.reason}`)
     return done(
@@ -1924,7 +1928,16 @@ export async function handleRedeemCoupon(request: Request, env: Env): Promise<Re
   } else {
     let payResult: { ok: boolean; status: number; body: any }
     try {
-      payResult = await callAgentApiPayInvoice(env, plId, undefined, { line: 'coupon' }, funder.expectedFunder)
+      payResult = await callAgentApiPayInvoice(
+        env,
+        plId,
+        undefined,
+        { line: 'coupon' },
+        funder.expectedFunder,
+        undefined,
+        undefined,
+        'coupon',
+      )
     } catch (err: any) {
       payResult = { ok: false, status: 0, body: { error: err?.message ?? 'fetch threw' } }
     }

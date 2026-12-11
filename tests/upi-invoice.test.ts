@@ -109,6 +109,7 @@ interface World {
   balanceHex: string | null // null → RPC unreachable
   payInvoice: { status: number; body: unknown } | 'throw'
   payCalls: Array<{ url: string; body: any }>
+  balanceBodies?: string[]
 }
 
 let world: World
@@ -139,6 +140,7 @@ function installFetch() {
     }
     // Base RPC balance (any other https POST with eth_call).
     if (init?.method === 'POST' && String(init.body ?? '').includes('eth_call')) {
+      ;(world.balanceBodies ??= []).push(String(init.body ?? ''))
       if (world.balanceHex === null) return new Response('down', { status: 503 })
       return Response.json({ jsonrpc: '2.0', id: 1, result: world.balanceHex })
     }
@@ -842,14 +844,54 @@ describe('verified-pay-in — tiered funders', () => {
     FUNDER_T2_ADDRESS: T2,
     FUNDER_T3A_ADDRESS: '0x3000000000000000000000000000000000000003',
     FUNDER_T3B_ADDRESS: T3B,
+    FUNDER_T3_BACKEND: 'isolated',
+    FUNDER_T2_MAX_USD: '210.000001',
   } as Partial<Env>
+  const T3A = '0x3000000000000000000000000000000000000003'
+  /** eth_call bodies that read the balance of `addr` (balanceOf calldata carries it). */
+  const balanceReadsOf = (addr: string) =>
+    (world.balanceBodies ?? []).filter((b) => b.toLowerCase().includes(addr.slice(2).toLowerCase())).length
 
-  it('flag on, Coinbase: expected_funder is the tier for the invoice amount', async () => {
+  it('flag on, Coinbase $1.36 (small): T3A pays, no_order_source upi, T3A balance checked (founder 2026-12-11)', async () => {
     const env = makeEnv(TIERS)
     const { body: q } = await resolve(env, PS_URL)
     const r = await payIn(env, payInBody(q))
     expect(r.status).toBe(202)
-    expect(world.payCalls[0].body).toEqual({ payment_id: 'paymentSession_xyz789', expected_funder: T2 })
+    expect(world.payCalls[0].body).toEqual({ payment_id: 'paymentSession_xyz789', expected_funder: T3A, no_order_source: 'upi' })
+    expect(balanceReadsOf(T3A)).toBeGreaterThan(0)
+    expect(balanceReadsOf(T2)).toBe(0)
+    expect(balanceReadsOf(BASE_FUNDER_ADDRESS)).toBe(0)
+  })
+
+  it('flag on, Coinbase $300 (large): T3A pays, never the legacy funder', async () => {
+    world.v1 = v1Link({ maxAmount: '300.00', fiat: { amount: '300.00', currency: 'USD' } })
+    const env = makeEnv(TIERS)
+    const { body: q } = await resolve(env, PL_URL)
+    const r = await payIn(env, payInBody(q))
+    expect(r.status).toBe(202)
+    expect(world.payCalls[0].body).toEqual({ payment_id: 'pl_abc123', expected_funder: T3A, no_order_source: 'upi' })
+  })
+
+  it('flag on, T3A short: failed insufficient_funder_balance, no payment attempt at all (no T2 / legacy fallback)', async () => {
+    const env = makeEnv(TIERS)
+    const { body: q } = await resolve(env, PL_URL)
+    world.balanceHex = '0x' + (1_000_000n).toString(16) // 1 USDC < 10.50
+    const r = await payIn(env, payInBody(q))
+    expect(r.body.state).toBe('failed')
+    expect(world.payCalls.length).toBe(0)
+    expect((await loadFulfillment(env, ORDER))?.failureReason).toBe('insufficient_funder_balance')
+    expect(balanceReadsOf(T3A)).toBeGreaterThan(0)
+    expect(balanceReadsOf(T2)).toBe(0)
+    expect(balanceReadsOf(BASE_FUNDER_ADDRESS)).toBe(0)
+  })
+
+  it.each([['legacy'], [undefined]])('flag on, T3 backend %s: definite failure, executor never called (no fallback)', async (backend) => {
+    const env = makeEnv({ ...TIERS, FUNDER_T3_BACKEND: backend })
+    const { body: q } = await resolve(env, PL_URL)
+    const r = await payIn(env, payInBody(q))
+    expect(r.body.state).toBe('failed')
+    expect(world.payCalls.length).toBe(0)
+    expect((await loadFulfillment(env, ORDER))?.failureReason).toBe('funder_tier_refused')
   })
 
   it('flag on, Stripe: expected_funder is the legacy funder (no intents order; the KMS T3B signer needs one)', async () => {
@@ -861,7 +903,7 @@ describe('verified-pay-in — tiered funders', () => {
   })
 
   it('flag on, missing tier: definite failure, executor never called', async () => {
-    const env = makeEnv({ ...TIERS, FUNDER_T2_ADDRESS: undefined })
+    const env = makeEnv({ ...TIERS, FUNDER_T3A_ADDRESS: undefined })
     const { body: q } = await resolve(env, PS_URL)
     const r = await payIn(env, payInBody(q))
     expect(r.body.state).toBe('failed')

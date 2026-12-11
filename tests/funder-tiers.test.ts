@@ -12,6 +12,7 @@ import {
   parseUsdcAtomic,
   payFromReceivingWallet,
   routeFunder,
+  routeNoOrderCoinbaseFunder,
   routeNoOrderFunder,
   selectFunderTier,
   servedByLegacyFunder,
@@ -33,6 +34,8 @@ import {
   funderTiersEnabled,
   isAnyConfiguredFunderTier,
   resolveFunder,
+  funderRefusalStatus,
+  resolveNoOrderCoinbaseFunder,
   resolveNoOrderFunder,
   resolvePayingFunder,
 } from '../src/funder-address'
@@ -604,6 +607,77 @@ describe('payments with no intents order (coupon, UPI, admin pay)', () => {
     }
     // While a NEW order-backed $10 with the same env goes to T3A.
     expect(resolveFunder(LOW, 'coinbase', USD(10))).toEqual({ ok: true, tier: 'T3A', address: T3A, expectedFunder: T3A })
+  })
+})
+
+describe('UPI and coupon Coinbase invoices, no intents order (founder 2026-12-11: T3A at any amount)', () => {
+  const ISO = { ...TIER_ENV, FUNDER_T3_BACKEND: 'isolated', FUNDER_T2_MAX_USD: '210.000001' }
+  const T3A_OK = { ok: true, tier: 'T3A', address: T3A, expectedFunder: T3A }
+
+  it('mirrored noOrderCoinbase vectors', () => {
+    const rows = (vectors as any).noOrderCoinbase as Array<{ source: string; amount: string; backend: string | null; expect: string; cap?: string }>
+    expect(rows.length).toBeGreaterThan(10)
+    for (const v of rows) {
+      const r = routeNoOrderCoinbaseFunder(v.source, BigInt(v.amount), v.backend ?? undefined, v.cap === undefined ? TEST_CAP : BigInt(v.cap))
+      expect(r.ok ? r.wallet : `refuse:${r.reason}`, JSON.stringify(v)).toBe(v.expect)
+    }
+  })
+
+  it('UPI $50 / $300 and coupon $10 / $250 -> T3A; never T2 or legacy', () => {
+    expect(resolveNoOrderCoinbaseFunder(ISO, 'upi', USD(50))).toEqual(T3A_OK)
+    expect(resolveNoOrderCoinbaseFunder(ISO, 'upi', USD(300))).toEqual(T3A_OK)
+    expect(resolveNoOrderCoinbaseFunder(ISO, 'coupon', USD(10))).toEqual(T3A_OK)
+    expect(resolveNoOrderCoinbaseFunder(ISO, 'coupon', USD(250))).toEqual(T3A_OK)
+    expect(resolveNoOrderCoinbaseFunder(ISO, 'upi', 1n)).toEqual(T3A_OK)
+    expect(resolveNoOrderCoinbaseFunder(ISO, 'upi', FUNDER_ORDER_CAP_ATOMIC)).toEqual(T3A_OK)
+    expect(resolveNoOrderCoinbaseFunder(ISO, 'upi', FUNDER_ORDER_CAP_ATOMIC + 1n)).toEqual({ ok: false, reason: 'over_order_cap', tier: null })
+  })
+
+  it('fails closed: T3 backend not isolated, T3A unconfigured; never a fallback', () => {
+    for (const backend of ['legacy', 'cdp', undefined]) {
+      expect(resolveNoOrderCoinbaseFunder({ ...ISO, FUNDER_T3_BACKEND: backend }, 'upi', USD(50)), String(backend))
+        .toEqual({ ok: false, reason: 't3a_backend_unavailable', tier: null })
+    }
+    const missing = resolveNoOrderCoinbaseFunder({ ...ISO, FUNDER_T3A_ADDRESS: undefined }, 'coupon', USD(50))
+    expect(missing).toEqual({ ok: false, reason: 'tier_address_missing', tier: 'T3A' })
+    expect(funderRefusalStatus('t3a_backend_unavailable')).toBe(503)
+  })
+
+  it('flag off: the legacy answer, as before (no expected_funder sent)', () => {
+    expect(resolveNoOrderCoinbaseFunder({}, 'upi', USD(50))).toEqual(resolveFunder({}, 'coinbase', USD(50)))
+    expect(resolveNoOrderCoinbaseFunder({}, 'coupon', USD(250)).ok && resolveNoOrderCoinbaseFunder({}, 'coupon', USD(250))).toMatchObject({ expectedFunder: undefined })
+  })
+
+  it('admin pay and Stripe keep resolveNoOrderFunder (fixed $200 rule) unchanged', () => {
+    const LEG = { ok: true, tier: 'legacy', address: BASE_FUNDER_ADDRESS, expectedFunder: BASE_FUNDER_ADDRESS }
+    expect(resolveNoOrderFunder(ISO, 'coinbase', USD(150))).toEqual({ ok: true, tier: 'T2', address: T2, expectedFunder: T2 })
+    expect(resolveNoOrderFunder(ISO, 'coinbase', USD(250))).toEqual(LEG)
+    expect(resolveNoOrderFunder(ISO, 'stripe', USD(20))).toEqual(LEG)
+  })
+})
+
+describe('FUNDER_T2_MAX_USD "210.000001" (founder 2026-12-11), ordinary order-backed Coinbase invoices', () => {
+  const B210 = { ...TIER_ENV, FUNDER_T3_BACKEND: 'isolated', FUNDER_T2_MAX_USD: '210.000001' }
+
+  it('wrangler.toml sets exactly "210.000001"', async () => {
+    const { readFileSync } = await import('node:fs')
+    const toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8')
+    expect(toml).toMatch(/^FUNDER_T2_MAX_USD = "210\.000001"/m)
+  })
+
+  it('invoice 209.99 and 210.00 -> T2; 210.000001 and 210.01 -> T3A (decided on the invoice amount)', () => {
+    expect(funderT2MaxAtomic(B210)).toBe(210_000_001n)
+    for (const kind of ['coinbase', 'tron_ton_alpha']) {
+      expect(resolveFunder(B210, kind, USD(209.99)), kind).toMatchObject({ ok: true, tier: 'T2', address: T2 })
+      expect(resolveFunder(B210, kind, USD(210)), kind).toMatchObject({ ok: true, tier: 'T2', address: T2 })
+      expect(resolveFunder(B210, kind, 210_000_001n), kind).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
+      expect(resolveFunder(B210, kind, USD(210.01)), kind).toMatchObject({ ok: true, tier: 'T3A', address: T3A })
+    }
+  })
+
+  it('existing orders keep their recorded wallet: $150 recorded on T3A pays from T3A, $250 recorded on T2 pays from T2', () => {
+    expect(resolvePayingFunder(B210, 'coinbase', USD(150), T3A)).toMatchObject({ ok: true, tier: 'T3A', address: T3A, expectedFunder: T3A, nominal: 'T2' })
+    expect(resolvePayingFunder(B210, 'coinbase', USD(250), T2)).toMatchObject({ ok: true, tier: 'T2', address: T2, expectedFunder: T2, nominal: 'T3A' })
   })
 })
 
