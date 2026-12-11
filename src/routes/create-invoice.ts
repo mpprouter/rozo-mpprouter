@@ -51,6 +51,7 @@ import {
   type OrderLookup,
 } from './existing-order'
 import {
+  checkPreviousOrderUnfunded,
   checkPreviousOrdersUnfunded,
   PREVIOUS_ORDER_FUNDED_MESSAGE,
   PREVIOUS_ORDER_PENDING_MESSAGE,
@@ -443,6 +444,55 @@ function nativeLockLive(row: any, source: ResolvedSource, now: number = Date.now
   if (sourceDiffers(readRowSource(row), source)) return false
   const lockEnd = Date.parse(typeof row?.quoteExpiresAt === 'string' ? row.quoteExpiresAt : '')
   return Number.isFinite(lockEnd) && lockEnd > now
+}
+
+/**
+ * Stablecoin networks a stale order may be re-quoted on: EVM chains (the
+ * rozo-intents-api tx-match scan reads their deposit balances) and Solana
+ * (relink-solana.ts reads the pool address). Stellar, TRON, TON and anything
+ * else cannot be proven unfunded, so those orders keep waiting for upstream's
+ * own payment_expired close.
+ */
+const STABLE_REQUOTE_CHAINS: ReadonlySet<string> = new Set(['1', '56', '137', '8453', '42161', '900', '5042', '42220'])
+
+/**
+ * An unpaid stablecoin order (USDC/USDT) whose own deadline (expiresAt) has
+ * passed, that upstream has not closed yet, with no funding evidence on the
+ * row. Upstream closes such an order as payment_expired only at expiresAt +
+ * 60 minutes (expire_stale_unpaid_orders_v3, every 5 minutes), and until then
+ * the relink guard refuses a new order for the bill (PAYMENT_EXPIRED,
+ * previous_order_not_closed), so the payer had to wait up to about 65 minutes
+ * for a new quote. Founder 2026-12-11 「ok. agree」: when the old order is
+ * proven to have received nothing, give a fresh quote at once.
+ *
+ * This is only the trigger. Before anything is written the caller proves the
+ * order unfunded on chain (checkPreviousOrderUnfunded, expiredUnpaid), and it
+ * then re-quotes the SAME order in place through /checkout (the rotation path
+ * #424 uses for native coins) instead of minting a second order: upstream
+ * re-checks the row state atomically (status payment_unpaid, no payin, no
+ * mismatch, same revision) and restarts its deadline; with
+ * EVM_ROTATION_KEEP_ADDRESS the EVM address (and the Solana pool address when
+ * still bound) stays the same, and any retired leg stays watched, so a late
+ * payment is still recorded on this order. The bill keeps one order.
+ */
+export function stableRequoteEligible(row: any, now: number = Date.now()): boolean {
+  if (readPaymentStatus(row) !== REUSABLE_PAYMENT_STATUS) return false
+  const src = readRowSource(row)
+  if (!src.chainId || !src.tokenSymbol) return false
+  if (!STABLE_REQUOTE_CHAINS.has(src.chainId)) return false
+  const stable = STABLE_SOURCES[src.chainId] as readonly string[] | undefined
+  if (!stable || !stable.includes(src.tokenSymbol)) return false
+  if (isContractRow(row)) return false
+  const exp = Date.parse(typeof row?.expiresAt === 'string' ? row.expiresAt : '')
+  if (!Number.isFinite(exp) || exp > now) return false
+  return rowFundingEvidence(row) === null
+}
+
+/** Positive proof that a stale stablecoin re-quote landed: requested source, deadline in the future. */
+function stableOrderLive(row: any, source: ResolvedSource, now: number = Date.now()): boolean {
+  if (sourceDiffers(readRowSource(row), source)) return false
+  const exp = Date.parse(typeof row?.expiresAt === 'string' ? row.expiresAt : '')
+  return Number.isFinite(exp) && exp > now && readPaymentStatus(row) === REUSABLE_PAYMENT_STATUS
 }
 
 export function resolveSource(
@@ -2793,6 +2843,11 @@ async function handleCreateInvoiceTimed(
     }
 
     let existing: any = null
+    // Set when `existing` is a stale stablecoin order (past its deadline,
+    // proven unfunded) chosen for an in-place re-quote: it is never handed
+    // back as payable unless /checkout gives it a live deadline again.
+    let expiredRequote = false
+    let expiredRequoteSiblings: any[] = []
     if (payinIntent) {
       if (liveContract) {
         existing = liveContract.row
@@ -2823,10 +2878,26 @@ async function handleCreateInvoiceTimed(
       // intentMismatch below) — never mint a second live order.
       existing = (liveClassic ?? liveContract)!.row
     } else {
-      // No live order: base slot when free, else the next re-order slot once
-      // every earlier order is provably unfunded.
-      const refused = await freshCreate(entries.filter((e) => e.slot !== 'contract'))
-      if (refused) return refused
+      // No live order. A stablecoin order past its deadline that upstream has
+      // not closed yet (stableRequoteEligible) is re-quoted in place once it
+      // and every other earlier order are proven unfunded: same order, never
+      // a second one. Otherwise: base slot when free, else the next re-order
+      // slot once every earlier order is provably unfunded.
+      const stale = [...entries].reverse().find((e) => e.row && !e.live && e.slot !== 'contract' && stableRequoteEligible(e.row)) ?? null
+      const others = stale ? entries.filter((e) => e.row && !e.live && e !== stale).map((e) => e.row) : []
+      const staleProof = stale ? await checkPreviousOrderUnfunded(env, stale.row, { expiredUnpaid: true }) : null
+      const othersProof = stale && staleProof?.ok && others.length > 0 ? await checkPreviousOrdersUnfunded(env, others) : null
+      if (stale && staleProof?.ok && (othersProof === null || othersProof.ok)) {
+        timer.mark('relink')
+        existing = stale.row
+        expiredRequote = true
+        // Re-read right before the re-quoted order is handed out: a late
+        // payment can revive one of them meanwhile (replacedRowsBlock).
+        expiredRequoteSiblings = others
+      } else {
+        const refused = await freshCreate(entries.filter((e) => e.slot !== 'contract'))
+        if (refused) return refused
+      }
     }
 
     if (existing) {
@@ -2850,6 +2921,17 @@ async function handleCreateInvoiceTimed(
         }
       }
       if (!pendingPricingMatches(existing, pricing, expectedReceiverFor(existing))) {
+        // A stale order priced differently is not re-quoted (rotation keeps
+        // its merchant amount): the answer stays what a fresh create got.
+        if (expiredRequote) {
+          return paymentExpiredResponse(false, {
+            ok: false,
+            reason: 'previous_order_not_closed',
+            rozoPaymentId: existing?.id ?? null,
+            status: readPaymentStatus(existing),
+            expiresAt: existingExpiresAt,
+          })
+        }
         return pricingMismatchResponse({ linkId }, existing)
       }
       // A shielded ZEC row binds no refund address (none exists on that
@@ -2901,8 +2983,13 @@ async function handleCreateInvoiceTimed(
       // one. Same source = re-quote in place (/checkout with the same coin);
       // another source = an ordinary rotation that keepExistingSource no
       // longer blocks (the flag protects a live quote, and this one is dead).
-      const lockExpired = Boolean(existing?.id) && nativeRequoteEligible(existing)
+      // A stale stablecoin order (expiredRequote) takes the same path: same
+      // source = re-quote in place, another source = rotation.
+      const lockExpired = Boolean(existing?.id) && (expiredRequote || nativeRequoteEligible(existing))
       const requote = lockExpired && !sourceDiffers(rowSource, source)
+      // Positive proof that the row we hold is payable again after the call.
+      const requoteLive = (r: any): boolean =>
+        expiredRequote ? stableOrderLive(r, source) : nativeLockLive(r, source)
       if ((sourceDiffers(rowSource, source) || requote) && existing?.id) {
         if (btcOnchainInvolved) {
           rotationFailure = 'native_not_rotatable'
@@ -2980,7 +3067,7 @@ async function handleCreateInvoiceTimed(
         row = fresh
         rowSource = freshSource
         // A re-quote landed only if the re-read row carries a live lock again.
-        if (!sourceDiffers(rowSource, source) && (!requote || nativeLockLive(fresh, source))) {
+        if (!sourceDiffers(rowSource, source) && (!(requote || expiredRequote) || requoteLive(fresh))) {
           sourceRotated = true
           rotationFailure = null
         }
@@ -2992,8 +3079,13 @@ async function handleCreateInvoiceTimed(
       // meanwhile stops all payment instructions.
       let quoteRefreshed = false
       if (requote) {
-        quoteRefreshed = sourceRotated && nativeLockLive(row, source)
+        quoteRefreshed = sourceRotated && requoteLive(row)
         if (sourceRotated && !quoteRefreshed) rotationFailure = 'quote_not_refreshed'
+        sourceRotated = false
+      } else if (expiredRequote && sourceRotated && !requoteLive(row)) {
+        // A stale stablecoin order moved to another source must come back
+        // with a live deadline, or it is not handed out at all (below).
+        rotationFailure = 'quote_not_refreshed'
         sourceRotated = false
       }
 
@@ -3028,12 +3120,36 @@ async function handleCreateInvoiceTimed(
       }
       // Re-quote attempted and the row we hold now shows money (a payin that
       // landed while /checkout ran): never hand out payment instructions.
-      if (requote && rowFundingEvidence(row)) {
+      if ((requote || expiredRequote) && rowFundingEvidence(row)) {
         return json(409, paymentDetectedBody(readPaymentDetected({}), {
           linkId,
           rozoPaymentId: row?.id ?? existing?.id ?? null,
           expiresAt: row?.expiresAt ?? existingExpiresAt,
         }))
+      }
+      // A stale stablecoin order whose re-quote did not land (any refusal,
+      // a lost response without a live deadline on the re-read, the caller
+      // keeping a source we could not switch to) is never handed back as
+      // payable: the answer is the same PAYMENT_EXPIRED a fresh create got
+      // before this change, and the payer waits for upstream's close.
+      if (expiredRequote && !quoteRefreshed && !(sourceRotated && requoteLive(row))) {
+        return paymentExpiredResponse(false, {
+          ok: false,
+          reason: 'previous_order_not_closed',
+          rozoPaymentId: existing?.id ?? null,
+          status: readPaymentStatus(row),
+          expiresAt: row?.expiresAt ?? existingExpiresAt,
+        })
+      }
+      // The other earlier orders for this bill passed the guard before the
+      // re-quote; re-read them now, as the fresh-create path does, so a late
+      // payment that revived one of them is never answered with a second set
+      // of payment instructions.
+      if (expiredRequote && expiredRequoteSiblings.length > 0) {
+        replacedRows = expiredRequoteSiblings
+        const blocked = await replacedRowsBlock()
+        replacedRows = []
+        if (blocked) return blocked
       }
 
       // BTC rail invariant on the row we are about to hand back.
@@ -3056,7 +3172,12 @@ async function handleCreateInvoiceTimed(
             `(${requoteFailure}). Do not pay the old amount; retry shortly or pay with USDC/USDT.`,
         )
       }
-      if (quoteRefreshed) {
+      if (quoteRefreshed && expiredRequote) {
+        warnings.push(
+          'This order had passed its payment deadline with no payment received, so it was re-quoted: ' +
+            'pay only the amount and address in raw.source, once, before expiresAt.',
+        )
+      } else if (quoteRefreshed) {
         warnings.push(
           'The previous price lock on this order had expired, so the order was re-quoted: ' +
             'pay only the new nativeAmount to the address in raw.source, once, before quoteExpiresAt.',
