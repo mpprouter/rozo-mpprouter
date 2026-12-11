@@ -17,7 +17,7 @@ const SKU=/^[a-z0-9][a-z0-9_-]{0,127}$/
 const FACE_CURRENCY=/^[A-Z]{3}$/
 const FACE_VALUE=/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/
 const MAX_RESPONSE=256*1024
-export type ApprovedBrand='NETFLIX'|'STEAM'
+export type ApprovedBrand='NETFLIX'|'STEAM'|'GRABFOOD'
 export interface ApprovedProduct {
   brand:ApprovedBrand
   billing_country:string
@@ -32,8 +32,9 @@ export interface ApprovedProduct {
  * may say.
  */
 export const BRAND_RULES:Record<ApprovedBrand,{name:RegExp,regions:readonly (readonly [string,string])[]}>={
-  NETFLIX:{name:/\bnetflix\b/i,regions:REGIONS.filter(([,,p])=>!!p).map(([c,cur])=>[c,cur] as const)},
-  STEAM:{name:/\bsteam\b/i,regions:[['US','USD']]},
+  NETFLIX:{name:/\bnetflix\b/i,regions:[...REGIONS.filter(([,,p])=>!!p).map(([c,cur])=>[c,cur] as const),['EU','EUR']]},
+  STEAM:{name:/\bsteam\b/i,regions:[['AE','AED'],['BR','BRL'],['CL','CLP'],['CO','COP'],['HK','HKD'],['ID','IDR'],['IN','INR'],['KW','KWD'],['MX','MXN'],['MY','MYR'],['PE','PEN'],['PH','PHP'],['PL','PLN'],['SG','SGD'],['TH','THB'],['TW','TWD'],['US','USD'],['UY','UYU'],['VN','VND'],['ZA','ZAR']]},
+  GRABFOOD:{name:/^GrabFood(?: Thailand)?$/i,regions:[['TH','THB']]},
 }
 export interface FaceRange {min:string,max:string,step:string}
 export interface ProductInventory {
@@ -55,12 +56,15 @@ export function approvedCatalogProducts(raw?:string):ApprovedProduct[]|null{
   try{
     if(!raw||raw.length>8192)return null
     const rows=JSON.parse(raw)
-    if(!Array.isArray(rows)||!rows.length||rows.length>32)return null
+    if(!Array.isArray(rows)||!rows.length||rows.length>64)return null
     const seen=new Set<string>()
     const result:ApprovedProduct[]=[]
-    for(const r of rows){
+    for(const row of rows){
+      // Packed rows keep the Worker text binding below its 5 KiB limit.
+      const r=Array.isArray(row)&&row.length===4
+        ? {brand:row[0],billing_country:row[1],face_currency:row[2],product_id:row[3]} : row
       const rule=r&&typeof r==='object'&&!Array.isArray(r)&&Object.prototype.hasOwnProperty.call(BRAND_RULES,r.brand)?BRAND_RULES[r.brand as ApprovedBrand]:undefined
-      if(!rule||Object.keys(r).length!==4||typeof r.billing_country!=='string'||!/^[A-Z]{2}$/.test(r.billing_country)||
+      if(!rule||(r.brand==='GRABFOOD'&&r.product_id!=='grabfood-thailand')||Object.keys(r).length!==4||typeof r.billing_country!=='string'||!/^[A-Z]{2}$/.test(r.billing_country)||
         typeof r.face_currency!=='string'||!FACE_CURRENCY.test(r.face_currency)||
         typeof r.product_id!=='string'||!SKU.test(r.product_id)||seen.has(r.brand+':'+r.billing_country)||
         !rule.regions.some(([country,currency])=>country===r.billing_country&&currency===r.face_currency))return null
@@ -152,6 +156,7 @@ export function parseProductPackages(response:unknown,approved:ApprovedProduct):
     const packageId=p.package_id??p.id
     if(typeof packageId!=='string'||!packageId||packageId.length>256||/[\u0000-\u001f]/.test(packageId))continue
     const face=formatUsdcAtomic(atomic(p.value))
+    if(approved.brand==='GRABFOOD'&&(face!=='50'||packageId!=='grabfood-thailand<&>50'))continue
     if(!out.has(packageId))out.set(packageId,{package_id:packageId,face_amount:face})
   }
   const packages=[...out.values()].sort((a,b)=>{const x=parseUsdcAtomic(a.face_amount),y=parseUsdcAtomic(b.face_amount);return x<y?-1:x>y?1:0})

@@ -114,7 +114,7 @@ const iso = (t: number) => new Date(t).toISOString()
 const HEADERS = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'" }
 export const pjson = (b: unknown, status = 200, extra: Record<string, string> = {}) => Response.json(b, { status, headers: { ...HEADERS, ...extra } })
 export const perr = (status: number, error: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) => pjson({ error, ...extra }, status, headers)
-const BRAND_LABEL: Record<string, string> = { NETFLIX: 'Netflix', STEAM: 'Steam' }
+const BRAND_LABEL: Record<string, string> = { NETFLIX: 'Netflix', STEAM: 'Steam', GRABFOOD: 'GrabFood' }
 const allowlisted = (env: GiftEnv, wallet: string) => !!wallet && env.GIFT_PILOT_WALLETS?.split(',').map(x => x.trim()).includes(wallet) === true
 /**
  * Exact decimal at 18 fractional digits (BigInt, never floats). Source amounts
@@ -355,9 +355,13 @@ export class PurchaseLedger {
       candidates = candidates.filter(p => p.product_id.includes(ql) || p.brand.toLowerCase().includes(ql) || (BRAND_LABEL[p.brand] ?? '').toLowerCase().includes(ql))
     }
     const items = []
-    for (const p of candidates) {
-      const d = await this.detail(p)
-      items.push(this.item(p, d ? { status: d.detail.status, observed: d.observed } : { status: 'unknown', observed: null }))
+    // Bound cold-cache latency without exceeding the Worker's outbound connection limit.
+    for (let offset = 0; offset < candidates.length; offset += 5) {
+      const batch = candidates.slice(offset, offset + 5)
+      items.push(...await Promise.all(batch.map(async product => {
+        const detail = await this.detail(product)
+        return this.item(product, detail ? { status: detail.detail.status, observed: detail.observed } : { status: 'unknown', observed: null })
+      })))
     }
     return pjson({ items })
   }

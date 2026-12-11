@@ -15,7 +15,7 @@ import { SimulationStorage } from '../src/gift-cards/simulation-harness'
 import { hash } from '../src/gift-cards/auth'
 import { purchaseRoute, PURCHASE_API_ROUTES } from '../src/gift-cards/purchase-route'
 import { claimKeyId, derToP1363 } from '../src/gift-cards/passkey-claim'
-import { approvedCatalogProducts, approvedProducts } from '../src/gift-cards/bitrefill-catalog'
+import { approvedCatalogProducts, approvedProducts, parseProductPackages } from '../src/gift-cards/bitrefill-catalog'
 import { computeBitrefillBinding } from '../src/routes/bitrefill-binding'
 import { handleRozoWebhook } from '../src/routes/webhook'
 import { sweepBitrefillFulfillments } from '../src/routes/bitrefill-settle'
@@ -997,5 +997,26 @@ describe('managed marker on the Intents order (re-review)', () => {
     const v = (await f.api('GET', '/v1/orders/' + o.order_id)).json
     expect(v).toMatchObject({ fulfillment_status: 'review_required', case_reason: 'GIFT_MARKER_MISMATCH' })
     expect(v.next_action.type).not.toBe('pay')
+  })
+})
+
+describe('regional Bitrefill whitelist pilot', () => {
+  const grab = ['GRABFOOD', 'TH', 'THB', 'grabfood-thailand']
+  const choices = [grab, ['STEAM', 'VN', 'VND', 'steam-vietnam'], ['NETFLIX', 'EU', 'EUR', 'netflix-eu']]
+  it('accepts the provider region tuples and rejects unsupported regions, currencies and Grab products', () => {
+    expect(approvedCatalogProducts(JSON.stringify(choices))?.length).toBe(3)
+    for (const invalid of [
+      ['GRABFOOD', 'TH', 'THB', 'grabmart-thailand'],
+      ['GRABFOOD', 'VN', 'VND', 'grabfood-thailand'],
+      ['STEAM', 'VN', 'USD', 'steam-vietnam'],
+      ['NETFLIX', 'EU', 'GBP', 'netflix-eu'],
+    ]) expect(approvedCatalogProducts(JSON.stringify([...choices, invalid]))).toBeNull()
+  })
+  it('offers only the 50 THB GrabFood package and requires the exact provider identity', () => {
+    const p = approvedCatalogProducts(JSON.stringify([grab]))![0]
+    const product = { id: p.product_id, name: 'GrabFood Thailand', currency: 'THB', country_code: 'TH', in_stock: true, recipient_type: 'none',
+      packages: [50, 100].map(value => ({ value, id: 'grabfood-thailand<&>' + value })).concat([{ value: 50, id: 'another-package' }]) }
+    expect(parseProductPackages({ data: product }, p).packages).toEqual([{ package_id: 'grabfood-thailand<&>50', face_amount: '50' }])
+    expect(() => parseProductPackages({ data: { ...product, name: 'GrabMart Thailand' } }, p)).toThrow()
   })
 })
