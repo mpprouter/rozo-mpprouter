@@ -56,6 +56,7 @@ import {
   PREVIOUS_ORDER_PENDING_MESSAGE,
   type RelinkCheck,
   custodyQuoteExpiredUnfunded,
+  rowFundingEvidence,
 } from './relink-guard'
 import { verifyQuoteReceipt, type QuoteReceiptPayload } from './quote-receipt'
 import { isOpenRouterQuote, openClawQuoteAttribution } from './openclaw-attribution'
@@ -401,6 +402,47 @@ export function nativeQuoteFields(row: any): Record<string, unknown> {
         }
       : {}),
   }
+}
+
+/**
+ * Native coins rozo-intents-api re-prices on POST /payments/:id/checkout
+ * (checkout-native-rotation.ts, app_config NATIVE_ROTATION): ETH, BNB, POL,
+ * SOL. XLM, ZEC and on-chain BTC are never re-quoted in place.
+ */
+const REQUOTABLE_NATIVE_SYMBOLS: ReadonlySet<string> = new Set(['ETH', 'BNB', 'POL', 'SOL'])
+
+/**
+ * An unpaid native order (ETH/BNB/POL/SOL) whose price lock (quoteExpiresAt)
+ * has ended with no funding evidence on the row. Upstream keeps such an order
+ * open for NATIVE_LATE_PAYIN_GRACE_MIN (default 12 h) after the lock so a late
+ * payment to its address is still credited; before this check the router
+ * handed the stale quote back for that whole window and the payer could not
+ * get a new one. Such an order is re-quoted in place through /checkout: the
+ * SAME order gets a fresh lock (same source) or another source, the old leg is
+ * archived upstream and stays watched for late payments until its own lock +
+ * grace, and the bill keeps exactly one order. Upstream re-checks every payin
+ * signal itself (payinAlreadyDetected) before writing, so this is only the
+ * router's trigger, never the safety gate.
+ */
+export function nativeRequoteEligible(row: any, now: number = Date.now()): boolean {
+  if (readPaymentStatus(row) !== REUSABLE_PAYMENT_STATUS) return false
+  const src = readRowSource(row)
+  if (!src.chainId || !src.tokenSymbol) return false
+  if (!REQUOTABLE_NATIVE_SYMBOLS.has(src.tokenSymbol) || !isNativeSymbol(src.chainId, src.tokenSymbol)) return false
+  const lockEnd = Date.parse(typeof row?.quoteExpiresAt === 'string' ? row.quoteExpiresAt : '')
+  if (!Number.isFinite(lockEnd) || lockEnd > now) return false
+  return rowFundingEvidence(row) === null
+}
+
+/**
+ * Positive proof that a re-quote landed: the row still pays from the
+ * requested source and carries a readable price lock that has not ended.
+ * A missing or malformed quoteExpiresAt is never taken as success.
+ */
+function nativeLockLive(row: any, source: ResolvedSource, now: number = Date.now()): boolean {
+  if (sourceDiffers(readRowSource(row), source)) return false
+  const lockEnd = Date.parse(typeof row?.quoteExpiresAt === 'string' ? row.quoteExpiresAt : '')
+  return Number.isFinite(lockEnd) && lockEnd > now
 }
 
 export function resolveSource(
@@ -2854,7 +2896,14 @@ async function handleCreateInvoiceTimed(
       // Lightning included): the custody address may already have been shown
       // or paid, and upstream /checkout has no BTC custody rotation.
       const btcOnchainInvolved = btcOnchain || isBtcOnchain(rowSource.chainId, rowSource.tokenSymbol)
-      if (sourceDiffers(rowSource, source) && existing?.id) {
+      // Native order past its price lock, unfunded (nativeRequoteEligible):
+      // the stale quote is never handed back while upstream can price a new
+      // one. Same source = re-quote in place (/checkout with the same coin);
+      // another source = an ordinary rotation that keepExistingSource no
+      // longer blocks (the flag protects a live quote, and this one is dead).
+      const lockExpired = Boolean(existing?.id) && nativeRequoteEligible(existing)
+      const requote = lockExpired && !sourceDiffers(rowSource, source)
+      if ((sourceDiffers(rowSource, source) || requote) && existing?.id) {
         if (btcOnchainInvolved) {
           rotationFailure = 'native_not_rotatable'
         } else if (zecReceiveDiffers(rowSource, source)) {
@@ -2865,7 +2914,7 @@ async function handleCreateInvoiceTimed(
           rotationFailure = 'native_not_rotatable'
         } else if (rowSource.chainId === 'lightning' && !lightningRotateOutEnabled(env)) {
           rotationFailure = 'lightning_not_rotatable'
-        } else if (keepExistingSource) {
+        } else if (keepExistingSource && !lockExpired) {
           // Caller opted out of switching: a local refusal, /checkout is
           // never called and the existing order is reported unchanged.
           rotationFailure = CALLER_KEEPS_SOURCE
@@ -2930,10 +2979,22 @@ async function handleCreateInvoiceTimed(
         }
         row = fresh
         rowSource = freshSource
-        if (!sourceDiffers(rowSource, source)) {
+        // A re-quote landed only if the re-read row carries a live lock again.
+        if (!sourceDiffers(rowSource, source) && (!requote || nativeLockLive(fresh, source))) {
           sourceRotated = true
           rotationFailure = null
         }
+      }
+      // A same-source re-quote reports quoteRefreshed, not sourceRotated:
+      // the coin and chain did not change, only the price lock (and possibly
+      // the deposit address). It counts only with positive proof of a live
+      // lock on the row we hand back, and any funding evidence that appeared
+      // meanwhile stops all payment instructions.
+      let quoteRefreshed = false
+      if (requote) {
+        quoteRefreshed = sourceRotated && nativeLockLive(row, source)
+        if (sourceRotated && !quoteRefreshed) rotationFailure = 'quote_not_refreshed'
+        sourceRotated = false
       }
 
       // Close the lookup→rotate race (codex P1): the row can leave
@@ -2965,6 +3026,15 @@ async function handleCreateInvoiceTimed(
           expiresAt: row?.expiresAt ?? existingExpiresAt,
         })
       }
+      // Re-quote attempted and the row we hold now shows money (a payin that
+      // landed while /checkout ran): never hand out payment instructions.
+      if (requote && rowFundingEvidence(row)) {
+        return json(409, paymentDetectedBody(readPaymentDetected({}), {
+          linkId,
+          rozoPaymentId: row?.id ?? existing?.id ?? null,
+          expiresAt: row?.expiresAt ?? existingExpiresAt,
+        }))
+      }
 
       // BTC rail invariant on the row we are about to hand back.
       {
@@ -2973,8 +3043,24 @@ async function handleCreateInvoiceTimed(
       }
 
       const warnings = [...source.warnings]
+      // Same source, so a failed re-quote is not a source mismatch: the order
+      // is handed back as before (quoteExpired fields), with the reason.
+      const requoteFailure = requote ? rotationFailure : null
+      if (requoteFailure) rotationFailure = null
       if (rotationFailure) {
         warnings.push(sourceMismatchWarning(rowSource, source, rotationFailure))
+      }
+      if (requoteFailure) {
+        warnings.push(
+          `The price lock on this order has expired and a new quote could not be made ` +
+            `(${requoteFailure}). Do not pay the old amount; retry shortly or pay with USDC/USDT.`,
+        )
+      }
+      if (quoteRefreshed) {
+        warnings.push(
+          'The previous price lock on this order had expired, so the order was re-quoted: ' +
+            'pay only the new nativeAmount to the address in raw.source, once, before quoteExpiresAt.',
+        )
       }
 
       // Contract pay-in mode is frozen upstream at create time; /checkout
@@ -3048,6 +3134,8 @@ async function handleCreateInvoiceTimed(
           ...zecReceiveFields(row),
         },
         ...(sourceRotated ? { sourceRotated: true, ...previousAddressFields(row) } : {}),
+        ...(quoteRefreshed ? { quoteRefreshed: true, ...previousAddressFields(row) } : {}),
+        ...(requoteFailure ? { quoteRefreshFailed: true } : {}),
         ...(rotationFailure ? { sourceMismatch: true } : {}),
         ...(rotationFailure === 'zec_receive_mode_mismatch' ? { sourceMismatchCode: 'ZEC_RECEIVE_MODE_MISMATCH' } : {}),
         ...(intentMismatch ? { intentMismatch: true } : {}),
