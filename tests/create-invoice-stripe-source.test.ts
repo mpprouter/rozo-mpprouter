@@ -814,6 +814,32 @@ describe('Stripe create-invoice — reuse with a conflicting source', () => {
     expect(json.warnings?.join(' ')).toContain('checkoutNotAllowed')
   })
 
+  it('keepExistingSource: true keeps the existing source, no /checkout', async () => {
+    existingIntent = {
+      id: 'rozo-existing-1k',
+      status: 'payment_unpaid',
+      paymentLink: 'https://pay.rozo.ai/existing',
+      expiresAt: '2999-01-01T00:00:00.000Z',
+      source: { chainId: '8453', tokenSymbol: 'USDC', amount: '10' },
+    }
+    checkoutResponse = () => { throw new Error('/checkout must not be called') }
+
+    const { status, json } = await createInvoice({
+      url: STRIPE_URL,
+      source: { chainId: '900', tokenSymbol: 'USDT' },
+      keepExistingSource: true,
+    })
+
+    expect(status).toBe(200)
+    expect(checkoutBody).toBeNull()
+    expect(createdIntent).toBeNull()
+    expect(json.reused).toBe(true)
+    expect(json.sourceMismatch).toBe(true)
+    expect(json.sourceRotated).toBeUndefined()
+    expect(json.source).toEqual({ chainId: '8453', tokenSymbol: 'USDC' })
+    expect(json.warnings?.join(' ')).toContain('(caller_keeps_source)')
+  })
+
   it('lost /checkout response: re-reads the order and serves the row the rotation committed', async () => {
     existingIntent = {
       id: 'rozo-existing-1d',

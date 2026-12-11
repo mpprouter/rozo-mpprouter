@@ -1719,6 +1719,88 @@ describe('handleCreateInvoice — Coinbase reuse gate', () => {
     expect(json.warnings).toBeUndefined()
   })
 
+  describe('keepExistingSource', () => {
+    const rotatedResponse = () =>
+      new Response(
+        JSON.stringify({
+          id: 'rozo-existing',
+          status: 'payment_unpaid',
+          paymentLink: 'https://pay.rozo.ai/rotated',
+          expiresAt: '2999-03-01T00:00:00.000Z',
+          source: { chainId: '900', tokenSymbol: 'USDT' },
+        }),
+        { status: 200 },
+      )
+
+    it('true + different source: no /checkout, existing order returned with sourceMismatch', async () => {
+      const { status, json, createBody, checkoutBody } = await runReuse(
+        unpaidStellar,
+        { payment_id: 'pl_test123', source: { chainId: '900', tokenSymbol: 'USDT' }, keepExistingSource: true },
+        () => { throw new Error('/checkout must not be called') },
+      )
+      expect(status).toBe(200)
+      expect(checkoutBody).toBeNull()
+      expect(createBody).toBeNull()
+      expect(json.reused).toBe(true)
+      expect(json.sourceMismatch).toBe(true)
+      expect(json.sourceRotated).toBeUndefined()
+      expect(json.rozoPaymentId).toBe('rozo-existing')
+      expect(json.paymentLink).toBe('https://pay.rozo.ai/existing')
+      expect(json.source).toEqual({ chainId: '1500', tokenSymbol: 'USDC' })
+      const w = json.warnings.join(' ')
+      expect(w).toContain('(caller_keeps_source)')
+      expect(w).toContain('pay with the existing source')
+      expect(w).toContain('wait for the order to expire')
+    })
+
+    it('true + same source: normal reuse, no warning', async () => {
+      const { json, checkoutBody } = await runReuse(unpaidStellar, {
+        payment_id: 'pl_test123',
+        source: { chainId: '1500', tokenSymbol: 'USDC' },
+        keepExistingSource: true,
+      })
+      expect(json.reused).toBe(true)
+      expect(checkoutBody).toBeNull()
+      expect(json.sourceMismatch).toBeUndefined()
+      expect(json.warnings).toBeUndefined()
+    })
+
+    it('absent: rotates exactly as before (regression)', async () => {
+      const body = { payment_id: 'pl_test123', source: { chainId: '900', tokenSymbol: 'USDT' } }
+      const plain = await runReuse(unpaidStellar, body, rotatedResponse)
+      expect(plain.json.sourceRotated).toBe(true)
+      expect(plain.checkoutBody).toEqual({ source: { chainId: '900', tokenSymbol: 'USDT' } })
+      // false is the same as absent
+      const off = await runReuse(unpaidStellar, { ...body, keepExistingSource: false }, rotatedResponse)
+      expect(off.status).toBe(plain.status)
+      expect(off.json).toEqual(plain.json)
+    })
+
+    for (const value of ['true', 1, 'yes', null, {}, [true]]) {
+      it(`non-boolean ${JSON.stringify(value)} is ignored: rotates as without the field`, async () => {
+        const { status, json, checkoutBody } = await runReuse(
+          unpaidStellar,
+          { payment_id: 'pl_test123', source: { chainId: '900', tokenSymbol: 'USDT' }, keepExistingSource: value },
+          rotatedResponse,
+        )
+        expect(status).toBe(200)
+        expect(json.sourceRotated).toBe(true)
+        expect(checkoutBody).toEqual({ source: { chainId: '900', tokenSymbol: 'USDT' } })
+      })
+    }
+
+    it('true does not affect a fresh create', async () => {
+      const { status, json, createBody } = await runReuse(
+        null,
+        { payment_id: 'pl_test123', source: { chainId: '900', tokenSymbol: 'USDT' }, keepExistingSource: true },
+      )
+      expect(status).toBe(200)
+      expect(json.reused).toBeFalsy()
+      expect(createBody).not.toBeNull()
+      expect(createBody.keepExistingSource).toBeUndefined()
+    })
+  })
+
   it('fails closed when a legacy lookup omits both source amount and pricing metadata', async () => {
     const { status, json, createBody } = await runReuse(
       {

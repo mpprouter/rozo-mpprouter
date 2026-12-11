@@ -1423,12 +1423,24 @@ async function refetchPaymentRow(env: Env, paymentId: string): Promise<any | nul
   }
 }
 
+/** Rotation-failure reason when the request set keepExistingSource: true. */
+export const CALLER_KEEPS_SOURCE = 'caller_keeps_source'
+
 /** Human-readable note for a mismatch we could not rotate away. */
 function sourceMismatchWarning(
   rowSource: { chainId: string | null; tokenSymbol: string | null },
   source: ResolvedSource,
   reason: string,
 ): string {
+  if (reason === CALLER_KEEPS_SOURCE) {
+    return (
+      `Requested ${source.tokenSymbol} on chain ${source.chainId}, but the existing ` +
+      `order for this invoice pays ${rowSource.tokenSymbol ?? 'unknown'} on chain ` +
+      `${rowSource.chainId ?? 'unknown'}; it was kept on that source because the ` +
+      `request set keepExistingSource (${reason}). Either pay with the existing ` +
+      `source shown above, or wait for the order to expire and create a new one.`
+    )
+  }
   if (reason === 'zec_receive_mode_mismatch') {
     return (
       `Requested a ${requestedZecReceive(source)} ZEC pay-in, but the existing order for this ` +
@@ -1993,6 +2005,15 @@ async function handleCreateInvoiceTimed(
     payinIntent = 'stellar_payin_contracts'
   }
 
+  // Optional `keepExistingSource`. Only the literal boolean `true` turns it on;
+  // any other value (absent, false, "true", 1, null) is ignored, like the other
+  // never-failing optional fields, so existing callers are unaffected. When on,
+  // an existing unpaid order whose source differs from the requested one is
+  // returned as it is (sourceMismatch, reason caller_keeps_source) instead of
+  // being switched to the requested source.
+  const keepExistingSource =
+    (parsed as Record<string, unknown> | null)?.keepExistingSource === true
+
   // Stripe crypto create-invoice: resolve the session, create/reuse a Rozo
   // intent, and seed the locked fulfillment record. Fulfillment itself is
   // money movement done by the (disabled-by-default) Supabase pay-invoice
@@ -2026,6 +2047,7 @@ async function handleCreateInvoiceTimed(
       emailResult.email,
       timer,
       deviceId,
+      keepExistingSource,
     )
   }
 
@@ -2843,6 +2865,10 @@ async function handleCreateInvoiceTimed(
           rotationFailure = 'native_not_rotatable'
         } else if (rowSource.chainId === 'lightning' && !lightningRotateOutEnabled(env)) {
           rotationFailure = 'lightning_not_rotatable'
+        } else if (keepExistingSource) {
+          // Caller opted out of switching: a local refusal, /checkout is
+          // never called and the existing order is reported unchanged.
+          rotationFailure = CALLER_KEEPS_SOURCE
         } else {
           // XMR fencing (modes on / draining only; no fence otherwise).
           const writeSignal = fence ? await fenceBeforeWrite(env, fence) : undefined
@@ -3645,6 +3671,9 @@ export async function handleStripeCreateInvoice(
   // Optional browser device id, already validated by handleCreateInvoice
   // (device-id-forward.ts). Written on create only, never logged.
   deviceId: string | null = null,
+  // Request field keepExistingSource (literal true only): never switch an
+  // existing unpaid order to the requested source.
+  keepExistingSource = false,
 ): Promise<Response> {
   // Celo (beta) is a Coinbase-checkout source only: the Stripe path has no
   // Celo link-life check, so it never creates a Celo order.
@@ -3872,6 +3901,9 @@ export async function handleStripeCreateInvoice(
       !lightningRotateOutEnabled(env)) {
       // Rotating a Lightning order out is gated (see lightningRotateOutEnabled).
       rotationFailure = 'lightning_not_rotatable'
+    } else if (sourceDiffers(reusedSource, source) && existing?.id && keepExistingSource) {
+      // Caller opted out of switching (see the Coinbase branch).
+      rotationFailure = CALLER_KEEPS_SOURCE
     } else if (sourceDiffers(reusedSource, source) && existing?.id) {
       // Lightning is rotated upstream like any other source (rozo-intents-api
       // LIGHTNING_ROTATION); switch-off refusals map to lightning_not_rotatable.

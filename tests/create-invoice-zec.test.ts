@@ -971,6 +971,11 @@ describe('shielded ZEC pay-in (source.shielded, ?beta=zec_shielded)', () => {
     expect(t.json.raw.source.paymentUri).toBe(URI)
     expect(t.json.warnings.join(' ')).toContain('pay-in mode')
     expect(createCalls).toBe(0)
+    // keepExistingSource: true leaves this outcome unchanged
+    const tk = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: ZEC, keepExistingSource: true }, { env: custodyEnv(), query: BOTH })
+    expect(tk.status).toBe(200)
+    expect(tk.json).toEqual(t.json)
+    expect(createCalls).toBe(0)
     // shielded request against the same shielded row: plain reuse
     const s = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: SHIELDED }, { env: custodyEnv(), query: BOTH })
     expect(s.status).toBe(200)
