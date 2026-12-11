@@ -116,7 +116,7 @@ const iso = (t: number) => new Date(t).toISOString()
 const HEADERS = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'" }
 export const pjson = (b: unknown, status = 200, extra: Record<string, string> = {}) => Response.json(b, { status, headers: { ...HEADERS, ...extra } })
 export const perr = (status: number, error: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) => pjson({ error, ...extra }, status, headers)
-const BRAND_LABEL: Record<string, string> = { NETFLIX: 'Netflix', STEAM: 'Steam' }
+const BRAND_LABEL: Record<string, string> = { NETFLIX: 'Netflix', STEAM: 'Steam', GRABFOOD: 'GrabFood' }
 const allowlisted = (env: GiftEnv, wallet: string) => !!wallet && env.GIFT_PILOT_WALLETS?.split(',').map(x => x.trim()).includes(wallet) === true
 /**
  * Exact decimal at 18 fractional digits (BigInt, never floats). Source amounts
@@ -357,9 +357,13 @@ export class PurchaseLedger {
       candidates = candidates.filter(p => p.product_id.includes(ql) || p.brand.toLowerCase().includes(ql) || (BRAND_LABEL[p.brand] ?? '').toLowerCase().includes(ql))
     }
     const items = []
-    for (const p of candidates) {
-      const d = await this.detail(p)
-      items.push(this.item(p, d ? { status: d.detail.status, observed: d.observed } : { status: 'unknown', observed: null }))
+    // Bound cold-cache latency without exceeding the Worker's outbound connection limit.
+    for (let offset = 0; offset < candidates.length; offset += 5) {
+      const batch = candidates.slice(offset, offset + 5)
+      items.push(...await Promise.all(batch.map(async product => {
+        const detail = await this.detail(product)
+        return this.item(product, detail ? { status: detail.detail.status, observed: detail.observed } : { status: 'unknown', observed: null })
+      })))
     }
     return pjson({ items })
   }
@@ -442,7 +446,8 @@ export class PurchaseLedger {
     // Funder-only precheck BEFORE any eligibility call, slot, invoice or
     // Intents call. Answered from cached catalog data only (no outbound call).
     const cachedFace = (await this.detail(product, true))?.detail.packages.find(x => x.package_id === packageId)?.face_amount ?? null
-    const pre = funderPrecheck(this.env, cachedFace ? parseUsdcAtomic(cachedFace) : 1n)
+    // Before the supplier invoice, local face values have no USDC units.
+    const pre = funderPrecheck(this.env, 1n)
     if (!pre.ok) return this.indicative(product, packageId, cachedFace, source, 'purchase_paused')
     if (!purchaseProductIds(this.env).has(product.product_id)) return this.indicative(product, packageId, cachedFace, source, 'browse_only')
     const wallet = await this.eligibleWallet(ctx)
@@ -462,6 +467,8 @@ export class PurchaseLedger {
     const inv = attempt.invoice, invAtomic = parseUsdcAtomic(inv.amount)
     if (invAtomic > BITREFILL_MAX_USDC_ATOMIC || (product.face_currency !== 'USD' && invAtomic > cfg.maxFaceAtomic))
       return this.indicative(product, packageId, pkg.face_amount, source, 'limit_exceeded')
+    const pricedFunder = funderPrecheck(this.env, invAtomic)
+    if (!pricedFunder.ok) return this.indicative(product, packageId, pkg.face_amount, source, 'purchase_paused')
     const fee = computeServiceFeeAtomic(invAtomic, BITREFILL_FEE_BPS)
     const pricing: Pricing = { supplier: formatUsdcAtomic(invAtomic), fee: formatUsdcAtomic(fee), fee_bps: BITREFILL_FEE_BPS, total: formatUsdcAtomic(invAtomic + fee) }
     const payBy = Date.parse(inv.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS
@@ -474,7 +481,7 @@ export class PurchaseLedger {
       const q: Quote = {
         quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: pkg.package_id,
         face: { amount: pkg.face_amount, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
-        pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, payBy - PURCHASE_MIN_PAY_WINDOW_MS)), funder: pre.funder,
+        pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, payBy - PURCHASE_MIN_PAY_WINDOW_MS)), funder: pricedFunder.funder,
       }
       await tx.put({ ['pq:' + q.quote_id]: q, [dedupe]: q.quote_id })
       return q

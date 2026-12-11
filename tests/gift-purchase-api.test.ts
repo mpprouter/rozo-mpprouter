@@ -15,7 +15,7 @@ import { SimulationStorage } from '../src/gift-cards/simulation-harness'
 import { hash } from '../src/gift-cards/auth'
 import { purchaseRoute, PURCHASE_API_ROUTES } from '../src/gift-cards/purchase-route'
 import { claimKeyId, derToP1363 } from '../src/gift-cards/passkey-claim'
-import { approvedCatalogProducts, approvedProducts } from '../src/gift-cards/bitrefill-catalog'
+import { approvedCatalogProducts, approvedProducts, parseProductPackages } from '../src/gift-cards/bitrefill-catalog'
 import { computeBitrefillBinding } from '../src/routes/bitrefill-binding'
 import { handleRozoWebhook } from '../src/routes/webhook'
 import { sweepBitrefillFulfillments } from '../src/routes/bitrefill-settle'
@@ -52,6 +52,8 @@ const BRANDS = [
   { product: 'steam-usa', name: 'Steam USA', packages: [['steam-usa<&>20', 20], ['steam-usa<&>30', 30], ['steam-usa<&>50', 50]] as [string, number][], pick: 'steam-usa<&>20', face: '20' },
 ]
 type Brand = typeof BRANDS[number]
+const VIETNAM: Brand = { product: 'steam-vietnam', name: 'Steam Vietnam', packages: [['steam-vietnam<&>100000', 100000]], pick: 'steam-vietnam<&>100000', face: '100000' }
+const mockProducts = [...BRANDS, VIETNAM]
 // Upstream search fixture (other regions and brands). The API must never call
 // it: search is answered from the approved list (tests assert zero calls).
 const SEARCH = [
@@ -117,15 +119,16 @@ async function fixture(over: Record<string, unknown> = {}) {
     const raw = init?.body ? String(init.body) : ''
     const body = raw && raw.startsWith('{') ? JSON.parse(raw) : undefined
     if (url.origin === 'https://api.bitrefill.com') {
-      const b = BRANDS.find(x => url.pathname === '/v2/products/' + x.product)
-      if (b) { count('bitrefill:product'); return Response.json({ data: { id: b.product, name: b.name, country_code: bitrefill.detailCountry[b.product] ?? 'US', currency: 'USD', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: b.packages.map(([package_id, value]) => ({ package_id, value })) } }) }
+      const b = mockProducts.find(x => url.pathname === '/v2/products/' + x.product)
+      if (b) { count('bitrefill:product'); return Response.json({ data: { id: b.product, name: b.name, country_code: bitrefill.detailCountry[b.product] ?? (b === VIETNAM ? 'VN' : 'US'), currency: b === VIETNAM ? 'VND' : 'USD', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: b.packages.map(([package_id, value]) => ({ package_id, value })) } }) }
       if (url.pathname === '/v2/products/search') { count('bitrefill:search'); return bitrefill.searchFails ? new Response(null, { status: 502 }) : Response.json({ data: SEARCH }) }
       if (url.pathname === '/v2/invoices' && method === 'POST') {
         count('bitrefill:invoice')
-        const p = body.products[0], b2 = BRANDS.find(x => x.product === p.product_id)!
+        const p = body.products[0], b2 = mockProducts.find(x => x.product === p.product_id)!
         const value = String(b2.packages.find(([id]) => id === p.package_id)![1])
         const id = crypto.randomUUID()
-        const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: value + '.5', amount_base: Number(value) * 1e6 + 500000, decimals: 6, expires_at: new Date(Date.now() + 3600000).toISOString(), status: 'unpaid', address: SINK } }
+        const supplierAmount = b2 === VIETNAM ? '4.25' : value + '.5'
+        const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: b2 === VIETNAM ? 'VND' : 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: supplierAmount, amount_base: Number(supplierAmount) * 1e6, decimals: 6, expires_at: new Date(Date.now() + 3600000).toISOString(), status: 'unpaid', address: SINK } }
         bitrefill.invoices.set(id, inv)
         return Response.json({ data: inv })
       }
@@ -1010,5 +1013,37 @@ describe('managed marker on the Intents order (re-review)', () => {
     const v = (await f.api('GET', '/v1/orders/' + o.order_id)).json
     expect(v).toMatchObject({ fulfillment_status: 'review_required', case_reason: 'GIFT_MARKER_MISMATCH' })
     expect(v.next_action.type).not.toBe('pay')
+  })
+})
+
+describe('regional Bitrefill whitelist pilot', () => {
+  const grab = ['GRABFOOD', 'TH', 'THB', 'grabfood-thailand']
+  const choices = [grab, ['STEAM', 'VN', 'VND', 'steam-vietnam'], ['NETFLIX', 'EU', 'EUR', 'netflix-eu']]
+  it('accepts the provider region tuples and rejects unsupported regions, currencies and Grab products', () => {
+    expect(approvedCatalogProducts(JSON.stringify(choices))?.length).toBe(3)
+    for (const invalid of [
+      ['GRABFOOD', 'TH', 'THB', 'grabmart-thailand'],
+      ['GRABFOOD', 'VN', 'VND', 'grabfood-thailand'],
+      ['STEAM', 'VN', 'USD', 'steam-vietnam'],
+      ['NETFLIX', 'EU', 'GBP', 'netflix-eu'],
+    ]) expect(approvedCatalogProducts(JSON.stringify([...choices, invalid]))).toBeNull()
+  })
+  it.each([['120', 'payable'], ['4', 'indicative']])('uses the supplier USDC amount for a cached VND package (cap %s)', async (cap, status) => {
+    const f = await fixture({ GIFT_PILOT_MAX_FACE_USD: cap, GIFT_PURCHASE_PRODUCTS: VIETNAM.product,
+      GIFT_BITREFILL_PRODUCTS_JSON: JSON.stringify(choices) })
+    await f.bind()
+    const catalog = await f.api('GET', '/v1/catalog/' + VIETNAM.product)
+    expect(catalog.json.packages[0].face_amount).toBe('100000')
+    const q = await f.api('POST', '/v1/quotes', { body: quoteBody(VIETNAM) })
+    expect(q.json).toMatchObject({ status, face: { amount: '100000', currency: 'VND' } })
+    if (status === 'indicative') expect(q.json.reason).toBe('limit_exceeded')
+    else expect(q.json.supplier).toEqual({ amount: '4.25', currency: 'USDC' })
+  })
+  it('offers only the 50 THB GrabFood package and requires the exact provider identity', () => {
+    const p = approvedCatalogProducts(JSON.stringify([grab]))![0]
+    const product = { id: p.product_id, name: 'GrabFood Thailand', currency: 'THB', country_code: 'TH', in_stock: true, recipient_type: 'none',
+      packages: [50, 100].map(value => ({ value, id: 'grabfood-thailand<&>' + value })).concat([{ value: 50, id: 'another-package' }]) }
+    expect(parseProductPackages({ data: product }, p).packages).toEqual([{ package_id: 'grabfood-thailand<&>50', face_amount: '50' }])
+    expect(() => parseProductPackages({ data: { ...product, name: 'GrabMart Thailand' } }, p)).toThrow()
   })
 })
