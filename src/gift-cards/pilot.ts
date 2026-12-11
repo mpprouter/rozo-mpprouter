@@ -46,6 +46,13 @@ const edKey = /^[A-Za-z0-9_-]{43}$/
  */
 export function pilotConfig(env: GiftEnv): PilotConfig | null {
   const e = env as GiftEnv & Partial<Env>
+  if (!e.BITREFILL_API_KEY || /[\r\n]/.test(e.BITREFILL_API_KEY) || !approvedProducts(e.GIFT_BITREFILL_PRODUCTS_JSON)) return null
+  if (e.BITREFILL_ENABLED !== 'true' || !e.ROZO_BITREFILL_API_KEY || !e.ROZO_INTENTS_API_KEY || !e.ATOMIC_STORE) return null
+  return purchaseIdentityConfig(env)
+}
+
+/** Shared live buyer, capacity and private-delivery gates, independent of supplier credentials. */
+export function purchaseIdentityConfig(e: GiftEnv): PilotConfig | null {
   try {
     if (e.GIFT_PILOT_LIVE_ENABLED !== 'true' || e.GIFT_SIMULATION_ENABLED === 'true' || e.GIFT_READONLY_CATALOG_ENABLED === 'true') return null
     if (!e.GIFT_CARDS || !e.GIFT_BUYER_PUBLIC_KEY || !edKey.test(e.GIFT_BUYER_PUBLIC_KEY) || !e.GIFT_CLAIM_PUBLIC_KEY || !edKey.test(e.GIFT_CLAIM_PUBLIC_KEY)) return null
@@ -57,7 +64,6 @@ export function pilotConfig(env: GiftEnv): PilotConfig | null {
     if (typeof e.GIFT_PILOT_WALLETS !== 'string') return null
     const wallets = e.GIFT_PILOT_WALLETS.split(',').map(x => x.trim()).filter(Boolean)
     if (!wallets.every(w => hex64.test(w))) return null
-    if (!e.BITREFILL_API_KEY || /[\r\n]/.test(e.BITREFILL_API_KEY) || !approvedProducts(e.GIFT_BITREFILL_PRODUCTS_JSON)) return null
     if (e.GIFT_PILOT_FEE_BPS !== '0') return null
     if (!e.GIFT_PILOT_MAX_FACE_USD || !positiveDecimal.test(e.GIFT_PILOT_MAX_FACE_USD) || parseUsdcAtomic(e.GIFT_PILOT_MAX_FACE_USD) <= 0n) return null
     // Hard ceiling: the alarm poller is tested for at most this many open orders.
@@ -66,8 +72,6 @@ export function pilotConfig(env: GiftEnv): PilotConfig | null {
     if (content.length !== 32) return null
     const paymentOrigin = exactHttpsOrigin(e.GIFT_PILOT_PAYMENT_ORIGIN)
     if (!paymentOrigin) return null
-    // Direct pay prerequisites on this Worker (create-invoice "bitrefill").
-    if (e.BITREFILL_ENABLED !== 'true' || !e.ROZO_BITREFILL_API_KEY || !e.ROZO_INTENTS_API_KEY || !e.ATOMIC_STORE) return null
     if (!e.GIFT_PILOT_AUTHORITY_ORIGIN || !e.GIFT_PILOT_AUTHORITY_KEY) return null
     const binding = e.GIFT_PILOT_SESSION_AUTHORITY
     const authority = createGiftAuthorityClient(e.GIFT_PILOT_AUTHORITY_ORIGIN, e.GIFT_PILOT_AUTHORITY_KEY,

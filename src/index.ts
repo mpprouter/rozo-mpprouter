@@ -1,4 +1,5 @@
 import { giftRoute, scheduleGiftCards } from './gift-cards/ledger'
+import { giftAdvisor } from './gift-cards/advisor'
 import { purchaseRoute } from './gift-cards/purchase-route'
 import type { GiftEnv } from './gift-cards/auth'
 export { GiftCardLedger } from './gift-cards/ledger'
@@ -1600,6 +1601,8 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
       if (url.pathname.startsWith('/v1/services/')) {
         return handleProxy(request, env, ctx)
       }
+
+      if (url.pathname === '/v1/gift-advisor') return giftAdvisor(request, env)
 
       // Gift purchase API (src/gift-cards/purchase-route.ts). null unless
       // GIFT_PURCHASE_API_ENABLED is "true": then the 404 below, as before.
