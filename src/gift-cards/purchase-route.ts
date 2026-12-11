@@ -39,6 +39,8 @@ export const PURCHASE_API_ROUTES: ReadonlyArray<readonly [string, string]> = [
   ['get', '/v1/orders/{order_id}'],
   ['post', '/v1/orders/{order_id}/claim/challenge'],
   ['post', '/v1/orders/{order_id}/claim'],
+  ['post', '/v1/orders/{order_id}/guest-claim'],
+  ['post', '/v1/orders/{order_id}/guest-claim/ack'],
   ['post', '/v1/buyer/delegations'],
   ['get', '/v1/buyer/delegations'],
   ['delete', '/v1/buyer/delegations/{delegation_id}'],
@@ -48,6 +50,7 @@ const ROUTES: Array<[string, RegExp]> = [
   ['GET', /^\/v1\/catalog$/], ['GET', /^\/v1\/catalog\/[^/]+$/],
   ['POST', /^\/v1\/quotes$/], ['POST', /^\/v1\/orders$/], ['GET', /^\/v1\/orders$/], ['GET', /^\/v1\/orders\/[^/]+$/],
   ['POST', /^\/v1\/orders\/[^/]+\/claim\/challenge$/], ['POST', /^\/v1\/orders\/[^/]+\/claim$/],
+  ['POST', /^\/v1\/orders\/[a-f0-9-]{36}\/guest-claim(?:\/ack)?$/],
   ['POST', /^\/v1\/buyer\/delegations$/], ['GET', /^\/v1\/buyer\/delegations$/], ['DELETE', /^\/v1\/buyer\/delegations\/[^/]+$/],
 ]
 /** Path prefixes owned by this API once enabled (other methods get 404 JSON). */
@@ -92,7 +95,8 @@ export async function purchaseRoute(req: Request, env: GiftEnv): Promise<Respons
     const buyer = await authenticate(req, body, env, 'pilot', bearer)
     // Only the buyer issuer (rozo-checkout) reaches these routes.
     if (!buyer || buyer.claim || buyer.walletActor || buyer.claimPasskey) return perr(401, 'UNAUTHENTICATED')
-    h.set('x-p-cred', 'jws')
+    h.set('x-p-cred', buyer.guestDigest ? 'guest' : 'jws')
+    if (buyer.guestDigest) h.set('x-p-guest', buyer.guestDigest)
     h.set('x-p-owner', buyer.sub)
     h.set('x-p-wallet', buyer.wallet)
     h.set('x-p-jti', buyer.jti)

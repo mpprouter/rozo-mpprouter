@@ -236,15 +236,16 @@ async function fixture(over: Record<string, unknown> = {}) {
     const p = b64(Buffer.from(JSON.stringify({ alg: 'EdDSA' }))) + '.' + b64(Buffer.from(JSON.stringify(payload)))
     return p + '.' + b64(new Uint8Array(await crypto.subtle.sign('Ed25519', k.privateKey, Buffer.from(p))))
   }
-  type Cred = { jws: string, wallet?: string | null } | { dlg: string } | { claim: string } | null
+  type Cred = { guest: string; wallet?: string } | { jws: string, wallet?: string | null } | { dlg: string } | { claim: string } | null
   async function api(method: string, path: string, { cred = { jws: SUB } as Cred, body, idem = '' }: { cred?: Cred, body?: unknown, idem?: string } = {}) {
     const raw = body === undefined ? '' : JSON.stringify(body)
     const h = new Headers({ 'content-type': 'application/json' })
     if (idem) h.set('idempotency-key', idem)
-    if (cred && 'jws' in cred) {
+    if (cred && ('jws' in cred || 'guest' in cred)) {
+      const guest = 'guest' in cred
       const t = Math.floor(Date.now() / 1000), u = new URL(ORIGIN + path)
-      const wallet = cred.wallet === null ? undefined : cred.wallet ?? (cred.jws === SUB2 ? WALLET2 : WALLET)
-      h.set('authorization', 'Bearer ' + await sign(key, { iss: 'rozo-checkout', aud: 'gift-cards', env: 'pilot', sub: cred.jws, wallet, iat: t, exp: t + 60, jti: crypto.randomUUID(), method, path: u.pathname + u.search, body_sha256: await hash(raw), idempotency_key: idem }))
+      const wallet = guest ? cred.wallet : cred.wallet === null ? undefined : cred.wallet ?? (cred.jws === SUB2 ? WALLET2 : WALLET)
+      h.set('authorization', 'Bearer ' + await sign(key, { iss: guest ? 'rozo-gift-guest' : 'rozo-checkout', aud: 'gift-cards', env: 'pilot', sub: guest ? cred.guest : cred.jws, wallet, iat: t, exp: t + 60, jti: crypto.randomUUID(), method, path: u.pathname + u.search, body_sha256: await hash(raw), idempotency_key: idem }))
     } else if (cred && 'dlg' in cred) h.set('authorization', 'Bearer ' + cred.dlg)
     else if (cred && 'claim' in cred) {
       const t = Math.floor(Date.now() / 1000)
@@ -1045,5 +1046,67 @@ describe('regional Bitrefill whitelist pilot', () => {
       packages: [50, 100].map(value => ({ value, id: 'grabfood-thailand<&>' + value })).concat([{ value: 50, id: 'another-package' }]) }
     expect(parseProductPackages({ data: product }, p).packages).toEqual([{ package_id: 'grabfood-thailand<&>50', face_amount: '50' }])
     expect(() => parseProductPackages({ data: { ...product, name: 'GrabMart Thailand' } }, p)).toThrow()
+  })
+})
+
+describe('guest pilot ownership', () => {
+  const alice = { guest: 'gift_guest_7aaa954d-096d-41ce-8ab9-c262997bd684' }
+  const bob = { guest: 'gift_guest_49ead8a1-857d-45de-8767-34979a50ac3a' }
+  it('requires individual admission, separates issuers, and enforces the same order slots without a wallet', async () => {
+    const f = await fixture({ GIFT_PILOT_MAX_ORDERS: '1' })
+    expect((await f.api('GET', '/v1/catalog', { cred: alice })).status).toBe(404)
+    f.env.GIFT_PILOT_GUEST_DIGESTS = '*'
+    expect((await f.api('POST', '/v1/quotes', { cred: alice, body: quoteBody(BRANDS[0]) })).status).toBe(404)
+    expect(f.calls['bitrefill:invoice']).toBeUndefined()
+    f.env.GIFT_PILOT_GUEST_DIGESTS = await hash(alice.guest)
+    expect((await f.api('GET', '/v1/catalog', { cred: { ...alice, wallet: WALLET } })).status).toBe(401)
+    expect((await f.api('GET', '/v1/catalog', { cred: { jws: alice.guest, wallet: null } })).status).toBe(404)
+    expect((await f.api('GET', '/v1/buyer/delegations', { cred: alice })).status).toBe(404)
+    const { o } = await buy(f, BRANDS[0], { cred: alice })
+    expect(o.next_action.type).toBe('pay')
+    expect(f.order(o.order_id)).toMatchObject({ wallet: '', claim_mode: 'guest' })
+    f.env.GIFT_PILOT_GUEST_DIGESTS += ',' + await hash(bob.guest)
+    const capped = await f.api('POST', '/v1/quotes', { cred: bob, body: quoteBody(BRANDS[1]) })
+    expect(capped.json).toMatchObject({ status: 'indicative', reason: 'order_limit_reached' })
+    expect((await f.api('GET', '/v1/orders/' + o.order_id, { cred: bob })).status).toBe(404)
+    expect((await f.api('GET', '/v1/orders', { cred: bob })).json.orders).toHaveLength(0)
+  })
+  it('recovers the owner gift after a dropped reveal, isolates it and erases only on explicit owner ACK', async () => {
+    const f = await fixture({ GIFT_PILOT_GUEST_DIGESTS: await hash(alice.guest) })
+    const { o } = await buy(f, BRANDS[1], { cred: alice })
+    const path = '/v1/orders/' + o.order_id, reveal = path + '/guest-claim', ack = reveal + '/ack'
+    expect((await f.api('POST', reveal, { cred: alice, body: {} })).status).toBe(404)
+    const row = f.rowOf(o.order_id)
+    payin(row); step()
+    await f.api('GET', path, { cred: alice })
+    payoutCompleted(row); step()
+    await f.api('GET', path, { cred: alice })
+    await f.webhook(row)
+    step()
+    await f.api('GET', path, { cred: alice })
+    f.bitrefill.delivered.add(f.order(o.order_id).invoice.invoice_id)
+    delete f.env.GIFT_PILOT_GUEST_DIGESTS
+    step()
+    const ready = await f.api('GET', path, { cred: alice })
+    expect(ready.json.next_action).toEqual({ type: 'claim_with_guest_session' })
+    expect(ready.text).not.toContain(FAKE_CODE)
+    for (const cred of [bob, { jws: alice.guest }, null]) {
+      expect((await f.api('POST', reveal, { cred, body: {} })).status).toBe(cred ? 404 : 401)
+    }
+    const first = await f.api('POST', reveal, { cred: alice, body: {} })
+    expect(first.headers.get('cache-control')).toBe('private, no-store')
+    expect(first.json.code).toBe(FAKE_CODE)
+    const again = await f.api('POST', reveal, { cred: alice, body: {} })
+    expect(again.json.code).toBe(FAKE_CODE)
+    expect(again.json.ack_token).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(again.json.ack_token).not.toBe(first.json.ack_token)
+    expect((await f.api('POST', ack, { cred: alice, body: { ack_token: first.json.ack_token } })).status).toBe(404)
+    expect((await f.api('POST', ack, { cred: bob, body: { ack_token: again.json.ack_token } })).status).toBe(404)
+    for (let i = 0; i < 2; i++) {
+      expect((await f.api('POST', ack, { cred: alice, body: { ack_token: again.json.ack_token } })).json).toEqual({ acknowledged: true })
+    }
+    expect((await f.api('POST', reveal, { cred: alice, body: {} })).status).toBe(404)
+    expect(f.order(o.order_id).delivery).toBeUndefined()
+    expect(logs.join('\n')).not.toContain(FAKE_CODE)
   })
 })
