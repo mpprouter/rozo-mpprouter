@@ -86,7 +86,7 @@ type Quote = {
 export type PaymentInstructions = { rozoPaymentId: string; chainId: string; tokenSymbol: string; tokenAddress: string; amount: string; receiverAddress: string; memo?: string; receiverAddressContract?: string; receiverMemoContract?: string; decimals?: number }
 export type FunderOrder = {
   settlement: 'funder'; order_id: string; owner: string; wallet: string; created: number; changed: number; state: string
-  claim_mode: 'passkey'; claim_keys: []; quote_id: string
+  claim_mode: 'passkey' | 'guest'; claim_keys: []; guest_ack_hash?: string; quote_id: string
   product: { product_id: string; brand: string; country: string; face_currency: string; face_amount: string; package_id: string }
   selection: BitrefillProductSelection; invoice: PilotInvoice; pricing: Pricing; source: Source; funder: string
   intents_order_id: string; createAttempted: true; createAttemptedAt: number
@@ -98,7 +98,7 @@ export type FunderOrder = {
   evidence_since?: number
   delivery?: { iv: number[]; cipher: number[] }; claim_until?: number; claim_acknowledged?: boolean; passkey_ack_hash?: string
 }
-export type Ctx = { kind: 'jws' | 'delegation' | 'anon'; owner: string; wallet: string; delegation?: DelegationRecord }
+export type Ctx = { kind: 'jws' | 'guest' | 'delegation' | 'anon'; guestDigest?: string; owner: string; wallet: string; delegation?: DelegationRecord }
 
 export interface PurchaseHost {
   store: DurableObjectStorage
@@ -219,6 +219,8 @@ export class PurchaseLedger {
     if (route === '/orders' && method === 'GET') return this.scoped(ctx, 'order:read', () => this.listOrders(ctx))
     const one = route.match(/^\/orders\/([a-f0-9-]{36})$/)
     if (one && method === 'GET') return this.scoped(ctx, 'order:read', () => this.readOrder(ctx, one[1]))
+    const guestClaim = route.match(/^\/orders\/([a-f0-9-]{36})\/guest-claim(\/ack)?$/)
+    if (guestClaim && method === 'POST') return this.guestClaim(ctx, guestClaim[1], !!guestClaim[2], body)
     // Delegation management: per-request JWS from the verified web session only.
     if (route === '/buyer/delegations' || route.startsWith('/buyer/delegations/')) {
       if (ctx.kind !== 'jws') return perr(404, 'NOT_FOUND')
@@ -236,16 +238,27 @@ export class PurchaseLedger {
   private async context(req: Request): Promise<Ctx | Response> {
     const kind = req.headers.get('x-p-cred')
     if (kind === 'anon') return { kind: 'anon', owner: '', wallet: '' }
-    if (kind === 'jws') {
+    if (kind === 'jws' || kind === 'guest') {
       const owner = req.headers.get('x-p-owner') ?? '', wallet = req.headers.get('x-p-wallet') ?? ''
       const jti = req.headers.get('x-p-jti') ?? '', exp = Number(req.headers.get('x-p-exp'))
       if (!owner) return perr(401, 'UNAUTHENTICATED')
+      let guestCtx: Ctx | undefined
+      if (kind === 'guest') {
+        const guestDigest = req.headers.get('x-p-guest') ?? ''
+        if (!/^[a-f0-9]{64}$/.test(guestDigest) || wallet) return perr(401, 'UNAUTHENTICATED')
+        guestCtx = { kind, owner, guestDigest, wallet: '' }
+        // Reject uninvited fresh visitors before recording replay nonces.
+        // Past purchasers retain access to their own private delivery.
+        if (!this.guestAdmitted(guestCtx) && !(await this.store.get<string[]>('purchase-orders:' + owner))?.length)
+          return perr(404, 'NOT_FOUND')
+      }
       const consumed = await this.store.transaction(async tx => {
         if (!jti || !Number.isFinite(exp) || exp < Math.floor(now() / 1000) || await tx.get('jti:' + jti)) return false
         await tx.put('jti:' + jti, exp + 5)
         return true
       })
       if (!consumed) return perr(401, 'UNAUTHENTICATED')
+      if (guestCtx) return guestCtx
       // Same rule as the legacy routes: a present wallet claim must match
       // the owner's permanently pinned wallet hash.
       const pinned = await this.store.get<string>('owner-wallet:' + owner)
@@ -285,11 +298,16 @@ export class PurchaseLedger {
    * unexpired and unrevoked, its wallet is the owner's pinned wallet and is on
    * GIFT_PILOT_WALLETS right now.
    */
-  private async eligibleWallet(ctx: Ctx): Promise<string | null> {
-    if (ctx.kind === 'jws') return (await this.host.authorizedBinding(ctx.owner))?.wallet ?? null
+  private guestAdmitted(ctx: Ctx): boolean {
+    return ctx.kind === 'guest' && !!ctx.guestDigest &&
+      this.env.GIFT_PILOT_GUEST_DIGESTS?.split(',').some(digest => digest.trim() === ctx.guestDigest) === true
+  }
+  private async eligibleBuyer(ctx: Ctx): Promise<{ wallet: string } | null> {
+    if (ctx.kind === 'guest') return this.guestAdmitted(ctx) ? { wallet: '' } : null
+    if (ctx.kind === 'jws') return this.host.authorizedBinding(ctx.owner)
     if (ctx.kind === 'delegation') {
       const pinned = await this.store.get<string>('owner-wallet:' + ctx.owner)
-      return pinned && pinned === ctx.wallet && allowlisted(this.env, ctx.wallet) ? ctx.wallet : null
+      return pinned && pinned === ctx.wallet && allowlisted(this.env, ctx.wallet) ? { wallet: ctx.wallet } : null
     }
     return null
   }
@@ -301,7 +319,7 @@ export class PurchaseLedger {
   private async catalogAllowed(ctx: Ctx): Promise<Response | null> {
     if (ctx.kind === 'anon') return catalogPublic(this.env) ? null : perr(401, 'UNAUTHENTICATED')
     // Same gate as the legacy catalog read (an eligible buyer).
-    return await this.eligibleWallet(ctx) ? null : perr(404, 'NOT_FOUND')
+    return await this.eligibleBuyer(ctx) ? null : perr(404, 'NOT_FOUND')
   }
   /** Live product detail, cached CATALOG_TTL_MS, bounded per UTC day. null = unknown. */
   private detailFlights = new Map<string, Promise<{ detail: ProductDetail; observed: number } | null>>()
@@ -450,8 +468,8 @@ export class PurchaseLedger {
     const pre = funderPrecheck(this.env, 1n)
     if (!pre.ok) return this.indicative(product, packageId, cachedFace, source, 'purchase_paused')
     if (!purchaseProductIds(this.env).has(product.product_id)) return this.indicative(product, packageId, cachedFace, source, 'browse_only')
-    const wallet = await this.eligibleWallet(ctx)
-    if (!wallet) return perr(404, 'NOT_FOUND')
+    const buyer = await this.eligibleBuyer(ctx)
+    if (!buyer) return perr(404, 'NOT_FOUND')
     const d = await this.detail(product)
     if (!d) return this.indicative(product, packageId, cachedFace, source, 'inventory_unknown')
     const pkg = d.detail.packages.find(x => x.package_id === packageId)
@@ -460,7 +478,7 @@ export class PurchaseLedger {
     if (!pkg || !inCap(pkg.face_amount)) {
       return perr(422, 'INPUT_REQUIRED', { fields: ['package_id'], allowed: { package_id: d.detail.packages.filter(x => inCap(x.face_amount)).map(x => x.package_id) } })
     }
-    const attempt = await this.openInvoice(ctx.owner, wallet, product, pkg)
+    const attempt = await this.openInvoice(ctx.owner, buyer.wallet, product, pkg)
     if (attempt === 'rate') return perr(429, 'RATE_LIMITED', {}, { 'Retry-After': '3600' })
     if (attempt === 'limit') return this.indicative(product, packageId, pkg.face_amount, source, 'order_limit_reached')
     if (!attempt || !attempt.invoice) return this.indicative(product, packageId, pkg.face_amount, source, 'supplier_unavailable')
@@ -615,8 +633,8 @@ export class PurchaseLedger {
     if (pre.funder.toLowerCase() !== q.funder.toLowerCase()) return requote('settlement_changed')
     const cfg = pilotConfig(this.env)!
     if (q.face.currency === 'USD' ? parseUsdcAtomic(q.face.amount) > cfg.maxFaceAtomic : parseUsdcAtomic(q.invoice_amount) > cfg.maxFaceAtomic) return requote('limit_exceeded')
-    const wallet = await this.eligibleWallet(ctx)
-    if (!wallet) return perr(404, 'NOT_FOUND')
+    const buyer = await this.eligibleBuyer(ctx)
+    if (!buyer) return perr(404, 'NOT_FOUND')
     const product = catalogProducts(this.env).find(p => p.product_id === q.product_id)
     if (!product) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
     const t = now()
@@ -628,15 +646,16 @@ export class PurchaseLedger {
       const a = await tx.get<Attempt>('pinv:' + q.attempt)
       if (!a || a.state !== 'created' || a.order_id || !a.invoice || a.invoice.invoice_id !== q.invoice_id || q.expires_at <= now()) return 'requote' as const
       if (await tx.get('managed-invoice:' + q.invoice_id)) return 'requote' as const
-      if (this.env.GIFT_NEW_ORDERS_PAUSED === 'true' || !allowlisted(this.env, wallet)) return 'paused' as const
+      const eligible = ctx.kind === 'guest' ? this.guestAdmitted(ctx) : allowlisted(this.env, buyer.wallet)
+      if (this.env.GIFT_NEW_ORDERS_PAUSED === 'true' || !eligible) return 'paused' as const
       const slots = await tx.get<string[]>('pilot-slots') ?? []
       let nextSlots: string[]
       if (slots.includes('pq:' + a.id)) nextSlots = slots.map(x => x === 'pq:' + a.id ? '' : x).filter(Boolean)
       else if (await this.host.slotFull(s)) return 'limit' as const
       else nextSlots = slots
       const o: FunderOrder = {
-        settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet, created: t, changed: t, state: 'opening',
-        claim_mode: 'passkey', claim_keys: [], quote_id: q.quote_id,
+        settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet: buyer.wallet, created: t, changed: t, state: 'opening',
+        claim_mode: ctx.kind === 'guest' ? 'guest' : 'passkey', claim_keys: [], quote_id: q.quote_id,
         product: { product_id: product.product_id, brand: BRAND_LABEL[product.brand] ?? product.brand, country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id },
         selection: a.selection, invoice: a.invoice, pricing: q.pricing, source: q.source, funder: q.funder,
         intents_order_id: 'bitrefill_' + a.invoice.invoice_id, createAttempted: true, createAttemptedAt: t,
@@ -940,6 +959,7 @@ export class PurchaseLedger {
     const origin = this.env.GIFT_CLAIM_ORIGIN
     const payable = o.state === 'awaiting_payment' && !!o.payment && !!o.pay_by && o.pay_by > t
     const next_action = payable ? { type: 'pay', payment: o.payment, pay_by: iso(o.pay_by!) }
+      : ready && o.claim_mode === 'guest' ? { type: 'claim_with_guest_session' }
       : ready && origin ? { type: 'open_owner_claim_page', url: origin + '/claim-pk/' + o.order_id }
         : fulfillment_status === 'review_required' ? { type: 'contact_support' }
           : payment_status === 'expired' ? { type: 'requote' }
@@ -954,6 +974,46 @@ export class PurchaseLedger {
       fulfillment_status, ...o.case_reason && { case_reason: o.case_reason },
       next_action, created_at: iso(o.created), updated_at: iso(o.changed),
     }
+  }
+
+  /** The gift stays encrypted until the signed guest owner explicitly asks to reveal it.
+   * Keep delivery recoverable on a lost response. Only the latest reveal token can ACK.
+   * Revoking admission prevents new purchases; an existing buyer can still collect.
+   */
+  private async guestClaim(ctx: Ctx, oid: string, ack: boolean, body: Record<string, unknown>): Promise<Response> {
+    const missing = () => perr(404, 'NOT_FOUND')
+    if (ctx.kind !== 'guest') return missing()
+    if (ack) {
+      if (Object.keys(body).length !== 1 || typeof body.ack_token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(body.ack_token)) return missing()
+      const ackHash = await hash(body.ack_token)
+      const done = await this.store.transaction(async tx => {
+        const o = await tx.get<FunderOrder>('o:' + oid)
+        if (o?.claim_mode !== 'guest' || o.owner !== ctx.owner || o.state !== 'claimed' || o.guest_ack_hash !== ackHash) return false
+        if (o.claim_acknowledged) return true
+        if (!o.delivery || !o.claim_until || o.claim_until <= now()) return false
+        await tx.put('o:' + oid, { ...o, claim_acknowledged: true, delivery: undefined, changed: now() })
+        return true
+      })
+      return done ? pjson({ acknowledged: true }) : missing()
+    }
+    if (Object.keys(body).length) return missing()
+    const token = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+    const tokenHash = await hash(token)
+    const delivery = await this.store.transaction(async tx => {
+      const o = await tx.get<FunderOrder>('o:' + oid)
+      if (o?.claim_mode !== 'guest' || o.owner !== ctx.owner || !['ready', 'claimed'].includes(o.state) ||
+          !o.delivery || !o.claim_until || o.claim_until <= now() || o.claim_acknowledged) return null
+      await tx.put('o:' + oid, { ...o, state: 'claimed', changed: now(), guest_ack_hash: tokenHash })
+      return o.delivery
+    })
+    if (!delivery) return missing()
+    try {
+      const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(delivery.iv),
+        additionalData: new TextEncoder().encode(oid) }, await this.host.contentKey(), new Uint8Array(delivery.cipher))
+      const { code, pin, url } = JSON.parse(new TextDecoder().decode(bytes))
+      return pjson({ ...(typeof code === 'string' && { code }), ...(typeof pin === 'string' && { pin }),
+        ...(typeof url === 'string' && url.startsWith('https://') && { url }), ack_token: token })
+    } catch { return missing() }
   }
 
   private async readOrder(ctx: Ctx, oid: string): Promise<Response> {

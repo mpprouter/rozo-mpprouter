@@ -9,6 +9,7 @@ export interface Buyer {
   claimPasskey?: boolean
   /** rozo-checkout token that carries claim_capability "passkey-v1". */
   claimCapability?: boolean
+  guestDigest?: string
 }
 export interface GiftEnv {
   GIFT_CARDS?: DurableObjectNamespace
@@ -49,6 +50,7 @@ export interface GiftEnv {
   // every name is default off. See docs/gift-purchase-api.md.
   GIFT_PURCHASE_API_ENABLED?: string
   GIFT_PURCHASE_PRODUCTS?: string
+  GIFT_PILOT_GUEST_DIGESTS?: string
   GIFT_CATALOG_PUBLIC?: string
 }
 export type GiftAuthMode='simulation'|'readonly-catalog'|'pilot'
@@ -92,7 +94,10 @@ export async function authenticate(request: Request, body: string, env: GiftEnv,
         c.wallet !== undefined || c.claim_capability !== undefined) return null
       return {sub:await hash(env.GIFT_OWNER_SALT + '\0' + c.iss + '\0' + c.sub),wallet:'',claim:false,walletActor:false,claimPasskey:true,jti:c.jti,exp:c.exp}
     }
-    if ((!walletActor && !claim && c.iss !== 'rozo-checkout') || c.aud !== 'gift-cards' || c.env !== mode || (mode==='readonly-catalog' && (claim||walletActor)) || c.method !== request.method ||
+    const guest = c.iss === 'rozo-gift-guest' && mode === 'pilot' && bearer !== undefined
+    if (guest && (typeof c.sub !== 'string' || !/^gift_guest_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(c.sub) ||
+      c.wallet !== undefined || c.claim_capability !== undefined)) return null
+    if ((!walletActor && !claim && !guest && c.iss !== 'rozo-checkout') || c.aud !== 'gift-cards' || c.env !== mode || (mode==='readonly-catalog' && (claim||walletActor)) || c.method !== request.method ||
       c.path !== url.pathname + url.search || (c.idempotency_key ?? '') !== (request.headers.get('idempotency-key') ?? '') || c.body_sha256 !== await hash(body) ||
       !Number.isInteger(c.iat) || !Number.isInteger(c.exp) || c.iat > now + 5 || c.exp < now || c.exp <= c.iat || c.exp - c.iat > 60 ||
       typeof c.sub !== 'string' || !/^[A-Za-z0-9:_-]{16,128}$/.test(c.sub) || typeof c.jti !== 'string' || !/^[A-Za-z0-9_-]{20,128}$/.test(c.jti) ||
@@ -102,6 +107,7 @@ export async function authenticate(request: Request, body: string, env: GiftEnv,
       // working after revocation. The ledger also pins owner to wallet.
       (!claim && c.wallet !== undefined && (typeof c.wallet !== 'string' || (mode === 'pilot' ? !/^[a-f0-9]{64}$/.test(c.wallet) : !env.GIFT_PILOT_WALLETS?.split(',').map(x=>x.trim()).includes(c.wallet)))) || (claim && c.wallet !== undefined)) return null
     const buyer: Buyer = {sub:await hash(env.GIFT_OWNER_SALT + '\0' + c.iss + '\0' + c.sub),wallet:c.wallet??'',claim,walletActor,jti:c.jti,exp:c.exp}
+    if (guest) buyer.guestDigest = await hash(c.sub)
     if (c.iss === 'rozo-checkout' && c.claim_capability === 'passkey-v1') buyer.claimCapability = true
     return buyer
   } catch { return null }

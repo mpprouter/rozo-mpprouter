@@ -127,6 +127,16 @@ export const purchaseOpenApiPaths = {
       responses: { '200': { description: 'Card material and an ack token', content: json({ type: 'object', properties: { code: { type: 'string' }, pin: { type: 'string' }, url: { type: 'string' }, ack_token: { type: 'string' } } }) }, '404': E404, '429': E429, '503': E503 },
     },
   },
+  '/v1/orders/{order_id}/guest-claim': {
+    post: { operationId: 'revealGuestGift', tags: ['Gift purchase'], summary: 'Reveal a delivered gift to its signed guest owner', security: bearer, parameters: [orderId],
+      requestBody: { required: true, content: json({ type: 'object', maxProperties: 0 }, {}) },
+      responses: { '200': { description: 'Private card material and the acknowledgement token', content: json({ type: 'object', required: ['ack_token'], properties: { code: { type: 'string' }, pin: { type: 'string' }, url: { type: 'string' }, ack_token: { type: 'string' } } }) }, '404': E404 } },
+  },
+  '/v1/orders/{order_id}/guest-claim/ack': {
+    post: { operationId: 'ackGuestGift', tags: ['Gift purchase'], summary: 'Acknowledge saving the guest gift and erase its encrypted delivery', security: bearer, parameters: [orderId],
+      requestBody: { required: true, content: json({ type: 'object', required: ['ack_token'], properties: { ack_token: { type: 'string' } } }) },
+      responses: { '200': { description: 'Acknowledged', content: json({ type: 'object', properties: { acknowledged: { const: true } } }) }, '404': E404 } },
+  },
   '/v1/buyer/delegations': {
     post: {
       operationId: 'createBuyerDelegation', tags: ['Gift purchase'], summary: 'Create a revocable agent credential (secret shown once)',
@@ -160,7 +170,7 @@ export const purchaseOpenApiSchemas = {
   NextAction: { oneOf: [
     { type: 'object', required: ['type', 'payment', 'pay_by'], properties: { type: { const: 'pay' }, pay_by: { type: 'string', format: 'date-time' }, payment: { type: 'object', required: ['rozoPaymentId', 'chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress'], properties: { rozoPaymentId: { type: 'string' }, chainId: { type: 'string' }, tokenSymbol: { type: 'string' }, tokenAddress: { type: 'string' }, amount: { type: 'string' }, receiverAddress: { type: 'string' }, memo: { type: 'string' }, decimals: { type: 'integer' }, receiverAddressContract: { type: 'string' }, receiverMemoContract: { type: 'string' } } } } },
     { type: 'object', required: ['type', 'url'], properties: { type: { const: 'open_owner_claim_page' }, url: { type: 'string', format: 'uri' } } },
-    { type: 'object', required: ['type'], properties: { type: { enum: ['wait', 'requote', 'contact_support', 'none'] }, poll_after_seconds: { type: 'integer' } } },
+    { type: 'object', required: ['type'], properties: { type: { enum: ['claim_with_guest_session', 'wait', 'requote', 'contact_support', 'none'] }, poll_after_seconds: { type: 'integer' } } },
   ] },
   Order: { type: 'object', required: ['order_id', 'payment_status', 'payout', 'supplier_settlement', 'fulfillment_status', 'next_action'], properties: {
     order_id: { type: 'string', format: 'uuid' }, product_id: { type: 'string' }, brand: { type: 'string' }, country: { type: 'string' }, package_id: { type: 'string' },

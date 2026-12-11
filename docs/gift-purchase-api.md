@@ -24,7 +24,7 @@ Code: `src/gift-cards/purchase-route.ts` (HTTP), `src/gift-cards/purchase-api.ts
    `paying` persisted before the call, deterministic nonce, read-only
    resolution of unknown outcomes).
 4. The ledger reads the Bitrefill delivery, stores it encrypted, and the
-   original buyer reveals it on the Passkey claim page.
+   original buyer reveals it on the Passkey claim page or in the admitted guest session.
 
 Orders without the `settlement` field are legacy pilot orders. They keep the
 direct `wallet_bitrefillpay` path and the `/v1/gift-cards/*` routes, unchanged.
@@ -38,6 +38,7 @@ the Worker is near its binding limit). All default OFF. None is set in
 
 | Key | Meaning |
 | --- | --- |
+| `GIFT_PILOT_GUEST_DIGESTS` | Comma-separated SHA-256 hex digests of individually admitted guest subjects. Empty by default. The wildcard is never accepted. |
 | `GIFT_PURCHASE_API_ENABLED` | Exactly `"true"`: the `/v1` catalog, quote, order, delegation and claim-alias paths exist. Anything else: those paths answer the Worker's ordinary text 404, as before. Also needs the live pilot config (`pilotConfig`). |
 | `GIFT_PURCHASE_PRODUCTS` | Comma-separated product ids that are `buyable` through this API, e.g. `netflix-usa,steam-usa`. A product must ALSO be an approved catalog product in `GIFT_BITREFILL_PRODUCTS_JSON`; approved but not listed here = `browse_only`. |
 | `GIFT_CATALOG_PUBLIC` | Exactly `"true"`: `GET /v1/catalog*` is anonymous and returns only the public fields. Otherwise it needs a buyer credential (401). |
@@ -211,3 +212,27 @@ orders already paid:
 Full code rollback: revert the commits; existing orders with `settlement`
 would then be invisible to the legacy routes (they already refuse them) and
 need operator handling.
+
+
+### Individually admitted guest sessions
+
+A trusted checkout backend signs the request with the existing buyer key, issuer
+`rozo-gift-guest` and subject `gift_guest_<lowercase UUID>` derived from the
+browser's host-only HttpOnly session. Guest tokens cannot carry wallet or
+claim-capability fields. Compute the enrollment digest as SHA-256 of the UTF-8
+subject. The Router checks this digest for catalog reads, quotes and order
+creation. The salted order owner includes the issuer, keeping guest and
+wallet identities separate. Existing global order caps and per-card price
+limits also cover guest orders. The guest cannot create delegations.
+
+The guest can retrieve their orders after refreshing the page with the same
+session. When an order returns `next_action.type = claim_with_guest_session`,
+an explicit buyer action sends `POST /v1/orders/{order_id}/guest-claim` with
+`{}`. Only the owning session receives the private delivery and a fresh
+`ack_token`. The UI must keep this response private and uncached and exclude
+it from chat, analytics and session recording. Once the buyer confirms saving
+the card, send the token to `POST /v1/orders/{order_id}/guest-claim/ack`.
+Only the latest token acknowledges delivery. A lost reveal response can be
+retried through the same browser before the claim window ends. Removing entry
+eligibility stops new orders while retaining access to existing purchases.
+Losing the session requires a separate ownership recovery process.
