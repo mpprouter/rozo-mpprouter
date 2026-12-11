@@ -440,7 +440,8 @@ export class PurchaseLedger {
     // Funder-only precheck BEFORE any eligibility call, slot, invoice or
     // Intents call. Answered from cached catalog data only (no outbound call).
     const cachedFace = (await this.detail(product, true))?.detail.packages.find(x => x.package_id === packageId)?.face_amount ?? null
-    const pre = funderPrecheck(this.env, cachedFace ? parseUsdcAtomic(cachedFace) : 1n)
+    // Before the supplier invoice, local face values have no USDC units.
+    const pre = funderPrecheck(this.env, 1n)
     if (!pre.ok) return this.indicative(product, packageId, cachedFace, source, 'purchase_paused')
     if (!purchaseProductIds(this.env).has(product.product_id)) return this.indicative(product, packageId, cachedFace, source, 'browse_only')
     const wallet = await this.eligibleWallet(ctx)
@@ -460,6 +461,8 @@ export class PurchaseLedger {
     const inv = attempt.invoice, invAtomic = parseUsdcAtomic(inv.amount)
     if (invAtomic > BITREFILL_MAX_USDC_ATOMIC || (product.face_currency !== 'USD' && invAtomic > cfg.maxFaceAtomic))
       return this.indicative(product, packageId, pkg.face_amount, source, 'limit_exceeded')
+    const pricedFunder = funderPrecheck(this.env, invAtomic)
+    if (!pricedFunder.ok) return this.indicative(product, packageId, pkg.face_amount, source, 'purchase_paused')
     const fee = computeServiceFeeAtomic(invAtomic, BITREFILL_FEE_BPS)
     const pricing: Pricing = { supplier: formatUsdcAtomic(invAtomic), fee: formatUsdcAtomic(fee), fee_bps: BITREFILL_FEE_BPS, total: formatUsdcAtomic(invAtomic + fee) }
     const payBy = Date.parse(inv.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS
@@ -472,7 +475,7 @@ export class PurchaseLedger {
       const q: Quote = {
         quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: pkg.package_id,
         face: { amount: pkg.face_amount, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
-        pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, payBy - PURCHASE_MIN_PAY_WINDOW_MS)), funder: pre.funder,
+        pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, payBy - PURCHASE_MIN_PAY_WINDOW_MS)), funder: pricedFunder.funder,
       }
       await tx.put({ ['pq:' + q.quote_id]: q, [dedupe]: q.quote_id })
       return q
