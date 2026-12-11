@@ -957,6 +957,42 @@ describe('rotating an unpaid order to or from a native coin', () => {
       expect(json.sourceMismatch).toBeUndefined()
     })
 
+    for (const [label, reread] of [
+      ['a source tx hash', { ...expiredRow, source: { ...expiredRow.source, txHash: '0xpaid' } }],
+      ['an amount received', { ...expiredRow, source: { ...expiredRow.source, amountReceived: '0.0175' } }],
+      ['an amount mismatch', { ...expiredRow, amountMismatch: { received: '0.01' } }],
+      ['a txHash on a refreshed row', { ...requotedRow, source: { ...requotedRow.source, txHash: '0xpaid' } }],
+    ] as const) {
+      it(`failed /checkout, re-read shows ${label}: PAYMENT_DETECTED, nothing payable`, async () => {
+        mockUpstream(expiredRow, () => new Response('upstream exploded', { status: 500 }), () => reread)
+        const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+        expect(refetchCalls).toBe(1)
+        expect(status).toBe(409)
+        expect(json.code).toBe('PAYMENT_DETECTED')
+        expect(json.paymentLink).toBeUndefined()
+        expect(json.raw).toBeUndefined()
+        expect(json.quoteRefreshed).toBeUndefined()
+      })
+    }
+
+    for (const [label, lock] of [['missing', undefined], ['malformed', 'not-a-date'], ['still expired', PAST]] as const) {
+      it(`/checkout 200 but the returned lock is ${label}: never quoteRefreshed`, async () => {
+        mockUpstream(expiredRow, () => new Response(JSON.stringify({ ...requotedRow, quoteExpiresAt: lock }), { status: 200 }))
+        const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+        expect(status).toBe(200)
+        expect(json.quoteRefreshed).toBeUndefined()
+        expect(json.quoteRefreshFailed).toBe(true)
+        expect(json.warnings.some((w: string) => w.includes('(quote_not_refreshed)'))).toBe(true)
+      })
+      it(`lost /checkout response, re-read lock ${label}: never quoteRefreshed`, async () => {
+        mockUpstream(expiredRow, () => { throw new TypeError('lost') }, () => ({ ...requotedRow, quoteExpiresAt: lock }))
+        const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+        expect(status).toBe(200)
+        expect(json.quoteRefreshed).toBeUndefined()
+        expect(json.quoteRefreshFailed).toBe(true)
+      })
+    }
+
     it('lost /checkout response and the re-read fails: 502, nothing payable', async () => {
       mockUpstream(
         expiredRow,

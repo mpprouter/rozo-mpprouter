@@ -434,6 +434,17 @@ export function nativeRequoteEligible(row: any, now: number = Date.now()): boole
   return rowFundingEvidence(row) === null
 }
 
+/**
+ * Positive proof that a re-quote landed: the row still pays from the
+ * requested source and carries a readable price lock that has not ended.
+ * A missing or malformed quoteExpiresAt is never taken as success.
+ */
+function nativeLockLive(row: any, source: ResolvedSource, now: number = Date.now()): boolean {
+  if (sourceDiffers(readRowSource(row), source)) return false
+  const lockEnd = Date.parse(typeof row?.quoteExpiresAt === 'string' ? row.quoteExpiresAt : '')
+  return Number.isFinite(lockEnd) && lockEnd > now
+}
+
 export function resolveSource(
   raw: unknown,
   nativeAllowed: ReadonlySet<string> = new Set(),
@@ -2969,16 +2980,22 @@ async function handleCreateInvoiceTimed(
         row = fresh
         rowSource = freshSource
         // A re-quote landed only if the re-read row carries a live lock again.
-        if (!sourceDiffers(rowSource, source) && !(requote && nativeRequoteEligible(fresh))) {
+        if (!sourceDiffers(rowSource, source) && (!requote || nativeLockLive(fresh, source))) {
           sourceRotated = true
           rotationFailure = null
         }
       }
       // A same-source re-quote reports quoteRefreshed, not sourceRotated:
       // the coin and chain did not change, only the price lock (and possibly
-      // the deposit address).
-      const quoteRefreshed = requote && sourceRotated
-      if (requote) sourceRotated = false
+      // the deposit address). It counts only with positive proof of a live
+      // lock on the row we hand back, and any funding evidence that appeared
+      // meanwhile stops all payment instructions.
+      let quoteRefreshed = false
+      if (requote) {
+        quoteRefreshed = sourceRotated && nativeLockLive(row, source)
+        if (sourceRotated && !quoteRefreshed) rotationFailure = 'quote_not_refreshed'
+        sourceRotated = false
+      }
 
       // Close the lookup→rotate race (codex P1): the row can leave
       // payment_unpaid while the /checkout call is in flight, in which case
@@ -3008,6 +3025,15 @@ async function handleCreateInvoiceTimed(
           status: postRotationStatus,
           expiresAt: row?.expiresAt ?? existingExpiresAt,
         })
+      }
+      // Re-quote attempted and the row we hold now shows money (a payin that
+      // landed while /checkout ran): never hand out payment instructions.
+      if (requote && rowFundingEvidence(row)) {
+        return json(409, paymentDetectedBody(readPaymentDetected({}), {
+          linkId,
+          rozoPaymentId: row?.id ?? existing?.id ?? null,
+          expiresAt: row?.expiresAt ?? existingExpiresAt,
+        }))
       }
 
       // BTC rail invariant on the row we are about to hand back.
