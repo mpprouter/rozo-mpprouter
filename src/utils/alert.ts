@@ -105,6 +105,8 @@ const FOUNDER_FIRST_LINE: readonly RegExp[] = [
   // funder-balance-watch: entering a low band, or a sharp drop below $200.
   // "improved" and "unreadable" are informational and stay in ops.
   /Funder balance (?!improved\b|unreadable\b)/i,
+  // A customer has already paid and merchant settlement requires investigation.
+  /Invoice fulfillment (?:UNKNOWN|FAILED|REFUSED):/i,
   // coupon.ts: redemption blocked until the funder wallet is topped up.
   /insufficient funder balance/i,
   // x402payer/reconcile.ts: funder holds less than the x402 ledger liability.
