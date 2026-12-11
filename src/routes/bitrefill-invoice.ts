@@ -610,7 +610,7 @@ export async function handleBitrefillFunderCreate(
   // Gift ledger only. managed: see ManagedInvoiceAuthorization. progress.posted
   // turns true right before the Intents create POST: a non-success while it
   // is false means no order can exist upstream.
-  opts: { managed?: ManagedInvoiceAuthorization; progress?: { posted: boolean } } = {},
+  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; progress?: { posted: boolean } } = {},
 ): Promise<Response> {
   const apiKey = env.ROZO_INTENTS_API_KEY
   if (!apiKey || !env.PAYINVOICE_ADMIN_SECRET) {
@@ -788,6 +788,8 @@ export async function handleBitrefillFunderCreate(
     appId: OPENROUTER_APP_ID,
     orderId,
     type: 'exactOut',
+    ...(managedFor(opts.managed, invoiceId) && opts.payinIntent === 'stellar_payin_contracts' &&
+      source.chainId === '1500' && source.tokenSymbol === 'USDC' && { intent: opts.payinIntent }),
     display: {
       title: buildCheckoutTitle('Bitrefill', pricing),
       currency: 'USD',

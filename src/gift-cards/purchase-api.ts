@@ -69,7 +69,9 @@ const CLAIM_WINDOW_MS = 7 * 86_400_000
 const BITREFILL_MAX_USDC_ATOMIC = 1050_000_000n
 
 // ── Types ────────────────────────────────────────────────────────────────────
-type Source = { chainId: string; tokenSymbol: string }
+// merchant_openrouter uses the Intents mainnet bridge for Stellar contract pay-ins.
+const STELLAR_BRIDGE_CONTRACT = 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC'
+type Source = { chainId: string; tokenSymbol: string; intent?: 'stellar_payin_contracts' }
 type Pricing = { supplier: string; fee: string; fee_bps: number; total: string }
 type Attempt = {
   id: string; owner: string; wallet: string; product_id: string; package_id: string; face: string; face_currency: string
@@ -81,7 +83,7 @@ type Quote = {
   face: { amount: string; currency: string }; source: Source; pricing: Pricing; invoice_id: string; invoice_amount: string
   pay_by: number; expires_at: number; funder: string
 }
-export type PaymentInstructions = { rozoPaymentId: string; chainId: string; tokenSymbol: string; tokenAddress: string; amount: string; receiverAddress: string; memo?: string }
+export type PaymentInstructions = { rozoPaymentId: string; chainId: string; tokenSymbol: string; tokenAddress: string; amount: string; receiverAddress: string; memo?: string; receiverAddressContract?: string; receiverMemoContract?: string; decimals?: number }
 export type FunderOrder = {
   settlement: 'funder'; order_id: string; owner: string; wallet: string; created: number; changed: number; state: string
   claim_mode: 'passkey'; claim_keys: []; quote_id: string
@@ -381,7 +383,7 @@ export class PurchaseLedger {
           package_id: { type: 'string', enum: purchasable.map(x => x.package_id) },
           source: {
             type: 'object', required: ['chainId', 'tokenSymbol'], additionalProperties: false,
-            properties: { chainId: { type: 'string', enum: Object.keys(sources) }, tokenSymbol: { type: 'string' } },
+            properties: { chainId: { type: 'string', enum: Object.keys(sources) }, tokenSymbol: { type: 'string' }, intent: { const: 'stellar_payin_contracts', description: 'Only for Stellar USDC contract payments.' } },
             'x-allowed-pairs': Object.entries(sources).flatMap(([chainId, ts]) => ts.map(tokenSymbol => ({ chainId, tokenSymbol }))),
           },
         },
@@ -399,6 +401,10 @@ export class PurchaseLedger {
     const allowed = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string })
     const chainId = r.resolved.chainId, tokenSymbol = r.resolved.tokenSymbol
     if (!allowed[chainId]?.includes(tokenSymbol)) return { ok: false }
+    if (s.intent !== undefined) {
+      if (s.intent !== 'stellar_payin_contracts' || chainId !== '1500' || tokenSymbol !== 'USDC') return { ok: false }
+      return { ok: true, source: { chainId, tokenSymbol, intent: s.intent } }
+    }
     return { ok: true, source: { chainId, tokenSymbol } }
   }
 
@@ -460,7 +466,7 @@ export class PurchaseLedger {
     const pricing: Pricing = { supplier: formatUsdcAtomic(invAtomic), fee: formatUsdcAtomic(fee), fee_bps: BITREFILL_FEE_BPS, total: formatUsdcAtomic(invAtomic + fee) }
     const payBy = Date.parse(inv.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS
     const payable = payBy - now() >= PURCHASE_MIN_PAY_WINDOW_MS
-    const dedupe = 'pq-src:' + ctx.owner + ':' + attempt.id + ':' + source.chainId + ':' + source.tokenSymbol
+    const dedupe = 'pq-src:' + ctx.owner + ':' + attempt.id + ':' + source.chainId + ':' + source.tokenSymbol + (source.intent ? ':' + source.intent : '')
     const quote = await this.store.transaction(async tx => {
       const prior = await tx.get<string>(dedupe)
       const old = prior ? await tx.get<Quote>('pq:' + prior) : undefined
@@ -683,7 +689,7 @@ export class PurchaseLedger {
     try {
       const r = await handleBitrefillFunderCreate(new Request('https://gift-purchase.internal/create-invoice', { method: 'POST' }), this.env as never,
         { provider: 'bitrefill', bitrefill: { invoiceId: o.invoice.invoice_id, address: o.invoice.address, amount: o.invoice.amount, expiresAt: o.invoice.expires_at }, source: { ...o.source } },
-        resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), progress })
+        resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), payinIntent: o.source.intent, progress })
       status = r.status
       body = await r.json().catch(() => null)
     } catch { status = 0 }
@@ -761,9 +767,17 @@ export class PurchaseLedger {
     const exp = row?.expiresAt === undefined || row?.expiresAt === null ? undefined : Date.parse(String(row.expiresAt))
     if (exp !== undefined && !Number.isFinite(exp)) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const memo = typeof src.receiverMemo === 'string' && src.receiverMemo ? src.receiverMemo : undefined
+    const contract = o.source.intent === 'stellar_payin_contracts'
+    if (!contract && (!absent(src.receiverAddressContract) || !absent(src.receiverMemoContract)))
+      return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
+    if (contract && (src.receiverAddressContract !== STELLAR_BRIDGE_CONTRACT ||
+        typeof src.receiverMemoContract !== 'string' || !/^memo_[0-9]{1,24}$/.test(src.receiverMemoContract)))
+      return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
+    const decimals = String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
     return {
       ok: true, expiresAt: exp,
-      payment: { rozoPaymentId: row.id, chainId: String(src.chainId), tokenSymbol: sym, tokenAddress: typeof src.tokenAddress === 'string' ? src.tokenAddress : '', amount: String(src.amount), receiverAddress: src.receiverAddress, ...memo && { memo } },
+      payment: { rozoPaymentId: row.id, chainId: String(src.chainId), tokenSymbol: sym, tokenAddress: typeof src.tokenAddress === 'string' ? src.tokenAddress : '', amount: String(src.amount), receiverAddress: src.receiverAddress, ...memo && { memo },
+        ...(decimals !== undefined && { decimals }), ...(contract && { receiverAddressContract: src.receiverAddressContract, receiverMemoContract: src.receiverMemoContract }) },
     }
   }
 
