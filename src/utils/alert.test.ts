@@ -119,6 +119,10 @@ describe('Lark routing (Feishu CN app retired 2026-10-24)', () => {
     expect(alertAudience('[MPP Router] ✅ Stellar gas sponsor recovered: 50 XLM')).toBe('ops')
     expect(alertAudience('[MPP Router] ⚠️ Tempo pool low balance: 1 USDC')).toBe('ops')
     expect(alertAudience('x\nFunder balance below $50')).toBe('ops')
+    for (const status of ['UNKNOWN', 'FAILED', 'REFUSED']) {
+      expect(alertAudience(`[MPP Router] 🚨 Invoice fulfillment ${status}: check merchant settlement`)).toBe('founder')
+    }
+    expect(alertAudience('Routine report\nInvoice fulfillment UNKNOWN:')).toBe('ops')
     expect(alertAudience('[MPP Router] 🚨 Coupon redeem BLOCKED: insufficient funder balance (1 USDC on hand)')).toBe('founder')
     expect(alertAudience('[MPP Router] 🚨 x402 payer liability mismatch: funder short by $12.00')).toBe('founder')
   })
