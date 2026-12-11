@@ -9,7 +9,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { handleCreateInvoice, nativeQuoteFields, resolveSource } from '../src/routes/create-invoice'
+import { handleCreateInvoice, nativeQuoteFields, nativeRequoteEligible, resolveSource } from '../src/routes/create-invoice'
 import { handleQuoteInvoice } from '../src/routes/pay-invoice-admin'
 import {
   ALL_NATIVE_SOURCES,
@@ -335,6 +335,28 @@ describe('reusing an unpaid native order', () => {
     expect(json.error?.code).not.toBe('LEGACY_PRICING_ORDER_PENDING')
     expect(status).toBe(200)
     expect(json).toMatchObject({ reused: true, rozoPaymentId: 'rozo-pay-existing', nativeAmount: '0.00388' })
+  })
+})
+
+describe('nativeRequoteEligible', () => {
+  const base = {
+    status: 'payment_unpaid',
+    expiresAt: '2999-01-01T12:00:00.000Z',
+    quoteExpiresAt: '2000-01-01T00:00:00.000Z',
+    source: { chainId: '900', tokenSymbol: 'SOL', amount: '0.1' },
+  }
+  it('is true only for an unpaid ETH/BNB/POL/SOL order past its lock with no funding evidence', () => {
+    expect(nativeRequoteEligible(base)).toBe(true)
+    for (const [chainId, tokenSymbol] of [['1', 'ETH'], ['8453', 'ETH'], ['42161', 'ETH'], ['56', 'BNB'], ['137', 'POL']]) {
+      expect(nativeRequoteEligible({ ...base, source: { chainId, tokenSymbol } })).toBe(true)
+    }
+    expect(nativeRequoteEligible({ ...base, quoteExpiresAt: '2999-01-01T00:00:00.000Z' })).toBe(false)
+    expect(nativeRequoteEligible({ ...base, quoteExpiresAt: undefined })).toBe(false)
+    expect(nativeRequoteEligible({ ...base, status: 'payment_payin_completed' })).toBe(false)
+    expect(nativeRequoteEligible({ ...base, source: { ...base.source, senderAddress: 'x' } })).toBe(false)
+    for (const [chainId, tokenSymbol] of [['9133', 'ZEC'], ['9000', 'BTC'], ['lightning', 'BTC'], ['8453', 'USDC'], ['1', 'BNB']]) {
+      expect(nativeRequoteEligible({ ...base, source: { chainId, tokenSymbol } })).toBe(false)
+    }
   })
 })
 
@@ -821,6 +843,152 @@ describe('rotating an unpaid order to or from a native coin', () => {
       expect(kept.status).toBe(plain.status)
       expect(kept.json).toEqual(plain.json)
       expect(kept.json.warnings.some((w: string) => w.includes('(lightning_not_rotatable)'))).toBe(true)
+    })
+  })
+
+  // Founder 2026-12-11: after a native order's price lock ends, the payer can
+  // get a fresh quote right away instead of waiting out the 12 h late grace.
+  describe('native order past its price lock (re-quote in place)', () => {
+    const PAST = '2000-01-01T00:00:00.000Z'
+    const expiredRow = { ...nativeRow, quoteExpiresAt: PAST }
+    const requotedRow = {
+      ...nativeRow,
+      quoteExpiresAt: '2999-01-01T01:00:00.000Z',
+      paymentLink: 'https://pay.rozo.ai/requoted',
+      previousAddressCheck: 'clear',
+      source: { ...nativeRow.source, amount: '0.0180', receiverAddress: '0xNEWLEG' },
+    }
+    const BNB = { chainId: '56', tokenSymbol: 'BNB' }
+
+    for (const keep of [false, true]) {
+      it(`same coin${keep ? ' with keepExistingSource' : ''}: /checkout re-quotes the SAME order`, async () => {
+        mockUpstream(expiredRow, () => new Response(JSON.stringify(requotedRow), { status: 200 }))
+        const { status, json } = await post(handleCreateInvoice, {
+          payment_id: LINK, source: BNB, ...(keep ? { keepExistingSource: true } : {}),
+        }, env())
+        expect(status).toBe(200)
+        expect(checkoutCalls).toEqual([{ source: BNB }])
+        expect(json).toMatchObject({
+          ok: true,
+          reused: true,
+          quoteRefreshed: true,
+          previousAddressCheck: 'clear',
+          rozoPaymentId: 'rozo-pay-existing',
+          paymentLink: 'https://pay.rozo.ai/requoted',
+          quoteExpiresAt: '2999-01-01T01:00:00.000Z',
+          nativeAmount: '0.0180',
+          source: BNB,
+        })
+        expect(json.quoteExpired).toBeUndefined()
+        expect(json.sourceRotated).toBeUndefined()
+        expect(json.sourceMismatch).toBeUndefined()
+        expect(json.quoteRefreshFailed).toBeUndefined()
+        expect(json.warnings.some((w: string) => w.includes('re-quoted'))).toBe(true)
+      })
+    }
+
+    it('lock still live: no /checkout, the order is handed back unchanged', async () => {
+      mockUpstream(nativeRow, () => { throw new Error('/checkout must not be called') })
+      const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+      expect(status).toBe(200)
+      expect(checkoutCalls).toHaveLength(0)
+      expect(json.quoteRefreshed).toBeUndefined()
+      expect(json.paymentLink).toBe('https://pay.rozo.ai/old')
+    })
+
+    for (const [label, evidence] of [
+      ['a source tx hash', { source: { ...expiredRow.source, txHash: '0xabc' } }],
+      ['an amount received', { source: { ...expiredRow.source, amountReceived: '0.01' } }],
+      ['an amount mismatch', { amountMismatch: { expected: '0.0175', received: '0.01' } }],
+    ] as const) {
+      it(`funding evidence (${label}): no re-quote, the expired order is handed back`, async () => {
+        mockUpstream({ ...expiredRow, ...evidence }, () => { throw new Error('/checkout must not be called') })
+        const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+        expect(checkoutCalls).toHaveLength(0)
+        expect(status).toBe(200)
+        expect(json.quoteRefreshed).toBeUndefined()
+        expect(json.quoteExpired).toBe(true)
+      })
+    }
+
+    it('upstream payinAlreadyDetected: PAYMENT_DETECTED, nothing payable', async () => {
+      mockUpstream(expiredRow, () => new Response(JSON.stringify({
+        error: { code: 'payinAlreadyDetected', message: 'a late native payin was already detected' },
+      }), { status: 409 }))
+      const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+      expect(status).toBe(409)
+      expect(json.code).toBe('PAYMENT_DETECTED')
+      expect(json.paymentLink).toBeUndefined()
+      expect(json.raw).toBeUndefined()
+    })
+
+    it('upstream refuses (NATIVE_ROTATION off): old order, quoteExpired, quoteRefreshFailed, no source mismatch', async () => {
+      mockUpstream(expiredRow, () => new Response(JSON.stringify({
+        error: { code: 'invalidRequest', message: 'Native coin rotation is not enabled' },
+      }), { status: 400 }))
+      const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+      expect(status).toBe(200)
+      expect(checkoutCalls).toHaveLength(1)
+      expect(json).toMatchObject({
+        reused: true, quoteRefreshFailed: true, quoteExpired: true, paymentLink: 'https://pay.rozo.ai/old', source: BNB,
+      })
+      expect(json.sourceMismatch).toBeUndefined()
+      expect(json.quoteRefreshed).toBeUndefined()
+      expect(json.warnings.some((w: string) => w.includes('could not be made (native_not_rotatable'))).toBe(true)
+    })
+
+    it('lost /checkout response, re-read shows a live lock: quoteRefreshed from the re-read row', async () => {
+      mockUpstream(expiredRow, () => { throw new TypeError('network connection lost') }, () => requotedRow)
+      const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+      expect(status).toBe(200)
+      expect(refetchCalls).toBe(1)
+      expect(json).toMatchObject({ quoteRefreshed: true, paymentLink: 'https://pay.rozo.ai/requoted' })
+      expect(json.raw.source.receiverAddress).toBe('0xNEWLEG')
+      expect(json.quoteRefreshFailed).toBeUndefined()
+    })
+
+    it('lost /checkout response, re-read still expired: quoteRefreshFailed, never quoteRefreshed', async () => {
+      mockUpstream(expiredRow, () => { throw new TypeError('network connection lost') })
+      const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+      expect(status).toBe(200)
+      expect(refetchCalls).toBe(1)
+      expect(json).toMatchObject({ quoteRefreshFailed: true, quoteExpired: true })
+      expect(json.quoteRefreshed).toBeUndefined()
+      expect(json.sourceMismatch).toBeUndefined()
+    })
+
+    it('lost /checkout response and the re-read fails: 502, nothing payable', async () => {
+      mockUpstream(
+        expiredRow,
+        () => { throw new TypeError('network connection lost') },
+        () => new Response('down', { status: 503 }),
+      )
+      const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+      expect(status).toBe(502)
+      expect(json.code).toBe('INTENTS_API_FAILED')
+      expect(json.paymentLink).toBeUndefined()
+    })
+
+    it('re-read shows the order left payment_unpaid: ORDER_ALREADY_ACTIVE', async () => {
+      mockUpstream(
+        expiredRow,
+        () => new Response('upstream exploded', { status: 500 }),
+        () => ({ ...expiredRow, status: 'payment_payin_completed' }),
+      )
+      const { status, json } = await post(handleCreateInvoice, { payment_id: LINK, source: BNB }, env())
+      expect(status).toBe(409)
+      expect(json.error.code).toBe('ORDER_ALREADY_ACTIVE')
+    })
+
+    it('another source with keepExistingSource: the dead quote no longer blocks the rotation', async () => {
+      mockUpstream(expiredRow, () => new Response(JSON.stringify({ ...stableRow, paymentLink: 'https://pay.rozo.ai/usdc' }), { status: 200 }))
+      const { status, json } = await post(handleCreateInvoice, {
+        payment_id: LINK, source: { chainId: '8453', tokenSymbol: 'USDC' }, keepExistingSource: true,
+      }, env())
+      expect(status).toBe(200)
+      expect(checkoutCalls).toEqual([{ source: { chainId: '8453', tokenSymbol: 'USDC' } }])
+      expect(json).toMatchObject({ sourceRotated: true, paymentLink: 'https://pay.rozo.ai/usdc' })
+      expect(json.quoteRefreshed).toBeUndefined()
     })
   })
 
