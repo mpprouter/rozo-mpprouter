@@ -28,6 +28,9 @@
  *    (shown as review_required): procurement frozen, funds stay recorded, no
  *    reopen and no top-up.
  */
+import { passkeyClaimConfig } from './passkey-claim'
+import { admitNewGiftOrder, publicGiftOrders, publicOrderLimitReached } from './public-orders'
+import { SOLANA_STABLE_MINTS } from '../routes/native-sources'
 import { hash, type GiftEnv } from './auth'
 import { type ApprovedProduct, parseProductPackages, readBitrefillProductJson, type ProductDetail } from './bitrefill-catalog'
 import { BitrefillInvoiceDataError, type BitrefillProductSelection } from './bitrefill-procure'
@@ -103,7 +106,7 @@ export type Ctx = { kind: 'jws' | 'guest' | 'delegation' | 'anon'; guestDigest?:
 export interface PurchaseHost {
   store: DurableObjectStorage
   env: GiftEnv
-  authorizedBinding(owner: string): Promise<{ wallet: string } | null>
+  authorizedBinding(owner: string, publicPurchase?: boolean): Promise<{ wallet: string; generation: string } | null>
   slotFull(tx: DurableObjectStorage): Promise<boolean>
   releaseSlot(tx: DurableObjectStorage, id: string): Promise<void>
   supplier(): PilotSupplier
@@ -132,6 +135,11 @@ export function exactDecimal(v: unknown): bigint | null {
 export function decimalString(n: bigint): string {
   const whole = n / 10n ** 18n, frac = (n % 10n ** 18n).toString().padStart(18, '0').replace(/0+$/, '')
   return frac ? whole + '.' + frac : String(whole)
+}
+function solanaDecimals(symbol: string, mint: unknown): number | undefined {
+  if (symbol === 'SOL' && mint === 'native') return 9
+  if ((symbol === 'USDT' || symbol === 'USDC') && mint === SOLANA_STABLE_MINTS[symbol]) return 6
+  return undefined
 }
 const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase()
 const absent = (v: unknown) => v === undefined || v === null || v === ''
@@ -300,11 +308,11 @@ export class PurchaseLedger {
    */
   private guestAdmitted(ctx: Ctx): boolean {
     return ctx.kind === 'guest' && !!ctx.guestDigest &&
-      this.env.GIFT_PILOT_GUEST_DIGESTS?.split(',').some(digest => digest.trim() === ctx.guestDigest) === true
+      (publicGiftOrders(this.env) || this.env.GIFT_PILOT_GUEST_DIGESTS?.split(',').some(digest => digest.trim() === ctx.guestDigest) === true)
   }
-  private async eligibleBuyer(ctx: Ctx): Promise<{ wallet: string } | null> {
+  private async eligibleBuyer(ctx: Ctx): Promise<{ wallet: string; generation?: string } | null> {
     if (ctx.kind === 'guest') return this.guestAdmitted(ctx) ? { wallet: '' } : null
-    if (ctx.kind === 'jws') return this.host.authorizedBinding(ctx.owner)
+    if (ctx.kind === 'jws') return this.host.authorizedBinding(ctx.owner, true)
     if (ctx.kind === 'delegation') {
       const pinned = await this.store.get<string>('owner-wallet:' + ctx.owner)
       return pinned && pinned === ctx.wallet && allowlisted(this.env, ctx.wallet) ? { wallet: ctx.wallet } : null
@@ -470,6 +478,8 @@ export class PurchaseLedger {
     if (!purchaseProductIds(this.env).has(product.product_id)) return this.indicative(product, packageId, cachedFace, source, 'browse_only')
     const buyer = await this.eligibleBuyer(ctx)
     if (!buyer) return perr(404, 'NOT_FOUND')
+    if (await publicOrderLimitReached(this.store, this.env, ctx.owner, now()))
+      return this.indicative(product, packageId, cachedFace, source, 'order_limit_reached')
     const d = await this.detail(product)
     if (!d) return this.indicative(product, packageId, cachedFace, source, 'inventory_unknown')
     const pkg = d.detail.packages.find(x => x.package_id === packageId)
@@ -545,11 +555,11 @@ export class PurchaseLedger {
           await this.host.releaseSlot(s, 'pq:' + prev.id)
           open--
         }
-        if (open >= PURCHASE_MAX_OPEN_INVOICES_PER_BUYER || await this.host.slotFull(s)) return 'limit' as const
+        if (open >= PURCHASE_MAX_OPEN_INVOICES_PER_BUYER || (!publicGiftOrders(this.env) && await this.host.slotFull(s))) return 'limit' as const
         const a: Attempt = { id: crypto.randomUUID(), owner, wallet, product_id: p.product_id, package_id: pkg.package_id, face: pkg.face_amount, face_currency: p.face_currency,
           selection: { productId: p.product_id, faceValue: pkg.face_amount, faceCurrency: p.face_currency, packageId: pkg.package_id }, state: 'attempting', created: t }
         await tx.put({ ['pinv:' + a.id]: a, ['pinv-active:' + key]: a.id, ['pinv-owner:' + owner]: [...mine, a.id].slice(-20), [hour]: { w, n: hn + 1 }, [day]: dn + 1,
-          'pilot-slots': [...(await tx.get<string[]>('pilot-slots') ?? []), 'pq:' + a.id], 'pinv-open': [...(await tx.get<string[]>('pinv-open') ?? []), a.id] })
+          ...!publicGiftOrders(this.env) && { 'pilot-slots': [...(await tx.get<string[]>('pilot-slots') ?? []), 'pq:' + a.id] }, 'pinv-open': [...(await tx.get<string[]>('pinv-open') ?? []), a.id] })
         if ((await tx.getAlarm()) === null) await tx.setAlarm(t + 60_000)
         return a
       })
@@ -646,13 +656,19 @@ export class PurchaseLedger {
       const a = await tx.get<Attempt>('pinv:' + q.attempt)
       if (!a || a.state !== 'created' || a.order_id || !a.invoice || a.invoice.invoice_id !== q.invoice_id || q.expires_at <= now()) return 'requote' as const
       if (await tx.get('managed-invoice:' + q.invoice_id)) return 'requote' as const
-      const eligible = ctx.kind === 'guest' ? this.guestAdmitted(ctx) : allowlisted(this.env, buyer.wallet)
+      let eligible = ctx.kind === 'guest' ? this.guestAdmitted(ctx) : allowlisted(this.env, buyer.wallet)
+      if (!eligible && ctx.kind === 'jws' && publicGiftOrders(this.env) && passkeyClaimConfig(this.env)) {
+        const binding = await tx.get<{ wallet: string; generation: string; expires: number }>('wallet:' + ctx.owner)
+        eligible = !!binding && binding.wallet === buyer.wallet && binding.generation === buyer.generation &&
+          binding.expires > now() && await tx.get('owner-wallet:' + ctx.owner) === buyer.wallet
+      }
       if (this.env.GIFT_NEW_ORDERS_PAUSED === 'true' || !eligible) return 'paused' as const
       const slots = await tx.get<string[]>('pilot-slots') ?? []
       let nextSlots: string[]
       if (slots.includes('pq:' + a.id)) nextSlots = slots.map(x => x === 'pq:' + a.id ? '' : x).filter(Boolean)
-      else if (await this.host.slotFull(s)) return 'limit' as const
+      else if (!publicGiftOrders(this.env) && await this.host.slotFull(s)) return 'limit' as const
       else nextSlots = slots
+      if (!await admitNewGiftOrder(tx, this.env, ctx.owner, t)) return 'limit' as const
       const o: FunderOrder = {
         settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet: buyer.wallet, created: t, changed: t, state: 'opening',
         claim_mode: ctx.kind === 'guest' ? 'guest' : 'passkey', claim_keys: [], quote_id: q.quote_id,
@@ -666,7 +682,7 @@ export class PurchaseLedger {
         ['o:' + o.order_id]: o, ['managed-invoice:' + a.invoice.invoice_id]: { order_id: o.order_id, owner: ctx.owner },
         [idem]: { fp, oid: o.order_id }, [byQuote]: { fp, oid: o.order_id }, ['pinv:' + a.id]: { ...a, order_id: o.order_id },
         ['purchase-orders:' + ctx.owner]: [...mineIds, o.order_id], 'purchase-active': [...(await tx.get<string[]>('purchase-active') ?? []), o.order_id],
-        'pilot-slots': [...nextSlots, o.order_id], 'pinv-open': (await tx.get<string[]>('pinv-open') ?? []).filter(x => x !== a.id),
+        'pilot-slots': publicGiftOrders(this.env) ? nextSlots : [...nextSlots, o.order_id], 'pinv-open': (await tx.get<string[]>('pinv-open') ?? []).filter(x => x !== a.id),
       })
       if ((await tx.getAlarm()) === null) await tx.setAlarm(t + 60_000)
       return { order: o }
@@ -799,7 +815,10 @@ export class PurchaseLedger {
     if (contract && (src.receiverAddressContract !== STELLAR_BRIDGE_CONTRACT ||
         typeof src.receiverMemoContract !== 'string' || !/^memo_[0-9]{1,24}$/.test(src.receiverMemoContract)))
       return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
-    const decimals = String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
+    const solana = o.source.chainId === '900'
+    const solanaScale = solana ? solanaDecimals(sym, src.tokenAddress) : undefined
+    if (solana && solanaScale === undefined) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
+    const decimals = solana ? solanaScale : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
     return {
       ok: true, expiresAt: exp,
       payment: { rozoPaymentId: row.id, chainId: String(src.chainId), tokenSymbol: sym, tokenAddress: typeof src.tokenAddress === 'string' ? src.tokenAddress : '', amount: String(src.amount), receiverAddress: src.receiverAddress, ...memo && { memo },
@@ -928,7 +947,7 @@ export class PurchaseLedger {
       const o = await this.store.get<FunderOrder>('o:' + oid)
       if (!o || o.settlement !== 'funder') continue
       if (this.needsWork(o)) { keep.push(oid); if (work.length < ALARM_BATCH) work.push(o) }
-      else if (!['cancelled', 'closed', 'refund_review'].includes(o.state) && !(o.state === 'claimed' && !o.delivery)) keep.push(oid)
+      else if ((o.state === 'ready' || o.state === 'claimed') && o.delivery && o.claim_until) keep.push(oid)
     }
     for (const o of work) {
       try {
@@ -939,8 +958,11 @@ export class PurchaseLedger {
     }
     await this.store.transaction(async tx => {
       const cur = await tx.get<string[]>('purchase-active') ?? []
-      // Keep ids added while this alarm ran.
-      await tx.put('purchase-active', cur.filter(x => keep.includes(x) || !all.includes(x)))
+      // Move processed entries behind waiting ones so a slow first batch
+      // cannot starve orders beyond the pilot's original 20-slot ceiling.
+      const processed = new Set(work.map(o => o.order_id))
+      const active = cur.filter(x => keep.includes(x) || !all.includes(x))
+      await tx.put('purchase-active', [...active.filter(x => !processed.has(x)), ...active.filter(x => processed.has(x))])
     })
   }
 
@@ -957,8 +979,13 @@ export class PurchaseLedger {
   orderView(o: FunderOrder) {
     const t = now(), { payment_status, fulfillment_status, ready } = orderStages(o, t)
     const origin = this.env.GIFT_CLAIM_ORIGIN
-    const payable = o.state === 'awaiting_payment' && !!o.payment && !!o.pay_by && o.pay_by > t
-    const next_action = payable ? { type: 'pay', payment: o.payment, pay_by: iso(o.pay_by!) }
+    let payment = o.payment
+    if (payment?.chainId === '900') {
+      const decimals = solanaDecimals(payment.tokenSymbol, payment.tokenAddress)
+      payment = decimals === undefined ? undefined : { ...payment, decimals }
+    }
+    const payable = o.state === 'awaiting_payment' && !!payment && !!o.pay_by && o.pay_by > t
+    const next_action = payable ? { type: 'pay', payment, pay_by: iso(o.pay_by!) }
       : ready && o.claim_mode === 'guest' ? { type: 'claim_with_guest_session' }
       : ready && origin ? { type: 'open_owner_claim_page', url: origin + '/claim-pk/' + o.order_id }
         : fulfillment_status === 'review_required' ? { type: 'contact_support' }

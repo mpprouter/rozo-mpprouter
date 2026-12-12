@@ -10,6 +10,10 @@ export class SimulationStorage {
   private tail:Promise<unknown>=Promise.resolve()
   async get(k:string){const v=this.data.get(k);return v===undefined?undefined:structuredClone(v)}
   async put(k:string|Record<string,unknown>,v?:unknown){if(typeof k==='string')this.data.set(k,structuredClone(v));else for(const [key,value] of Object.entries(k))this.data.set(key,structuredClone(value))}
+  async list({prefix,startAfter,limit}:{prefix:string;startAfter?:string;limit:number}){
+    const keys=[...this.data.keys()].filter(k=>k.startsWith(prefix)&&(!startAfter||k>startAfter)).sort().slice(0,limit)
+    return new Map(keys.map(k=>[k,structuredClone(this.data.get(k))]))
+  }
   async delete(k:string){return this.data.delete(k)}
   async transaction<T>(fn:(tx:SimulationStorage)=>Promise<T>){const result=this.tail.then(()=>fn(this));this.tail=result.catch(()=>{});return result}
   async getAlarm(){return this.alarm}

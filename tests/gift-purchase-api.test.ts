@@ -1,3 +1,4 @@
+import { SOLANA_STABLE_MINTS } from '../src/routes/native-sources'
 /* Gift purchase API (src/gift-cards/purchase-*.ts): hermetic tests. Fake
  * Bitrefill (US Netflix and US Steam, sanitized), fake Rozo Intents
  * payment-api (merchant_openrouter funder orders and wallet_bitrefillpay
@@ -106,7 +107,7 @@ async function fixture(over: Record<string, unknown> = {}) {
   const calls: Record<string, number> = {}
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
   const bitrefill = { invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string> }
-  const intents = { rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
+  const intents = { sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -153,7 +154,7 @@ async function fixture(over: Record<string, unknown> = {}) {
         const stellar = body.source.chainId === '1500'
         const amount = intents.sourceAmount ?? (Number(body.destination.amount) + 0.05).toFixed(stellar ? 7 : 6).replace(/0+$/, '').replace(/\.$/, '')
         const row: any = { id: crypto.randomUUID(), appId: body.appId, orderId: body.orderId, status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3600000).toISOString(), metadata: body.metadata,
-          source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC, receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar ? 'memo-7731' : null, amount, amountReceived: null, confirmedAt: null, txHash: null },
+          source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: intents.sourceTokenAddress ?? (stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC), receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar ? 'memo-7731' : null, amount, amountReceived: null, confirmedAt: null, txHash: null },
           destination: { chainId: body.destination.chainId, tokenSymbol: body.destination.tokenSymbol, tokenAddress: body.destination.tokenAddress, receiverAddress: intents.createMode === 'wrongDestination' ? '0x' + '77'.repeat(20) : body.destination.receiverAddress, amount: body.destination.amount, txHash: null, confirmedAt: null } }
         intents.rows.set(body.orderId, row)
         if (intents.createMode === 'lost') throw Error('synthetic intents response lost')
@@ -1052,6 +1053,90 @@ describe('regional Bitrefill whitelist pilot', () => {
 describe('guest pilot ownership', () => {
   const alice = { guest: 'gift_guest_7aaa954d-096d-41ce-8ab9-c262997bd684' }
   const bob = { guest: 'gift_guest_49ead8a1-857d-45de-8767-34979a50ac3a' }
+  it('admits new guest browsers only after the switch, preserving ownership after rollback', async () => {
+    const f = await fixture({ GIFT_PUBLIC_ORDERS_ENABLED: 'true', GIFT_PILOT_MAX_ORDERS: '1' })
+    const { o } = await buy(f, BRANDS[0], { cred: alice })
+    const other = await buy(f, BRANDS[0], { cred: bob })
+    expect(other.o.order_id).not.toBe(o.order_id)
+    expect((await f.api('GET', '/v1/orders/' + o.order_id, { cred: bob })).status).toBe(404)
+    f.env.GIFT_PUBLIC_ORDERS_ENABLED = 'false'
+    expect((await f.api('GET', '/v1/orders/' + o.order_id, { cred: alice })).status).toBe(200)
+    expect((await f.api('POST', '/v1/quotes', { cred: alice, body: quoteBody(BRANDS[1]) })).status).toBe(404)
+  })
+
+  it('opens v1 buying to a verified non-pilot wallet, with owner-only claim and no delegation privileges', async () => {
+    const f = await fixture({ GIFT_PUBLIC_ORDERS_ENABLED: 'true', GIFT_PILOT_WALLETS: WALLET2 })
+    expect((await f.api('GET', '/v1/catalog')).status).toBe(404)
+    const ref = await f.bind()
+    const { o } = await buy(f, BRANDS[0], { source: { chainId: '1500', tokenSymbol: 'USDC' } })
+    expect(o.next_action.payment.chainId).toBe('1500')
+    expect((await f.api('POST', '/v1/buyer/delegations', { body: { label: 'cli' } })).status).toBe(404)
+    f.authority.active.delete(JSON.stringify(ref))
+    expect((await f.api('POST', '/v1/quotes', { body: quoteBody(BRANDS[1]) })).status).toBe(404)
+    f.authority.active.add(JSON.stringify(ref))
+    f.env.GIFT_PILOT_PASSKEY_CLAIM_ENABLED = 'false'
+    expect((await f.api('GET', '/v1/catalog')).status).toBe(404)
+    f.env.GIFT_PILOT_PASSKEY_CLAIM_ENABLED = 'true'
+    f.env.GIFT_PUBLIC_ORDERS_ENABLED = 'false'
+    expect((await f.api('POST', '/v1/quotes', { body: quoteBody(BRANDS[1]) })).status).toBe(404)
+    expect((await f.api('GET', '/v1/orders/' + o.order_id)).status).toBe(200)
+    const row = f.rowOf(o.order_id)
+    payin(row); payoutCompleted(row); await f.webhook(row)
+    f.bitrefill.delivered.add(f.order(o.order_id).invoice.invoice_id)
+    await f.ledger.alarm()
+    const owner = await newPasskey(), other = await newPasskey()
+    f.landing.signers.set(b64(owner.id), { key: owner.keys.publicKey, wallet: WALLET })
+    f.landing.signers.set(b64(other.id), { key: other.keys.publicKey, wallet: WALLET2 })
+    expect((await claimCode(f, o.order_id, other)).status).toBe(404)
+    expect((await claimCode(f, o.order_id, owner)).json.code).toBe(FAKE_CODE)
+  })
+
+  it('counts existing same-day orders, enforces the last site slot atomically, and rolls at midnight UTC', async () => {
+    const f = await fixture({ GIFT_PUBLIC_ORDERS_ENABLED: 'true' })
+    for (let i = 0; i < 99; i++) await f.store.put('o:historical' + i, { owner: 'customer-' + i, created: clock })
+    const create = async (cred: typeof alice) => {
+      const q = await f.api('POST', '/v1/quotes', { cred, body: quoteBody(BRANDS[0]) })
+      return () => f.api('POST', '/v1/orders', { cred, body: orderBody(q.json.quote_id), idem: 'public-site-key' })
+    }
+    const a = await create(alice), b = await create(bob)
+    const results = await Promise.all([a(), b()])
+    expect(results.map(r => r.status).sort()).toEqual([201, 409])
+    expect(results.find(r => r.status === 409)?.json.error).toBe('ORDER_LIMIT_REACHED')
+    const winner = results[0].status === 201 ? a : b
+    expect((await winner()).status).toBe(200)
+    at(Date.parse(new Date(clock).toISOString().slice(0, 10) + 'T00:00:00Z') + 86_400_000)
+    expect((await buy(f, BRANDS[0], { cred: bob })).o.next_action.type).toBe('pay')
+  })
+
+  it('limits each owner to ten orders per UTC day, even after pilot rollback/re-enable', async () => {
+    const f = await fixture({ GIFT_PUBLIC_ORDERS_ENABLED: 'true' })
+    const { o } = await buy(f, BRANDS[0], { cred: alice })
+    const counts = await f.store.get('gift-order-counts-v1') as { total: number; buyers: Record<string, number> }
+    counts.total = 9
+    counts.buyers[f.order(o.order_id).owner] = 9
+    await f.store.put('gift-order-counts-v1', counts)
+    f.env.GIFT_PUBLIC_ORDERS_ENABLED = 'false'
+    f.env.GIFT_PILOT_GUEST_DIGESTS = await hash(alice.guest)
+    await buy(f, BRANDS[1], { cred: alice })
+    f.env.GIFT_PUBLIC_ORDERS_ENABLED = 'true'
+    const q = await f.api('POST', '/v1/quotes', { cred: alice, body: quoteBody(BRANDS[0]) })
+    expect(q.json).toMatchObject({ status: 'indicative', reason: 'order_limit_reached' })
+    expect((await buy(f, BRANDS[0], { cred: bob })).o.next_action.type).toBe('pay')
+  })
+
+  it.each([['USDC', SOLANA_STABLE_MINTS.USDC, 6], ['USDT', SOLANA_STABLE_MINTS.USDT, 6], ['SOL', 'native', 9]] as const)(
+    'returns verified decimals for new and existing Solana %s orders', async (symbol, mint, decimals) => {
+      const f = await fixture({ GIFT_PUBLIC_ORDERS_ENABLED: 'true', NATIVE_SOURCES: 'SOL@900' })
+      f.intents.sourceTokenAddress = mint
+      const { o } = await buy(f, BRANDS[0], { cred: alice, source: { chainId: '900', tokenSymbol: symbol } })
+      expect(o.next_action.payment).toMatchObject({ tokenAddress: mint, decimals })
+      const old = f.order(o.order_id)
+      delete old.payment.decimals
+      const read = () => f.api('GET', '/v1/orders/' + o.order_id, { cred: alice })
+      expect((await read()).json.next_action.payment.decimals).toBe(decimals)
+      old.payment.tokenAddress = mint.toUpperCase()
+      expect((await read()).json.next_action.type).not.toBe('pay')
+    })
   it('requires individual admission, separates issuers, and enforces the same order slots without a wallet', async () => {
     const f = await fixture({ GIFT_PILOT_MAX_ORDERS: '1' })
     expect((await f.api('GET', '/v1/catalog', { cred: alice })).status).toBe(404)
