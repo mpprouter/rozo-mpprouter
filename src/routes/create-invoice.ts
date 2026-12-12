@@ -1,3 +1,4 @@
+import { SOLANA_STABLE_MINTS } from './native-sources'
 import type { Env } from '../index'
 import {
   BASE_FUNDER_ADDRESS,
@@ -240,10 +241,7 @@ const TOKEN_ADDRS: Record<string, Partial<Record<SourceToken, string>>> = {
   },
   // Solana USDT mint. USDT payin is supported (sol-pool-monitor); Solana USDT *payout*
   // is not (rejected downstream) — irrelevant here since settlement is Base USDC.
-  '900':  {
-    USDC: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-    USDT: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
-  },
+  '900': SOLANA_STABLE_MINTS,
   '1500': { USDC: 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' },
   // Arc: USDC through its ERC-20 view (6 decimals). Never the 18-decimal native
   // balance. Matches canonical-token.ts EVM_CHAIN_TOKENS['5042'].

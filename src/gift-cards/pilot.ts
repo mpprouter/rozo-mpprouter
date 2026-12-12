@@ -9,6 +9,7 @@
  * Rozo-controlled funder wallet is used (BITREFILL_FUNDER_SEND_ENABLED and
  * bitrefill-settle.ts are never involved).
  */
+import { publicGiftOrders } from './public-orders'
 import type { Env } from '../index'
 import type { GiftEnv } from './auth'
 import { approvedProducts } from './bitrefill-catalog'
@@ -72,7 +73,9 @@ export function pilotConfig(env: GiftEnv): PilotConfig | null {
     const binding = e.GIFT_PILOT_SESSION_AUTHORITY
     const authority = createGiftAuthorityClient(e.GIFT_PILOT_AUTHORITY_ORIGIN, e.GIFT_PILOT_AUTHORITY_KEY,
       binding ? (url, init) => binding.fetch(url, init) : (url, init) => fetch(url, init))
-    return { maxFaceAtomic: parseUsdcAtomic(e.GIFT_PILOT_MAX_FACE_USD), maxOrders: Number(e.GIFT_PILOT_MAX_ORDERS), paymentOrigin, authority }
+    const configuredFace = parseUsdcAtomic(e.GIFT_PILOT_MAX_FACE_USD)
+    const maxFaceAtomic = publicGiftOrders(e) && configuredFace > 120_000_000n ? 120_000_000n : configuredFace
+    return { maxFaceAtomic, maxOrders: Number(e.GIFT_PILOT_MAX_ORDERS), paymentOrigin, authority }
   } catch { return null }
 }
 

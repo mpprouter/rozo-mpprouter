@@ -54,6 +54,21 @@ Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `GIFT_PURCHASE_PRODUCTS`, the API is enabled, new orders are not paused and
 the funder precheck passes.
 
+## Public chat purchases
+
+The default-off `GIFT_PUBLIC_ORDERS_ENABLED` switch admits any buyer with a
+verified browser guest credential. The pilot invite list applies while the
+switch is off. Turning it off preserves access to existing orders and private
+claims in the original browser. Clearing the browser session loses that
+credential. A payment wallet or order number alone cannot claim the card.
+
+The public mode caps each USD face value (or the supplier USDC invoice for a
+non-USD face value) at 120 USD. At most ten new orders per buyer and 100 across
+the site are admitted per UTC calendar day. The shared Durable Object commits
+these counts with the order, including legacy pilot creates. Replaying an
+existing order consumes no additional quota. The switch retains the separate
+supplier-invoice abuse limits and the Bitrefill settlement capacity reservation.
+
 ## Funder-only precheck
 
 Before any eligibility call, slot or capacity reservation, supplier invoice
@@ -69,6 +84,13 @@ or Intents call (quote and order), with no network call:
 
 Failure: quotes are `indicative` (`reason: purchase_paused`, no invoice),
 `POST /v1/orders` returns `503 PURCHASE_PAUSED`.
+
+The configuration precheck does not read on-chain balances. Intents pays the
+invoice plus fee into the T3B wallet before supplier settlement. At settlement,
+an insufficient funder balance raises an operator alert and defers supplier
+payment. A manually paused checkout returns the indicative quote and 503
+described above. The 100-order ceiling does not raise the separately configured
+daily Bitrefill USDC settlement cap.
 
 ## Managed invoices
 

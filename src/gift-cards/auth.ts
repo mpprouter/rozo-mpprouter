@@ -50,6 +50,7 @@ export interface GiftEnv {
   // every name is default off. See docs/gift-purchase-api.md.
   GIFT_PURCHASE_API_ENABLED?: string
   GIFT_PURCHASE_PRODUCTS?: string
+  GIFT_PUBLIC_ORDERS_ENABLED?: string
   GIFT_PILOT_GUEST_DIGESTS?: string
   GIFT_CATALOG_PUBLIC?: string
 }

@@ -1,3 +1,4 @@
+import { admitNewGiftOrder } from './public-orders'
 import { authenticate, authenticateOperator, hash, type GiftEnv } from './auth'
 import { REGIONS, WEEK, emptyRegion, type Region, type RegionTuple } from './catalog'
 import { approvedProducts, readBitrefillInventory } from './bitrefill-catalog'
@@ -649,6 +650,7 @@ export class GiftCardLedger {
       if(await this.slotFull(tx as unknown as DurableObjectStorage))return giftMode(this.env)==='pilot'?'limit' as const:null
       const pilot=giftMode(this.env)==='pilot'
       const o:Order={...pilot&&{pilot:true},order_id:id(),owner,q,method:c.method,pair:c.pair,state:'opening',created:now(),changed:now()}
+      if(pilot&&!await admitNewGiftOrder(tx,this.env,owner,o.created ?? o.changed))return 'limit' as const
       const ownerOrders=[...(await tx.get<string[]>('owner-orders:'+owner)??[]),o.order_id]
       await tx.put({[idem]:{fp,oid:o.order_id},[confirmedIndex]:{fp,oid:o.order_id},[cid]:{...c,used:true},['o:'+o.order_id]:o,['claim-latest-order:'+session]:o.order_id,['owner-orders:'+owner]:ownerOrders,
         ...!quoteOrder&&{['quote-order:'+q.quote_id]:o.order_id},
@@ -863,6 +865,7 @@ export class GiftCardLedger {
       if(await this.slotFull(tx as unknown as DurableObjectStorage))return 'limit' as const
       const pair:Pair={quote:q.quote_id,owner,claim_session:'',challenge_hash:'',claim_hash:'',csrf_hash:'',expires:0,approved:false,confirmed:false}
       const o:Order={pilot:true,order_id:id(),owner,q,method:{chain_id:b.chain_id as string,token_symbol:b.token_symbol as string},pair,claim_mode:'passkey',claim_keys:[claimKey],state:'opening',created:now(),changed:now()}
+      if(!await admitNewGiftOrder(tx,this.env,owner,o.created ?? o.changed))return 'limit' as const
       await tx.put({[idem]:{fp,oid:o.order_id},[confirmedIndex]:{fp,oid:o.order_id},['quote-order:'+q.quote_id]:o.order_id,['o:'+o.order_id]:o,
         ['owner-orders:'+owner]:[...(await tx.get<string[]>('owner-orders:'+owner)??[]),o.order_id],
         'pilot-slots':[...(await tx.get<string[]>('pilot-slots')??[]),o.order_id],'pilot-orders':[...(await tx.get<string[]>('pilot-orders')??[]),o.order_id]})

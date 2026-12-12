@@ -134,6 +134,11 @@ export const ZEC_MAX_USD = 4999.99
  */
 export const FUNDER_COINBASE_ORDER_CAP_USD = 5000
 
+export const SOLANA_STABLE_MINTS = {
+  USDC: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  USDT: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
+} as const
+
 export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
   '8453': { symbol: 'ETH', tokenAddress: '0x0000000000000000000000000000000000000000' },
   '1': { symbol: 'ETH', tokenAddress: '0x0000000000000000000000000000000000000000' },
