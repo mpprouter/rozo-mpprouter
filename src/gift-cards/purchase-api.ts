@@ -28,6 +28,7 @@
  *    (shown as review_required): procurement frozen, funds stay recorded, no
  *    reopen and no top-up.
  */
+import { passkeyClaimConfig } from './passkey-claim'
 import { admitNewGiftOrder, publicGiftOrders, publicOrderLimitReached } from './public-orders'
 import { SOLANA_STABLE_MINTS } from '../routes/native-sources'
 import { hash, type GiftEnv } from './auth'
@@ -105,7 +106,7 @@ export type Ctx = { kind: 'jws' | 'guest' | 'delegation' | 'anon'; guestDigest?:
 export interface PurchaseHost {
   store: DurableObjectStorage
   env: GiftEnv
-  authorizedBinding(owner: string): Promise<{ wallet: string } | null>
+  authorizedBinding(owner: string, publicPurchase?: boolean): Promise<{ wallet: string; generation: string } | null>
   slotFull(tx: DurableObjectStorage): Promise<boolean>
   releaseSlot(tx: DurableObjectStorage, id: string): Promise<void>
   supplier(): PilotSupplier
@@ -309,9 +310,9 @@ export class PurchaseLedger {
     return ctx.kind === 'guest' && !!ctx.guestDigest &&
       (publicGiftOrders(this.env) || this.env.GIFT_PILOT_GUEST_DIGESTS?.split(',').some(digest => digest.trim() === ctx.guestDigest) === true)
   }
-  private async eligibleBuyer(ctx: Ctx): Promise<{ wallet: string } | null> {
+  private async eligibleBuyer(ctx: Ctx): Promise<{ wallet: string; generation?: string } | null> {
     if (ctx.kind === 'guest') return this.guestAdmitted(ctx) ? { wallet: '' } : null
-    if (ctx.kind === 'jws') return this.host.authorizedBinding(ctx.owner)
+    if (ctx.kind === 'jws') return this.host.authorizedBinding(ctx.owner, true)
     if (ctx.kind === 'delegation') {
       const pinned = await this.store.get<string>('owner-wallet:' + ctx.owner)
       return pinned && pinned === ctx.wallet && allowlisted(this.env, ctx.wallet) ? { wallet: ctx.wallet } : null
@@ -655,7 +656,12 @@ export class PurchaseLedger {
       const a = await tx.get<Attempt>('pinv:' + q.attempt)
       if (!a || a.state !== 'created' || a.order_id || !a.invoice || a.invoice.invoice_id !== q.invoice_id || q.expires_at <= now()) return 'requote' as const
       if (await tx.get('managed-invoice:' + q.invoice_id)) return 'requote' as const
-      const eligible = ctx.kind === 'guest' ? this.guestAdmitted(ctx) : allowlisted(this.env, buyer.wallet)
+      let eligible = ctx.kind === 'guest' ? this.guestAdmitted(ctx) : allowlisted(this.env, buyer.wallet)
+      if (!eligible && ctx.kind === 'jws' && publicGiftOrders(this.env) && passkeyClaimConfig(this.env)) {
+        const binding = await tx.get<{ wallet: string; generation: string; expires: number }>('wallet:' + ctx.owner)
+        eligible = !!binding && binding.wallet === buyer.wallet && binding.generation === buyer.generation &&
+          binding.expires > now() && await tx.get('owner-wallet:' + ctx.owner) === buyer.wallet
+      }
       if (this.env.GIFT_NEW_ORDERS_PAUSED === 'true' || !eligible) return 'paused' as const
       const slots = await tx.get<string[]>('pilot-slots') ?? []
       let nextSlots: string[]

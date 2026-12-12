@@ -1,4 +1,4 @@
-import { admitNewGiftOrder } from './public-orders'
+import { admitNewGiftOrder, publicGiftOrders } from './public-orders'
 import { authenticate, authenticateOperator, hash, type GiftEnv } from './auth'
 import { REGIONS, WEEK, emptyRegion, type Region, type RegionTuple } from './catalog'
 import { approvedProducts, readBitrefillInventory } from './bitrefill-catalog'
@@ -315,9 +315,14 @@ export class GiftCardLedger {
       return result.authorized===true?'granted':result.authorized===false?'denied':'unknown'
     }catch{return 'unknown'}
   }
-  private async authorizedBinding(owner:string):Promise<Binding|null>{
+  private async authorizedBinding(owner:string,publicPurchase=false):Promise<Binding|null>{
     const active=await this.store.get<Binding>('wallet:'+owner)
-    if(!activeBinding(active,this.env))return null
+    if(!active || active.expires<=now())return null
+    if(!allowlisted(this.env,active.wallet)){
+      if(!publicPurchase||!publicGiftOrders(this.env)||!passkeyClaimConfig(this.env)||
+        !active.authority||active.authority.wallet_hash!==active.wallet||
+        await this.store.get<string>('owner-wallet:'+owner)!==active.wallet)return null
+    }
     // A synthetic verified wallet can never downgrade to a legacy local
     // challenge. Revalidate the source session for every new mutation.
     if(giftMode(this.env)==='pilot'||active.wallet.startsWith('verified-sim:')){
@@ -1521,7 +1526,7 @@ export class GiftCardLedger {
   private purchase():PurchaseLedger{
     return this.purchaseInstance??=new PurchaseLedger({
       store:this.store,env:this.env,
-      authorizedBinding:o=>this.authorizedBinding(o),
+      authorizedBinding:(o,publicPurchase)=>this.authorizedBinding(o,publicPurchase),
       slotFull:tx=>this.slotFull(tx),
       releaseSlot:(tx,id)=>this.releaseSlot(tx,id),
       supplier:()=>this.supplier(),
@@ -1658,7 +1663,8 @@ export class GiftCardLedger {
       if(!claim&&!walletActor&&path==='/wallet/bind-verified'&&req.method==='POST'){
         const ref=b.authority_ref
         if((mode!=='simulation'&&mode!=='pilot')||Object.keys(b).length!==1||!validAuthority(ref)||wallet!==this.walletFor(ref)||
-          !allowlisted(this.env,wallet)||!await this.authorityActive(ref))return err('NOT_FOUND',404)
+          (!allowlisted(this.env,wallet)&&!(mode==='pilot'&&publicGiftOrders(this.env)&&!!passkeyClaimConfig(this.env)))||
+          !await this.authorityActive(ref))return err('NOT_FOUND',404)
         const bound=await this.store.transaction(async tx=>{
           // Pilot: the owner (stable sub derived from the wallet hash by the
           // Landing BFF) is pinned to exactly one wallet hash for ever.

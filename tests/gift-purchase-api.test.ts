@@ -1064,6 +1064,33 @@ describe('guest pilot ownership', () => {
     expect((await f.api('POST', '/v1/quotes', { cred: alice, body: quoteBody(BRANDS[1]) })).status).toBe(404)
   })
 
+  it('opens v1 buying to a verified non-pilot wallet, with owner-only claim and no delegation privileges', async () => {
+    const f = await fixture({ GIFT_PUBLIC_ORDERS_ENABLED: 'true', GIFT_PILOT_WALLETS: WALLET2 })
+    expect((await f.api('GET', '/v1/catalog')).status).toBe(404)
+    const ref = await f.bind()
+    const { o } = await buy(f, BRANDS[0], { source: { chainId: '1500', tokenSymbol: 'USDC' } })
+    expect(o.next_action.payment.chainId).toBe('1500')
+    expect((await f.api('POST', '/v1/buyer/delegations', { body: { label: 'cli' } })).status).toBe(404)
+    f.authority.active.delete(JSON.stringify(ref))
+    expect((await f.api('POST', '/v1/quotes', { body: quoteBody(BRANDS[1]) })).status).toBe(404)
+    f.authority.active.add(JSON.stringify(ref))
+    f.env.GIFT_PILOT_PASSKEY_CLAIM_ENABLED = 'false'
+    expect((await f.api('GET', '/v1/catalog')).status).toBe(404)
+    f.env.GIFT_PILOT_PASSKEY_CLAIM_ENABLED = 'true'
+    f.env.GIFT_PUBLIC_ORDERS_ENABLED = 'false'
+    expect((await f.api('POST', '/v1/quotes', { body: quoteBody(BRANDS[1]) })).status).toBe(404)
+    expect((await f.api('GET', '/v1/orders/' + o.order_id)).status).toBe(200)
+    const row = f.rowOf(o.order_id)
+    payin(row); payoutCompleted(row); await f.webhook(row)
+    f.bitrefill.delivered.add(f.order(o.order_id).invoice.invoice_id)
+    await f.ledger.alarm()
+    const owner = await newPasskey(), other = await newPasskey()
+    f.landing.signers.set(b64(owner.id), { key: owner.keys.publicKey, wallet: WALLET })
+    f.landing.signers.set(b64(other.id), { key: other.keys.publicKey, wallet: WALLET2 })
+    expect((await claimCode(f, o.order_id, other)).status).toBe(404)
+    expect((await claimCode(f, o.order_id, owner)).json.code).toBe(FAKE_CODE)
+  })
+
   it('counts existing same-day orders, enforces the last site slot atomically, and rolls at midnight UTC', async () => {
     const f = await fixture({ GIFT_PUBLIC_ORDERS_ENABLED: 'true' })
     for (let i = 0; i < 99; i++) await f.store.put('o:historical' + i, { owner: 'customer-' + i, created: clock })
