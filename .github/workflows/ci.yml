@@ -19,23 +19,28 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (committed files only)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
           cache: 'npm'
 
-      # `npm ci` installs strictly from package-lock.json — reproducible,
+      # `npm ci --ignore-scripts` installs strictly from package-lock.json — reproducible,
       # and fails if lockfile and package.json drift.
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       # Type-check the whole project. This is the guard that catches a
       # committed import pointing at an uncommitted file.
