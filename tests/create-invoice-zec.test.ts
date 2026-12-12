@@ -542,6 +542,20 @@ describe('ZEC helpers', () => {
     expect(checkZecLinkExpiry('garbage', now).ok).toBe(false)
   })
 
+  it('reports the configured ZEC floor only for explicit below-minimum refusals', () => {
+    const data = { errorCode: 'AMOUNT_BELOW_MIN', minAmount: 5 }
+    const error = { code: 'amountTooLow', message: 'untrusted upstream detail' }
+    const body = JSON.stringify({ error, data })
+    expect(zecUpstreamError(400, body)).toEqual({
+      code: 'AMOUNT_BELOW_MIN',
+      message: 'The total including fees is below the ZEC minimum of $5. Pay with another coin.',
+    })
+    expect(zecUpstreamError(503, body)).toBeNull()
+    expect(zecUpstreamError(400, JSON.stringify({ data }))).toBeNull()
+    expect(zecUpstreamError(400, JSON.stringify({ error, data: { ...data, minAmount: 'unsafe' } }))?.message)
+      .not.toContain('unsafe')
+  })
+
   it('zecUpstreamError ignores 5xx and unknown codes', () => {
     expect(zecUpstreamError(500, JSON.stringify({ data: { errorCode: 'ZEC_NOT_ENABLED' } }))).toBeNull()
     expect(zecUpstreamError(400, 'not json')).toBeNull()
