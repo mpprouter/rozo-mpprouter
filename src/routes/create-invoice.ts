@@ -657,6 +657,7 @@ export type CreateInvoiceErrorCode =
   // A shielded order has no refund path: refund_address must not be sent with it.
   | 'ZEC_SHIELDED_REFUND_ADDRESS_NOT_APPLICABLE'
   | 'ZEC_NOT_ENABLED'
+  | 'AMOUNT_BELOW_MIN'
   | 'QUOTE_DRIFT'
   | 'ZEC_REQUIRES_EXACT_OUT'
   | 'REFUND_ADDRESS_MISMATCH'
@@ -1019,6 +1020,16 @@ export function zecUpstreamError(
     body = JSON.parse(text)
   } catch {
     return null
+  }
+  // Custody validates the configured minimum on the total including fees.
+  // Only this explicit rejection is actionable, never mask a service error.
+  if (status === 400 && body?.error?.code === 'amountTooLow' && body?.data?.errorCode === 'AMOUNT_BELOW_MIN') {
+    const min = body.data.minAmount
+    const floor = typeof min === 'number' && Number.isFinite(min) && min > 0 ? ' of $' + min : ''
+    return {
+      code: 'AMOUNT_BELOW_MIN',
+      message: 'The total including fees is below the ZEC minimum' + floor + '. Pay with another coin.',
+    }
   }
   const candidates = [body?.data?.errorCode, body?.error?.code, body?.errorCode, body?.code]
   const code = candidates.find((c) => typeof c === 'string' && ZEC_PASSTHROUGH_CODES.has(c))
