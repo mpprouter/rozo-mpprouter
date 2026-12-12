@@ -1,0 +1,24 @@
+{
+  "name": "mpprouter-agentrail-swarm-example",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AgentRail + Soroban Swarm Allowance budget & freeze guardrails for MPP Router Stellar USDC calls.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "demo:free": "tsx src/demo-free.ts",
+    "demo:paid": "tsx src/demo-paid.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "16.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.0.0",
+    "tsx": "4.21.0",
+    "typescript": "5.6.0"
+  }
+}
