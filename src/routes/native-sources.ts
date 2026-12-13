@@ -19,7 +19,7 @@
 // the chain (isBtcOnchain).
 import { decodeSegwitAddress } from './bech32'
 
-export type NativeSymbol = 'ETH' | 'BNB' | 'POL' | 'SOL' | 'ZEC' | 'BTC'
+export type NativeSymbol = 'ETH' | 'BNB' | 'POL' | 'SOL' | 'ZEC' | 'BTC' | 'LTC' | 'DOGE' | 'BCH'
 
 /** Stablecoin sources every checkout accepts (moved from create-invoice so the
  * quote route can report the same table without an import cycle). */
@@ -78,6 +78,8 @@ export function stableTokensFor(chainId: string, allowed: ReadonlySet<string> = 
 }
 
 
+const nativeKey = (chainId: string, d: NativeSourceDef) => `${d.symbol}@${chainId}`
+
 export interface NativeSourceDef {
   symbol: NativeSymbol
   tokenAddress: string
@@ -91,6 +93,13 @@ export interface NativeSourceDef {
   refundAddressRequired?: boolean
   /** Opened only through NATIVE_SOURCES_BETA + `?beta=<symbol>`. */
   beta?: boolean
+  /**
+   * Pays only OpenRouter Coinbase invoices (isOpenRouterQuote) or an internal
+   * rozotest_ invoice; every other merchant, Stripe, Bitrefill and gift cards
+   * refuse it. The coin's own maxUsd is its whole cap (NATIVE_MAX_USD neither
+   * raises nor lowers it), like ZEC.
+   */
+  openRouterOnly?: boolean
 }
 
 /**
@@ -133,6 +142,14 @@ export const ZEC_MAX_USD = 4999.99
  * keeps ORDER_CAP_USD.
  */
 export const FUNDER_COINBASE_ORDER_CAP_USD = 5000
+
+/**
+ * Per-order cap on callerPays (fee included) for the NEAR 1Click pilot coins
+ * LTC, DOGE and BCH (founder 2026-12-13, OpenRouter only). A code constant,
+ * not a var (the Worker is at its text-variable limit); keep it equal to the
+ * rozo-intents-api per-coin cap for chains 9001 / 9003 / 9004.
+ */
+export const NEAR_PILOT_MAX_USD = 500
 
 export const SOLANA_STABLE_MINTS = {
   USDC: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
@@ -185,6 +202,64 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
     refundAddressRequired: false,
     beta: true,
   },
+  // NEAR 1Click pilot coins (founder 2026-12-13: "bch, ltc, doge only detect
+  // pay in and bridge out ... only for pay openrouter first"). Same rail as
+  // near ZEC: the payer sends the coin to a single-use 1Click deposit
+  // address, 1Click swaps it EXACT_OUTPUT to Base USDC and refunds to the
+  // payer's own address (refund_address, mandatory, checksum-verified in
+  // utxo-refund-address.ts). Rozo holds no wallet for these coins. Internal
+  // chain ids from rozo-intents-api shared/native-create-protocol.ts. Beta
+  // only (NATIVE_SOURCES_BETA + `?beta=ltc|doge|bch`), OpenRouter invoices
+  // and rozotest_ invoices only. etaSeconds is a display estimate.
+  '9001': {
+    symbol: 'LTC',
+    tokenAddress: '',
+    provider: 'near',
+    maxUsd: NEAR_PILOT_MAX_USD,
+    etaSeconds: 900,
+    refundAddressRequired: true,
+    beta: true,
+    openRouterOnly: true,
+  },
+  '9003': {
+    symbol: 'DOGE',
+    tokenAddress: '',
+    provider: 'near',
+    maxUsd: NEAR_PILOT_MAX_USD,
+    etaSeconds: 600,
+    refundAddressRequired: true,
+    beta: true,
+    openRouterOnly: true,
+  },
+  '9004': {
+    symbol: 'BCH',
+    tokenAddress: '',
+    provider: 'near',
+    maxUsd: NEAR_PILOT_MAX_USD,
+    etaSeconds: 3600,
+    refundAddressRequired: true,
+    beta: true,
+    openRouterOnly: true,
+  },
+}
+
+/**
+ * True for a NEAR 1Click pilot coin (LTC@9001, DOGE@9003, BCH@9004): it may
+ * pay only an OpenRouter Coinbase invoice or an internal rozotest_ invoice.
+ * Unknown chain / symbol is false.
+ */
+export function isOpenRouterOnlyNativeSource(chainId: unknown, tokenSymbol: unknown): boolean {
+  const def = NATIVE_SOURCE_DEFS[String(chainId ?? '')]
+  return !!def && !!def.openRouterOnly && def.symbol === String(tokenSymbol ?? '').toUpperCase()
+}
+
+/** `allowed` without the OpenRouter-only coins (for a quote whose merchant is not OpenRouter). */
+export function withoutOpenRouterOnlySources(allowed: ReadonlySet<string>): ReadonlySet<string> {
+  const out = new Set(allowed)
+  for (const [chainId, d] of Object.entries(NATIVE_SOURCE_DEFS)) {
+    if (d.openRouterOnly) out.delete(nativeKey(chainId, d))
+  }
+  return out
 }
 
 // ── On-chain BTC (chain 9000, Beta) ─────────────────────────────────────────
@@ -302,7 +377,6 @@ export function looksLikeBtcOnchainAddress(addr: unknown): boolean {
   return /^(bc1|tb1|bcrt1)[0-9a-z]{8,90}$/i.test(addr) || /^[13][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(addr)
 }
 
-const nativeKey = (chainId: string, d: NativeSourceDef) => `${d.symbol}@${chainId}`
 
 // ── ZEC rail (ZEC_RAIL var) ─────────────────────────────────────────────────
 //
@@ -635,12 +709,13 @@ export function nativeMaxUsd(raw: string | undefined): number {
 /**
  * Cap for one native coin: the lower of its own maxUsd and NATIVE_MAX_USD.
  * ZEC is the exception: its cap is its own maxUsd (ZEC_MAX_USD) on both
- * rails, and NATIVE_MAX_USD neither raises nor lowers it.
+ * rails, and NATIVE_MAX_USD neither raises nor lowers it. The OpenRouter-only
+ * pilot coins (LTC, DOGE, BCH) are the same: exactly NEAR_PILOT_MAX_USD.
  */
 export function nativeMaxUsdFor(chainId: string, raw: string | undefined, zecRail: ZecRailMode = 'near'): number {
   const def = nativeSourceDef(chainId, zecRail)
   const own = def?.maxUsd
-  if (def?.symbol === 'ZEC' && typeof own === 'number' && own > 0) return own
+  if ((def?.symbol === 'ZEC' || def?.openRouterOnly) && typeof own === 'number' && own > 0) return own
   const global = nativeMaxUsd(raw)
   return typeof own === 'number' && own > 0 ? Math.min(own, global) : global
 }

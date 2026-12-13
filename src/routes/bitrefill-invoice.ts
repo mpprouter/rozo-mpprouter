@@ -18,7 +18,7 @@ import { forwardedClientHintHeader, withForwardedClientHint } from './client-hin
 import { relayUpstreamRateLimit } from './upstream-rate-limit'
 import { intentsReadBase, isIntentsPaymentNotFound } from './intents-base'
 import { deviceIdField } from './device-id-forward'
-import { isBtcOnchain, isNativeSymbol, nativeMaxUsdFor, parseNativeSources } from './native-sources'
+import { isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, nativeMaxUsdFor, parseNativeSources } from './native-sources'
 import {
   CHECKOUT_PRICING_VERSION,
   type CheckoutPricing,
@@ -267,6 +267,12 @@ export async function handleBitrefillDirectCreate(
   // for finality, longer than a 60-minute Bitrefill invoice can safely spare.
   if (isCeloChain(source.chainId)) {
     return fail(400, 'UNSUPPORTED_SOURCE', 'Celo is not available for Bitrefill invoices.')
+  }
+  // LTC / DOGE / BCH (NEAR 1Click pilot) pay OpenRouter invoices only. Beta
+  // coins are never in NATIVE_SOURCES, so resolveSource already refuses them;
+  // kept explicit.
+  if (isOpenRouterOnlyNativeSource(source.chainId, source.tokenSymbol)) {
+    return fail(400, 'UNSUPPORTED_SOURCE', `${source.tokenSymbol} is not available for Bitrefill invoices.`)
   }
   if (isNativeSymbol(source.chainId, source.tokenSymbol) && Number(amount) > nativeMaxUsdFor(source.chainId, env.NATIVE_MAX_USD)) {
     return fail(400, 'AMOUNT_OUT_OF_RANGE', `Native coin payment is limited to $${nativeMaxUsdFor(source.chainId, env.NATIVE_MAX_USD)} per invoice. Pay with USDC/USDT instead.`)
@@ -687,6 +693,11 @@ export async function handleBitrefillFunderCreate(
   }
   if (source.tokenSymbol === 'ZEC') {
     return fail(400, 'UNSUPPORTED_SOURCE', 'ZEC is not available for Bitrefill invoices.')
+  }
+  // LTC / DOGE / BCH (NEAR 1Click pilot) pay OpenRouter invoices only (kept
+  // explicit; resolveSource already refuses beta coins here).
+  if (isOpenRouterOnlyNativeSource(source.chainId, source.tokenSymbol)) {
+    return fail(400, 'UNSUPPORTED_SOURCE', `${source.tokenSymbol} is not available for Bitrefill invoices.`)
   }
   // On-chain BTC (chain 9000, Beta) is never offered here (beta coins are not
   // in NATIVE_SOURCES, so resolveSource already refuses it; kept explicit).

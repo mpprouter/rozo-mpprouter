@@ -45,7 +45,7 @@ import {
 } from './delegations'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { BITREFILL_FEE_BPS, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
-import { STABLE_SOURCES, parseNativeSources, supportedSources, isBtcOnchain } from '../routes/native-sources'
+import { STABLE_SOURCES, parseNativeSources, supportedSources, isBtcOnchain, isOpenRouterOnlyNativeSource } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 
 const OPENROUTER_APP_ID = 'merchant_openrouter'
@@ -144,13 +144,13 @@ function solanaDecimals(symbol: string, mint: unknown): number | undefined {
 const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase()
 const absent = (v: unknown) => v === undefined || v === null || v === ''
 
-/** Sources this merchant accepts: the funder model's restrictions (no Celo, ZEC, on-chain BTC). */
+/** Sources this merchant accepts: the funder model's restrictions (no Celo, ZEC, on-chain BTC, OpenRouter-only LTC / DOGE / BCH). */
 export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }): Record<string, string[]> {
   const all = supportedSources(STABLE_SOURCES, parseNativeSources(env.NATIVE_SOURCES))
   const out: Record<string, string[]> = {}
   for (const [chain, tokens] of Object.entries(all)) {
     if (chain === CELO_CHAIN) continue
-    const t = tokens.filter(s => s !== 'ZEC' && !isBtcOnchain(chain, s))
+    const t = tokens.filter(s => s !== 'ZEC' && !isBtcOnchain(chain, s) && !isOpenRouterOnlyNativeSource(chain, s))
     if (t.length) out[chain] = t
   }
   out.lightning = ['BTC']

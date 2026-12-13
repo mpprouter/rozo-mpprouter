@@ -428,7 +428,8 @@ export interface Env extends GiftEnv {
   // ROZO_TEST_LINK_SECRET signs internal
   // rozotest_ invoices (unset = test invoices rejected).
   NATIVE_SOURCES?: string
-  // Beta native coins ("ZEC@9133"), opened only for requests with ?beta=<symbol>.
+  // Beta native coins ("ZEC@9133", "BTC@9000"; pilot "LTC@9001", "DOGE@9003",
+  // "BCH@9004", OpenRouter invoices only), opened only for requests with ?beta=<symbol>.
   NATIVE_SOURCES_BETA?: string
   /** Expected rail for new ZEC orders: 'near' (default) | 'custody'. */
   ZEC_RAIL?: string

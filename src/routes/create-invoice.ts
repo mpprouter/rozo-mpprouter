@@ -77,6 +77,7 @@ import {
   looksLikeBtcOnchainAddress,
   TEST_MERCHANT_NAME,
   isNativeSymbol,
+  isOpenRouterOnlyNativeSource,
   isTestPaymentId,
   nativeMaxUsdFor,
   orderCapUsdFor,
@@ -102,6 +103,7 @@ import {
   type ZecRailMode,
 } from './native-sources'
 import { normalizeContactEmail } from './contact-email'
+import { resolveUtxoRefundAddress, type NearPilotSymbol } from './utxo-refund-address'
 import {
   acquireCheckoutLease,
   fenceBeforeWrite,
@@ -669,6 +671,13 @@ export type CreateInvoiceErrorCode =
   | 'ZEC_CAPACITY_BUSY'
   | 'ZEC_PAUSED'
   | 'ZEC_MONITOR_STALE'
+  // NEAR 1Click pilot coins (LTC, DOGE, BCH): per-coin equivalents of
+  // ZEC_NOT_ENABLED / ZEC_REQUIRES_EXACT_OUT, passed through from
+  // rozo-intents-api (nearPilotUpstreamError); the neutral ZEC codes above
+  // (REFUND_ADDRESS_REQUIRED, MERCHANT_LINK_EXPIRES_TOO_SOON, QUOTE_DRIFT,
+  // EXCEEDS_LIMIT) keep their meaning for these coins.
+  | `${NearPilotSymbol}_NOT_ENABLED`
+  | `${NearPilotSymbol}_REQUIRES_EXACT_OUT`
   // On-chain BTC (chain 9000, Beta): rozo-intents-api refusals passed through (BTC_PASSTHROUGH_CODES).
   | 'BTC_NOT_ENABLED'
   | 'BTC_APP_NOT_ALLOWED'
@@ -1045,6 +1054,54 @@ export function zecUpstreamError(
 }
 
 /**
+ * Neutral codes a NEAR pilot coin create may answer with (same meaning as for
+ * ZEC; rozo-intents-api near_direct path for chains 9001 / 9003 / 9004).
+ * Anything else it may answer (ROUTE_NOT_SUPPORTED_BY_PROVIDER,
+ * NEAR_QUOTE_UNREADABLE, NEAR_QUOTE_FAILED, NEAR_HUB_UNCONFIGURED,
+ * FEE_EXCEEDS_AMOUNT) falls through to the generic handling, exactly as it
+ * does for ZEC.
+ */
+const NEAR_PILOT_NEUTRAL_CODES: ReadonlySet<string> = new Set([
+  'REFUND_ADDRESS_REQUIRED',
+  'MERCHANT_LINK_EXPIRES_TOO_SOON',
+  'QUOTE_DRIFT',
+  'EXCEEDS_LIMIT',
+])
+
+/**
+ * The upstream refusal of a failed LTC / DOGE / BCH create (NEAR 1Click
+ * pilot), or null. Same statuses and body shape as zecUpstreamError, but only
+ * the coin's own codes (`<SYMBOL>_NOT_ENABLED`, `<SYMBOL>_REQUIRES_EXACT_OUT`)
+ * and the neutral ones pass through: a ZEC_* code on a non-ZEC order is never
+ * shown to the payer (it falls through to the generic handling). ZEC's own
+ * answers are untouched (zecUpstreamError).
+ */
+export function nearPilotUpstreamError(
+  symbol: NearPilotSymbol,
+  status: number,
+  text: string,
+): { code: CreateInvoiceErrorCode; message: string } | null {
+  if (!isZecRefusalStatus(status)) return null
+  let body: any
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const own = new Set([`${symbol}_NOT_ENABLED`, `${symbol}_REQUIRES_EXACT_OUT`])
+  const candidates = [body?.data?.errorCode, body?.error?.code, body?.errorCode, body?.code]
+  const code = candidates.find((c) => typeof c === 'string' && (own.has(c) || NEAR_PILOT_NEUTRAL_CODES.has(c)))
+  if (!code) return null
+  const rawMessage = body?.error?.message ?? body?.message
+  const upstream = typeof rawMessage === 'string' && rawMessage ? rawMessage.substring(0, 300) : null
+  const notEnabled = code === `${symbol}_NOT_ENABLED` || code === `${symbol}_REQUIRES_EXACT_OUT`
+  return {
+    code: code as CreateInvoiceErrorCode,
+    message: upstream ?? (notEnabled ? `${symbol} payments are not available for this order. Pay with another coin.` : code),
+  }
+}
+
+/**
  * Metadata key holding the SHA-256 (hex) of the ZEC refund address an order
  * was created with. rozo-intents-api keeps the address itself only in
  * metadata.internal.zec_refund_address, which every API response strips, so
@@ -1118,8 +1175,13 @@ export async function refundAddressReuseBlock(
   }
   if (matches) return null
   const expiresAt: string | null = row?.expiresAt ?? null
+  // The pilot coins (LTC, DOGE, BCH) name themselves; ZEC's wording is unchanged.
+  const rowCoin =
+    rowSource.chainId !== null && isOpenRouterOnlyNativeSource(rowSource.chainId, rowSource.tokenSymbol)
+      ? String(rowSource.tokenSymbol).toUpperCase()
+      : 'ZEC'
   const message =
-    'An unpaid ZEC order already exists for this payment link with a refund address ' +
+    `An unpaid ${rowCoin} order already exists for this payment link with a refund address ` +
     (bound ? 'different from the one submitted' : 'that cannot be verified') +
     '. Its refund address cannot be changed. Pay that order only if you control its ' +
     'refund address, otherwise wait for it to expire' +
@@ -2201,7 +2263,25 @@ async function handleCreateInvoiceTimed(
       link_id_detected,
     })
   }
-  if (refundAddressCoin && (refundAddressMandatory || refundAddressGiven)) {
+  // NEAR 1Click pilot coins (LTC@9001, DOGE@9003, BCH@9004): near rail only
+  // whatever ZEC_RAIL says, refund address mandatory and checksum-verified
+  // per coin (never defaulted, never a Rozo address), OpenRouter invoices
+  // and rozotest_ invoices only (checked once the merchant is known).
+  const nearPilotCoin = isOpenRouterOnlyNativeSource(source.chainId, source.tokenSymbol)
+    ? (source.tokenSymbol as NearPilotSymbol)
+    : null
+  if (nearPilotCoin) {
+    const r = await resolveUtxoRefundAddress(nearPilotCoin, rawRefundAddress)
+    if (!r.ok) {
+      return errorResponse(400, {
+        code: r.code,
+        message: r.message,
+        normalized_input: normalized,
+        link_id_detected,
+      })
+    }
+    refundAddress = r.address
+  } else if (refundAddressCoin && (refundAddressMandatory || refundAddressGiven)) {
     const r = resolveRefundAddress(rawRefundAddress)
     if (!r.ok) {
       return errorResponse(400, {
@@ -2392,6 +2472,19 @@ async function handleCreateInvoiceTimed(
       code: 'QUOTE_FETCH_FAILED',
       message: 'Quote response missing invoice.amount or merchant.',
       hint: JSON.stringify(quote).substring(0, 300),
+      normalized_input: normalized,
+      link_id_detected,
+    })
+  }
+  // OpenRouter only (founder 2026-12-13, "only for pay openrouter first"):
+  // a pilot coin pays an OpenRouter Coinbase invoice (the merchant name from
+  // the server-side quote or its signed receipt, the same matcher XMR uses,
+  // Venice NOT included) or an internal rozotest_ invoice. Refused before any
+  // order read or write.
+  if (nearPilotCoin && testInvoiceCents === null && !isOpenRouterQuote(merchantName)) {
+    return errorResponse(400, {
+      code: 'UNSUPPORTED_SOURCE',
+      message: `${nearPilotCoin} (Beta) can only pay OpenRouter invoices. Pay with USDC/USDT instead.`,
       normalized_input: normalized,
       link_id_detected,
     })
@@ -3306,7 +3399,11 @@ async function handleCreateInvoiceTimed(
       testInvoiceCents !== null
         ? new Date(Date.now() + TEST_INVOICE_LINK_LIFE_MS).toISOString()
         : await linkExpiresAtPromise
-    const check = checkZecLinkExpiry(linkExpiry, Date.now(), zecMinLinkLifeMs(zecRail))
+    // The pilot coins always take the near rail, so they always need the near
+    // floor (75 min), never the custody one ZEC_RAIL may select for ZEC.
+    const check = nearPilotCoin
+      ? checkZecLinkExpiry(linkExpiry, Date.now(), ZEC_MIN_LINK_LIFE_MS, nearPilotCoin)
+      : checkZecLinkExpiry(linkExpiry, Date.now(), zecMinLinkLifeMs(zecRail))
     if (!check.ok) {
       return errorResponse(400, {
         code: 'MERCHANT_LINK_EXPIRES_TOO_SOON',
@@ -3501,7 +3598,18 @@ async function handleCreateInvoiceTimed(
         })
       }
     }
-    if (zecCoin) {
+    if (nearPilotCoin) {
+      const pilotErr = nearPilotUpstreamError(nearPilotCoin, intentsResp.status, intentsText)
+      if (pilotErr) {
+        return errorResponse(intentsResp.status, {
+          code: pilotErr.code,
+          message: pilotErr.message,
+          upstream_status: intentsResp.status,
+          normalized_input: normalized,
+          link_id_detected,
+        })
+      }
+    } else if (zecCoin) {
       const zecErr = zecUpstreamError(intentsResp.status, intentsText)
       if (zecErr) {
         return errorResponse(intentsResp.status, {
