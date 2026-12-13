@@ -26,6 +26,7 @@ import {
 import { handleQuoteInvoice } from '../src/routes/pay-invoice-admin'
 import { handleRozoWebhook } from '../src/routes/webhook'
 import { allowedSources } from '../src/gift-cards/purchase-api'
+import { classifyCreateFailure } from '../src/routes/create-failure-alert'
 import {
   ALL_NATIVE_SOURCES,
   BETA_NATIVE_SOURCES,
@@ -709,33 +710,115 @@ describe('existing-order reuse binds the refund address per coin', () => {
   }
 })
 
-describe('upstream refusals', () => {
-  it('per-coin and neutral codes pass through with their status; ZEC_* codes do not', async () => {
-    for (const p of PILOT) {
-      const cases: Array<[number, any, string]> = [
-        [403, { error: { code: `${p.sym}_NOT_ENABLED`, message: 'off' }, data: { errorCode: `${p.sym}_NOT_ENABLED` } }, `${p.sym}_NOT_ENABLED`],
-        [400, { error: { code: 'QUOTE_DRIFT', message: 'drift' }, data: { errorCode: 'QUOTE_DRIFT' } }, 'QUOTE_DRIFT'],
-        [400, { error: { code: 'amountTooHigh', message: 'too high' }, data: { errorCode: 'EXCEEDS_LIMIT' } }, 'EXCEEDS_LIMIT'],
-        [400, { error: { code: 'REFUND_ADDRESS_REQUIRED', message: 'bad refund' } }, 'REFUND_ADDRESS_REQUIRED'],
-        [400, { error: { code: 'amountTooLow', message: 'low' }, data: { errorCode: 'AMOUNT_BELOW_MIN', minAmount: 5 } }, 'AMOUNT_BELOW_MIN'],
+describe('upstream refusals (rozo-intents-api #1317 vocabulary)', () => {
+  const ZEC_SRC = { chainId: '9133', tokenSymbol: 'ZEC' }
+  const T1 = 't1Rv4exT7bqhZqi2j7xz8bUHDMxwosrjADU'
+  const create = (p: (typeof PILOT)[number]) =>
+    post(handleCreateInvoice, { payment_id: SESSION_ID, source: src(p), refund_address: p.refund }, { query: beta(p) })
+  const createZec = () =>
+    post(handleCreateInvoice, { payment_id: SESSION_ID, source: ZEC_SRC, refund_address: T1 }, { query: '?beta=zec' })
+
+  for (const p of PILOT) {
+    it(`${p.sym}: the coin's own and the neutral codes pass through with the upstream status and message`, async () => {
+      const cases: Array<[number, any, string, string]> = [
+        [403, { error: { code: `${p.sym}_NOT_ENABLED`, message: `${p.sym} is not enabled` }, data: { errorCode: `${p.sym}_NOT_ENABLED` } }, `${p.sym}_NOT_ENABLED`, `${p.sym} is not enabled`],
+        [400, { error: { code: 'invalidRequest', message: 'exactOut only' }, data: { errorCode: `${p.sym}_REQUIRES_EXACT_OUT` } }, `${p.sym}_REQUIRES_EXACT_OUT`, 'exactOut only'],
+        [400, { error: { code: 'REFUND_ADDRESS_REQUIRED', message: 'refund address invalid' } }, 'REFUND_ADDRESS_REQUIRED', 'refund address invalid'],
+        [400, { error: { code: 'MERCHANT_LINK_EXPIRES_TOO_SOON', message: 'soon' } }, 'MERCHANT_LINK_EXPIRES_TOO_SOON', 'soon'],
+        [400, { error: { code: 'QUOTE_DRIFT', message: 'drift' }, data: { errorCode: 'QUOTE_DRIFT' } }, 'QUOTE_DRIFT', 'drift'],
+        [400, { error: { code: 'amountTooHigh', message: 'too high' }, data: { errorCode: 'EXCEEDS_LIMIT' } }, 'EXCEEDS_LIMIT', 'too high'],
       ]
-      for (const [code, body, expected] of cases) {
-        createAnswer = () => new Response(JSON.stringify(body), { status: code })
-        const r = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: src(p), refund_address: p.refund }, { query: beta(p) })
-        expect(r.status, `${p.sym} ${expected}`).toBe(code)
+      for (const [status, body, expected, message] of cases) {
+        createAnswer = () => new Response(JSON.stringify(body), { status })
+        const r = await create(p)
+        expect(r.status, `${p.sym} ${expected}`).toBe(status)
         expect(r.json.code).toBe(expected)
-        if (expected === 'AMOUNT_BELOW_MIN') expect(r.json.message).toContain(`${p.sym} minimum of $5`)
+        expect(r.json.message).toBe(message)
+        expect(r.json.upstream_status).toBe(status)
       }
-      createAnswer = () => new Response(JSON.stringify({ data: { errorCode: 'ZEC_NOT_ENABLED' } }), { status: 403 })
-      const zecCode = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: src(p), refund_address: p.refund }, { query: beta(p) })
-      expect(zecCode.json.code).not.toBe('ZEC_NOT_ENABLED')
+    })
+
+    if (p.sym === 'LTC') {
+      it('LTC: an upstream MWEB refusal (REFUND_ADDRESS_REQUIRED, details.reason mweb) passes through', async () => {
+        createAnswer = () => new Response(JSON.stringify({
+          error: { code: 'REFUND_ADDRESS_REQUIRED', message: 'MWEB addresses cannot receive refunds', details: { reason: 'mweb' } },
+        }), { status: 400 })
+        const r = await create(p)
+        expect(r.status).toBe(400)
+        expect(r.json.code).toBe('REFUND_ADDRESS_REQUIRED')
+        expect(r.json.message).toBe('MWEB addresses cannot receive refunds')
+      })
     }
+
+    it(`${p.sym}: a code with no upstream message gets the router fallback`, async () => {
+      createAnswer = () => new Response(JSON.stringify({ data: { errorCode: `${p.sym}_NOT_ENABLED` } }), { status: 403 })
+      const r = await create(p)
+      expect(r.json.message).toBe(`${p.sym} payments are not available for this order. Pay with another coin.`)
+    })
+
+    // Same treatment as ZEC today: none of these is passed through for ZEC
+    // (generic 502 INTENTS_API_FAILED, create_http_error). Compared against a
+    // ZEC create answered with the identical body.
+    for (const [status, extra] of [
+      [400, 'ROUTE_NOT_SUPPORTED_BY_PROVIDER'],
+      [502, 'NEAR_QUOTE_UNREADABLE'],
+      [502, 'NEAR_QUOTE_FAILED'],
+      [400, 'NEAR_QUOTE_FAILED'], // 1Click "amount too low" surfaces as NEAR_QUOTE_FAILED
+      [500, 'NEAR_HUB_UNCONFIGURED'],
+      [400, 'FEE_EXCEEDS_AMOUNT'],
+      // Never emitted on this path; not pre-allowed either.
+      [403, 'NATIVE_NOT_ENABLED'],
+      [403, 'DOGE_NOT_ENABLED_X'],
+    ] as Array<[number, string]>) {
+      it(`${p.sym}: ${extra} (${status}) is handled exactly like ZEC (generic 502)`, async () => {
+        const body = { error: { code: extra, message: 'upstream detail' }, data: { errorCode: extra } }
+        createAnswer = () => new Response(JSON.stringify(body), { status })
+        const pilot = await create(p)
+        const zec = await createZec()
+        expect(pilot.status).toBe(zec.status)
+        expect(pilot.json.code).toBe(zec.json.code)
+        expect(pilot.json.stage).toBe(zec.json.stage)
+        expect(pilot.json.message).toBe(zec.json.message)
+        expect(pilot.json.hint).toBe(zec.json.hint)
+        expect(classifyCreateFailure(pilot.status, pilot.json)).toEqual(classifyCreateFailure(zec.status, zec.json))
+        // Pin today's ZEC answer so a change to it is noticed.
+        expect(zec.status).toBe(502)
+        expect(zec.json.code).toBe('INTENTS_API_FAILED')
+        expect(zec.json.stage).toBe('create_http_error')
+        expect(zec.json.message).toBe(`Rozo intents API returned ${status}.`)
+      })
+    }
+    it(`${p.sym}: a ZEC_NOT_ENABLED body is not shown on a ${p.sym} order (generic 502)`, async () => {
+      createAnswer = () => new Response(JSON.stringify({ data: { errorCode: 'ZEC_NOT_ENABLED' } }), { status: 403 })
+      const r = await create(p)
+      expect(r.status).toBe(502)
+      expect(r.json.code).toBe('INTENTS_API_FAILED')
+    })
+    it(`${p.sym}: an AMOUNT_BELOW_MIN body is not pre-allowed (generic 502)`, async () => {
+      createAnswer = () => new Response(JSON.stringify({ error: { code: 'amountTooLow', message: 'low' }, data: { errorCode: 'AMOUNT_BELOW_MIN', minAmount: 5 } }), { status: 400 })
+      const r = await create(p)
+      expect(r.status).toBe(502)
+      expect(r.json.code).toBe('INTENTS_API_FAILED')
+    })
+  }
+
+  it('failure alerts: the passed-through pilot codes are user-caused like their ZEC equivalents', () => {
+    for (const sym of ['LTC', 'DOGE', 'BCH']) {
+      for (const [code, status] of [[`${sym}_NOT_ENABLED`, 403], [`${sym}_REQUIRES_EXACT_OUT`, 400]] as const) {
+        const v = classifyCreateFailure(status, { code, error: code, message: 'm', upstream_status: status })
+        expect(v.alert, code).toBe(false)
+        expect(v.code).toBe(code)
+      }
+    }
+    expect(classifyCreateFailure(403, { code: 'ZEC_NOT_ENABLED', upstream_status: 403 }).alert).toBe(false)
   })
 
   it('pure helpers: another coin\'s code is not passed; ZEC helper unchanged', () => {
     const body = (c: string) => JSON.stringify({ data: { errorCode: c } })
     expect(nearPilotUpstreamError('LTC', 403, body('DOGE_NOT_ENABLED'))).toBeNull()
     expect(nearPilotUpstreamError('LTC', 403, body('ZEC_NOT_ENABLED'))).toBeNull()
+    expect(nearPilotUpstreamError('LTC', 403, body('NATIVE_NOT_ENABLED'))).toBeNull()
+    expect(nearPilotUpstreamError('LTC', 400, JSON.stringify({ error: { code: 'amountTooLow' }, data: { errorCode: 'AMOUNT_BELOW_MIN' } }))).toBeNull()
     expect(nearPilotUpstreamError('LTC', 500, body('LTC_NOT_ENABLED'))).toBeNull()
     expect(nearPilotUpstreamError('LTC', 403, body('LTC_NOT_ENABLED'))).toEqual({ code: 'LTC_NOT_ENABLED', message: 'LTC payments are not available for this order. Pay with another coin.' })
     expect(zecUpstreamError(403, body('ZEC_NOT_ENABLED'))?.code).toBe('ZEC_NOT_ENABLED')

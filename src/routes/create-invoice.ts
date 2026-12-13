@@ -674,10 +674,9 @@ export type CreateInvoiceErrorCode =
   // ZEC_NOT_ENABLED / ZEC_REQUIRES_EXACT_OUT, passed through from
   // rozo-intents-api (nearPilotUpstreamError); the neutral ZEC codes above
   // (REFUND_ADDRESS_REQUIRED, MERCHANT_LINK_EXPIRES_TOO_SOON, QUOTE_DRIFT,
-  // EXCEEDS_LIMIT, AMOUNT_BELOW_MIN) keep their meaning for these coins.
+  // EXCEEDS_LIMIT) keep their meaning for these coins.
   | `${NearPilotSymbol}_NOT_ENABLED`
   | `${NearPilotSymbol}_REQUIRES_EXACT_OUT`
-  | 'NATIVE_NOT_ENABLED'
   // On-chain BTC (chain 9000, Beta): rozo-intents-api refusals passed through (BTC_PASSTHROUGH_CODES).
   | 'BTC_NOT_ENABLED'
   | 'BTC_APP_NOT_ALLOWED'
@@ -1053,13 +1052,19 @@ export function zecUpstreamError(
   }
 }
 
-/** Neutral codes a NEAR pilot coin create may answer with (same meaning as for ZEC). */
+/**
+ * Neutral codes a NEAR pilot coin create may answer with (same meaning as for
+ * ZEC; rozo-intents-api near_direct path for chains 9001 / 9003 / 9004).
+ * Anything else it may answer (ROUTE_NOT_SUPPORTED_BY_PROVIDER,
+ * NEAR_QUOTE_UNREADABLE, NEAR_QUOTE_FAILED, NEAR_HUB_UNCONFIGURED,
+ * FEE_EXCEEDS_AMOUNT) falls through to the generic handling, exactly as it
+ * does for ZEC.
+ */
 const NEAR_PILOT_NEUTRAL_CODES: ReadonlySet<string> = new Set([
   'REFUND_ADDRESS_REQUIRED',
   'MERCHANT_LINK_EXPIRES_TOO_SOON',
   'QUOTE_DRIFT',
   'EXCEEDS_LIMIT',
-  'NATIVE_NOT_ENABLED',
 ])
 
 /**
@@ -1082,21 +1087,13 @@ export function nearPilotUpstreamError(
   } catch {
     return null
   }
-  if (status === 400 && body?.error?.code === 'amountTooLow' && body?.data?.errorCode === 'AMOUNT_BELOW_MIN') {
-    const min = body.data.minAmount
-    const floor = typeof min === 'number' && Number.isFinite(min) && min > 0 ? ' of $' + min : ''
-    return {
-      code: 'AMOUNT_BELOW_MIN',
-      message: `The total including fees is below the ${symbol} minimum${floor}. Pay with another coin.`,
-    }
-  }
   const own = new Set([`${symbol}_NOT_ENABLED`, `${symbol}_REQUIRES_EXACT_OUT`])
   const candidates = [body?.data?.errorCode, body?.error?.code, body?.errorCode, body?.code]
   const code = candidates.find((c) => typeof c === 'string' && (own.has(c) || NEAR_PILOT_NEUTRAL_CODES.has(c)))
   if (!code) return null
   const rawMessage = body?.error?.message ?? body?.message
   const upstream = typeof rawMessage === 'string' && rawMessage ? rawMessage.substring(0, 300) : null
-  const notEnabled = code === `${symbol}_NOT_ENABLED` || code === 'NATIVE_NOT_ENABLED' || code === `${symbol}_REQUIRES_EXACT_OUT`
+  const notEnabled = code === `${symbol}_NOT_ENABLED` || code === `${symbol}_REQUIRES_EXACT_OUT`
   return {
     code: code as CreateInvoiceErrorCode,
     message: upstream ?? (notEnabled ? `${symbol} payments are not available for this order. Pay with another coin.` : code),
