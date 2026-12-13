@@ -13,7 +13,6 @@ SCF #44.
   `stellar-experimental/one-way-channel` at `25dea1b` with our
   modifications, plus our new `account` and `account-factory` crates).
   The commit is pinned at code freeze; see `scope.md` for the current value.
-- The off-chain router in this repository is a deferred second engagement.
 - Pre-audit status and reproducible commands:
   [`pre-audit-2026-08-09.md`](pre-audit-2026-08-09.md).
 - Independent report: **HackenProof Private Security Audit, final report

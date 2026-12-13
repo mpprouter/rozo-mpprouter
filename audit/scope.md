@@ -4,7 +4,7 @@ This document defines what an external auditor is asked to review, what is
 deliberately excluded, and why. It is vendor-neutral: it describes the
 engagement, not any particular audit firm.
 
-## Engagement 1 (current): smart contracts
+## Smart-contract review
 
 ### Baseline
 
@@ -74,8 +74,8 @@ tampered payload/signature, high-`s`, invalid recovery id, legacy `v`.
 
 | Area | Reason |
 | --- | --- |
-| The off-chain router (`mpprouter/rozo-mpprouter`) | Deferred to Engagement 2. ~26k lines of TypeScript iterating weekly; continuously covered by automated tooling in the meantime (see `README.md`). |
-| TypeScript SDK / deposit watcher / settle bot | Not yet written; will accompany Engagement 2. |
+| The off-chain router (`mpprouter/rozo-mpprouter`) | Not part of this smart-contract review. |
+| TypeScript SDK / deposit watcher / settle bot | Not part of this smart-contract review. |
 | Soroban SDK, host functions, `mppx` client library | Third-party dependencies. |
 
 ### Build and test
@@ -90,11 +90,6 @@ cargo audit  # dependency advisories — run at the frozen commit
 
 An independent written report against the frozen commit on branch `v1`,
 suitable for publication, findings severity-ranked with file/line references.
-
-## Engagement 2 (deferred): off-chain router
-
-A follow-up engagement covering the off-chain router
-(`mpprouter/rozo-mpprouter`) is planned separately.
 
 Do not commit service tokens, wallet keys, signed transaction envelopes, or
 unpublished vendor reports to this directory.
