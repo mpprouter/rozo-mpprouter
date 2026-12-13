@@ -286,12 +286,13 @@ describe('pilot source table (N4, N6)', () => {
     expect([...parseBetaNativeSources(ALL_PILOT_BETA)].sort()).toEqual(['BCH@9004', 'BTC@9000', 'DOGE@9003', 'LTC@9001', 'ZEC@9133'])
   })
 
-  it('production NATIVE_SOURCES_BETA does not list them (enabling is a later operator step)', async () => {
+  it('production NATIVE_SOURCES_BETA lists the pilot coins for internal testing (2026-12-13)', async () => {
     const { readFileSync } = await import('node:fs')
     const toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8')
     const line = toml.split('\n').find((l) => /^NATIVE_SOURCES_BETA\s*=/.test(l))
-    expect(line).toBeDefined()
-    for (const p of PILOT) expect(line).not.toContain(p.key)
+    expect(line).toBe(`NATIVE_SOURCES_BETA = "${ALL_PILOT_BETA}"`)
+    const value = line!.split('"')[1]
+    expect([...parseBetaNativeSources(value)].sort()).toEqual(['BCH@9004', 'BTC@9000', 'DOGE@9003', 'LTC@9001', 'ZEC@9133'])
   })
 
   it('sourceMeta: near rail metadata on either ZEC_RAIL, no confirmations, no min', () => {
