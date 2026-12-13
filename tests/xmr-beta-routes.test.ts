@@ -34,7 +34,8 @@ import {
   updateLinkRecord,
   xmrOriginOf,
 } from '../src/routes/xmr-beta-store'
-import { xmrReceiptGuard } from '../src/routes/webhook'
+import { handleRozoWebhook, xmrReceiptGuard } from '../src/routes/webhook'
+import { sweepXmrOpenOrders } from '../src/routes/xmr-beta-watch'
 import { casRead, casUpdate } from '../src/routes/stripe-atomic'
 import { createQuoteReceipt } from '../src/routes/quote-receipt'
 import { formatUsdcAtomic, parseUsdcAtomic, resolveCheckoutPricing } from '../src/routes/checkout-web-pricing'
@@ -1774,5 +1775,330 @@ describe('provider swap id on every order (founder 2026-12-09)', () => {
     const r = await createSwap({ CHANGENOWAPI_KEY: 'k' }, { provider: 'changenow', chainId: 8453, xmrAtomic: 1n, toAddress: RECEIVE_BASE, refundAddress: null })
     expect(r).toEqual({ kind: 'rejected', status: 0, code: 'refund_address_required' })
     expect(spy).not.toHaveBeenCalled()
+  })
+})
+
+// ── Internal test invoice on the XMR route (founder 2026-12-13) ─────────────
+// The mainnet acceptance order is ONE 30.00 USD XMR order bound to an
+// internal rozotest_ invoice: real XMR, real swap, real Rozo payout to the
+// settlement wallet, and NO Coinbase call at any point. It settles as
+// test_settled through the existing test-invoice branch of the webhook, after
+// the same XMR receipt guard a real invoice passes.
+describe('XMR acceptance test invoice (rozotest_, exactly 30.00 USD)', () => {
+  const SECRET = 'xmr-test-link-secret'
+  const WEBHOOK_SECRET = 'xmr-test-webhook-secret'
+
+  async function hmac16(secret: string, msg: string): Promise<string> {
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg))
+    return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16)
+  }
+  /** Same format as scripts/mint-test-invoice.mjs; `centsText` may differ from the signed cents (leading zeros). */
+  async function mint(cents: number, nonce = 'abcdef0123456789', secret = SECRET, centsText = String(cents)): Promise<string> {
+    return `rozotest_${centsText}_${nonce}_${await hmac16(secret, `${cents}.${nonce}`)}`
+  }
+  function testEnv(extra: Record<string, unknown> = {}): Env {
+    return makeEnv({ ROZO_TEST_LINK_SECRET: SECRET, XMR_BETA_ALLOW_TEST_LINKS: 'true', ROZO_WEBHOOK_SECRET: WEBHOOK_SECRET, ...extra })
+  }
+  function urlsCalled(): string[] {
+    const spy = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+    return spy.mock.calls.map(([input]) => (typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url))
+  }
+  function noMerchantSideCalls(): void {
+    for (const u of urlsCalled()) {
+      expect(u).not.toContain('agentapi.rozo.ai') // quote-invoice and pay-invoice
+      expect(u).not.toContain('payments.coinbase.com')
+    }
+  }
+  async function testOrder(id: string, e: Env) {
+    const qq = await quote({ paymentLink: id }, e)
+    if (qq.status !== 200) return { qq, oo: null }
+    const oo = await order({
+      paymentLink: id, refundAddress: REFUND, quoteId: qq.body.quoteId,
+      acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider,
+    }, e)
+    return { qq, oo }
+  }
+  async function signedWebhook(evt: unknown): Promise<Request> {
+    const body = JSON.stringify(evt)
+    const ts = Date.now().toString()
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(WEBHOOK_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    const sig = [...new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${ts}.${body}`)))]
+      .map((b) => b.toString(16).padStart(2, '0')).join('')
+    return new Request('https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/webhook', {
+      method: 'POST',
+      headers: { 'x-rozo-timestamp': ts, 'x-rozo-signature': `sha256=${sig}`, 'content-type': 'application/json' },
+      body,
+    })
+  }
+  /** Provider USDC arrived (amountReceived) and Rozo paid out to the settlement wallet. */
+  async function payout(e: Env, id: string, amountReceived: string, eventId = 'xmr-test-e1') {
+    const row = w.rows.get('rozo-1')
+    row.status = 'payment_payout_completed'
+    row.source = { ...row.source, amountReceived }
+    const r = await handleRozoWebhook(await signedWebhook({
+      event_id: eventId, type: 'payment_payout_completed',
+      data: { id: 'rozo-1', orderId: id, appId: row.appId, source: { amount: amountReceived, chainId: '8453' }, destination: { amount: row.destination.amount } },
+    }), e)
+    return (await r.json()) as any
+  }
+  function record(e: Env, id: string): any {
+    return JSON.parse((e.MPP_STORE as any).map.get(`invoice-fulfillment:${id}`))
+  }
+
+  it('happy path: quote, order and payout settle as test_settled with no Coinbase or agentapi call', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    const { qq, oo } = await testOrder(id, e)
+    expect(qq.status).toBe(200)
+    expect(qq.body).toMatchObject({ creditsUsd: '30.00' })
+    expect(oo!.status).toBe(200)
+    expect(oo!.body).toMatchObject({ ok: true, credits: '30.00', depositAddress: DEPOSIT, rozoPaymentId: 'rozo-1' })
+    expect(w.linkLookups).toBe(0) // quote-invoice never asked about a test id
+    // The ordinary order: this test id, the Coinbase app id, test mode, the
+    // standard settlement destination (from config, never from the request).
+    expect(w.intentsCreates).toHaveLength(1)
+    const created = w.intentsCreates[0]
+    expect(created).toMatchObject({ orderId: id, source: { chainId: '8453', tokenSymbol: 'USDC' } })
+    expect(created.metadata).toMatchObject({ client: 'xmr-beta', testMode: true })
+    const realEnv = makeEnv()
+    resetWorld()
+    const realOrder = await quotedOrder({}, realEnv)
+    expect(realOrder.status).toBe(200)
+    expect(created.destination.receiverAddress).toMatch(/^0x[0-9a-fA-F]{40}$/)
+    expect(created.destination.receiverAddress).toBe(w.intentsCreates[0].destination.receiverAddress)
+    // Restore the test world for the payout.
+    resetWorld()
+    installFetch()
+    const e2 = testEnv()
+    const id2 = await mint(3000, 'fedcba9876543210')
+    expect((await testOrder(id2, e2)).oo!.status).toBe(200)
+    expect(await xmrOriginOf(e2, id2, w.rows.get('rozo-1'))).toBe('xmr')
+    ;(globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockClear()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const res = await payout(e2, id2, '30.00')
+    expect(res).toMatchObject({ ok: true, test_invoice: true, status: 'test_settled' })
+    expect(record(e2, id2).status).toBe('test_settled')
+    noMerchantSideCalls()
+  })
+
+  it('status endpoint: a settled test order reports test_settled (not credits_delivered) and releases the lock', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    const { oo } = await testOrder(id, e)
+    expect(oo!.status).toBe(200)
+    // Before settlement the status is not terminal and the lock is held.
+    resetXmrStatusCache()
+    w.rows.get('rozo-1').status = 'payment_payin_completed'
+    const before = await status(oo!.body.orderId, e)
+    expect(before.body.state).toBe('usdc_sent')
+    expect((await readLinkRecord(e, id)).attempts.at(-1)!.state).toBe('active')
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    expect(await payout(e, id, '30.00')).toMatchObject({ status: 'test_settled' })
+    resetXmrStatusCache()
+    const after = await status(oo!.body.orderId, e)
+    expect(after.status).toBe(200)
+    expect(after.body).toMatchObject({ ok: true, state: 'test_settled', rozo: { status: 'payment_payout_completed', amountReceived: '30.00' } })
+    expect(after.body.message).toContain('No merchant invoice was paid')
+    // Released exactly like a paid order.
+    expect((await readLinkRecord(e, id)).attempts.at(-1)!.state).toBe('released')
+    noMerchantSideCalls()
+  })
+
+  it('a held test order (receipt more than 3% short) is reported for review and keeps the lock', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    const { oo } = await testOrder(id, e)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expect(await payout(e, id, '28.98')).toMatchObject({ status: 'order_binding_failed' })
+    resetXmrStatusCache()
+    const s = await status(oo!.body.orderId, e)
+    expect(s.body.state).toBe('underpaid')
+    expect((await readLinkRecord(e, id)).attempts.at(-1)!.state).toBe('active')
+  })
+
+  /** The atomic store, with every celo-retry queue write failing when `failRetry.on`. */
+  function retryFailingStore(failRetry: { on: boolean }) {
+    const inner = makeAtomicStoreMock()
+    return {
+      idFromName: (name: string) => inner.idFromName(name),
+      get: (id: unknown) => {
+        const stub = inner.get(id as any)
+        return {
+          fetch: async (req: Request) => {
+            if (failRetry.on && new URL(req.url).pathname.endsWith('/commit')) {
+              const body = (await req.clone().json().catch(() => null)) as any
+              if (typeof body?.key === 'string' && body.key.startsWith('celo-retry:v1:')) throw new Error('store down')
+            }
+            return stub.fetch(req)
+          },
+        }
+      },
+    }
+  }
+  /** Payout event whose order cannot be checked yet (amountReceived missing). */
+  async function unverifiablePayout(e: Env, id: string, eventId: string) {
+    const row = w.rows.get('rozo-1')
+    row.status = 'payment_payout_completed'
+    row.source = { ...row.source, amountReceived: undefined }
+    return handleRozoWebhook(await signedWebhook({
+      event_id: eventId, type: 'payment_payout_completed',
+      data: { id: 'rozo-1', orderId: id, appId: row.appId, source: { chainId: '8453' }, destination: { amount: row.destination.amount } },
+    }), e)
+  }
+
+  it('unverifiable receipt, retry queued: 200, deferred and re-driven later, never settled meanwhile', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    expect((await testOrder(id, e)).oo!.status).toBe(200)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const r = await unverifiablePayout(e, id, 'xmr-test-defer-ok')
+    expect(r.status).toBe(200)
+    expect(await r.json()).toMatchObject({ ok: true, test_invoice: true, deferred: 'order_binding_unverified', celoQueued: true })
+    expect(record(e, id).status).not.toBe('test_settled')
+    expect(await casRead(e, `celo-retry:v1:${id}`).then((x) => x.value)).not.toBeNull()
+    // The same event id is processed again (its dedup marker was dropped).
+    expect(await payout(e, id, '30.00', 'xmr-test-defer-ok')).toMatchObject({ status: 'test_settled' })
+    noMerchantSideCalls()
+  })
+
+  it('unverifiable receipt, retry queue write fails: 503 so Rozo resends, record not settled', async () => {
+    const failRetry = { on: true }
+    const e = testEnv({ ATOMIC_STORE: retryFailingStore(failRetry) })
+    const id = await mint(3000)
+    expect((await testOrder(id, e)).oo!.status).toBe(200)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const r = await unverifiablePayout(e, id, 'xmr-test-defer-fail')
+    expect(r.status).toBe(503)
+    expect(await r.json()).toMatchObject({ ok: false, test_invoice: true, deferred: 'order_binding_unverified', retryQueueFailed: true })
+    expect(record(e, id).status).not.toBe('test_settled')
+    // The resend of the same event is accepted and settles once readable.
+    failRetry.on = false
+    expect(await payout(e, id, '30.00', 'xmr-test-defer-fail')).toMatchObject({ status: 'test_settled' })
+    noMerchantSideCalls()
+  })
+
+  it('the same 3% receipt guard as a real XMR invoice: a 2.9% shortfall settles, 3.4% is held and never settles', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    expect((await testOrder(id, e)).oo!.status).toBe(200)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const held = await payout(e, id, '28.98') // more than 300 bps below 30.00
+    expect(held).toMatchObject({ test_invoice: true, status: 'order_binding_failed' })
+    expect(record(e, id).status).toBe('order_binding_failed')
+    // A later event never re-opens it (terminal, like a real held invoice).
+    expect(await payout(e, id, '30.00', 'xmr-test-e2')).toMatchObject({ alreadyTerminal: 'order_binding_failed' })
+    expect(record(e, id).status).toBe('order_binding_failed')
+    noMerchantSideCalls()
+
+    resetWorld()
+    installFetch()
+    const e2 = testEnv()
+    const id2 = await mint(3000, 'fedcba9876543210')
+    expect((await testOrder(id2, e2)).oo!.status).toBe(200)
+    expect(await payout(e2, id2, '29.13')).toMatchObject({ status: 'test_settled' }) // within 300 bps: covered
+  })
+
+  it('receipt guard on the test path equals the real guard for the same order and amounts', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    expect((await testOrder(id, e)).oo!.status).toBe(200)
+    const row = w.rows.get('rozo-1')
+    for (const [recv, held] of [['30.00', false], ['29.10', false], ['29.09', true]] as const) {
+      const r = await xmrReceiptGuard(e, id, { ...row, source: { ...row.source, amountReceived: recv } }, 30_000_000n)
+      expect(r !== null, recv).toBe(held)
+    }
+  })
+
+  it('gate off (XMR_BETA_ALLOW_TEST_LINKS not "true"): refused before any network call', async () => {
+    const id = await mint(3000)
+    for (const v of [undefined, 'false', 'TRUE', '1']) {
+      const fetchSpy = globalThis.fetch as unknown as ReturnType<typeof vi.fn>
+      fetchSpy.mockClear()
+      const e = testEnv({ XMR_BETA_ALLOW_TEST_LINKS: v })
+      const qq = await quote({ paymentLink: id }, e)
+      expect(qq.status, String(v)).toBe(400)
+      expect(qq.body.code).toBe('LINK_NOT_SUPPORTED')
+      const oo = await order({ paymentLink: id, refundAddress: REFUND, quoteId: 'xq_x', acceptedXmrAmount: '1', acceptedProvider: 'wagyu' }, e)
+      expect(oo.body.code).toBe('LINK_NOT_SUPPORTED')
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(w.intentsCreates).toHaveLength(0)
+    }
+  })
+
+  it('missing secret or bad signature: refused, no order, no agentapi call', async () => {
+    const good = await mint(3000)
+    const cases: Array<[Env, string]> = [
+      [testEnv({ ROZO_TEST_LINK_SECRET: undefined }), good],
+      [testEnv({ ROZO_TEST_LINK_SECRET: '' }), good],
+      [testEnv(), await mint(3000, 'abcdef0123456789', 'another-secret')],
+      [testEnv(), good.slice(0, -1) + (good.endsWith('0') ? '1' : '0')],
+    ]
+    for (const [e, id] of cases) {
+      const qq = await quote({ paymentLink: id }, e)
+      expect(qq.status, id).toBe(400)
+      expect(['INVALID_LINK', 'LINK_NOT_SUPPORTED', 'INVALID_INPUT']).toContain(qq.body.code)
+    }
+    expect(w.intentsCreates).toHaveLength(0)
+    expect(urlsCalled().some((u) => u.includes('payments.coinbase.com'))).toBe(false)
+  })
+
+  it('amount bounds: only exactly 3000 cents; 2999, 3001, 2000, 1 and a leading-zero 3000 are refused', async () => {
+    const e = testEnv()
+    for (const [cents, text] of [[2999, '2999'], [3001, '3001'], [2000, '2000'], [1, '1'], [3000, '03000']] as const) {
+      const id = await mint(cents, 'abcdef0123456789', SECRET, text)
+      const qq = await quote({ paymentLink: id }, e)
+      expect(qq.status, text).toBe(400)
+      expect(qq.body.code).toBe('INVALID_LINK')
+      const oo = await order({ paymentLink: id, refundAddress: REFUND, quoteId: 'xq_x', acceptedXmrAmount: '1', acceptedProvider: 'wagyu' }, e)
+      expect(oo.body.code).toBe('INVALID_LINK')
+    }
+    expect(w.intentsCreates).toHaveLength(0)
+    expect(w.linkLookups).toBe(0)
+  })
+
+  it('non-XMR paths keep the $20 ceiling: a 30.00 or 20.01 test id is refused at create-invoice; 20.00 still works', async () => {
+    // No browser fee here, so the 20.00 create needs no quote receipt.
+    const e = testEnv({ CHECKOUT_WEB_FEE_BPS: undefined })
+    for (const cents of [3000, 2001]) {
+      const r = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { payment_id: await mint(cents) }), e)
+      expect(r.status, String(cents)).toBe(400)
+      expect(((await r.json()) as any).code).toBe('INVALID_INPUT')
+    }
+    expect(w.intentsCreates).toHaveLength(0)
+    const ok = await handleCreateInvoice(post('/v1/services/rozo-agent-api/create-invoice', { payment_id: await mint(2000) }), e)
+    expect(ok.status).toBe(200)
+    expect(w.intentsCreates).toHaveLength(1)
+  })
+
+  it('a real Coinbase link is unchanged with the gate on (agentapi lookup as before)', async () => {
+    const e = testEnv()
+    const o = await quotedOrder({}, e)
+    expect(o.status).toBe(200)
+    expect(o.body).toMatchObject({ credits: '50.00', rozoPaymentId: 'rozo-1' })
+    expect(w.linkLookups).toBe(2)
+    expect(w.intentsCreates[0].orderId).toBe(PL)
+    expect(w.intentsCreates[0].metadata.testMode).toBeUndefined()
+  })
+
+  it('the open-order watch never reads Coinbase for a test invoice (it still does for a real link)', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    expect((await testOrder(id, e)).oo!.status).toBe(200)
+    const coinbaseSettled = vi.fn(async () => false)
+    const deps = { readSwap: async () => null, fulfillmentStatus: async () => null, coinbaseSettled }
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await sweepXmrOpenOrders(e, Date.now() + 3_600_000, deps)
+    expect(coinbaseSettled).not.toHaveBeenCalled()
+
+    resetWorld()
+    installFetch()
+    const real = makeEnv()
+    expect((await quotedOrder({}, real)).status).toBe(200)
+    await sweepXmrOpenOrders(real, Date.now() + 3_600_000, deps)
+    expect(coinbaseSettled).toHaveBeenCalledWith(PL)
   })
 })

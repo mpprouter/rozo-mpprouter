@@ -29,7 +29,7 @@ import { formatUsdcAtomic, resolveCheckoutPricing } from './checkout-web-pricing
 import { checkCreateInvoiceGate, clientIp, type GateScope } from './create-invoice-gate'
 import { checkoutIntakePaused, checkoutIntakePausedResponse } from './checkout-control'
 import { handleCreateInvoice, resolveCoinbaseLinkExpiry } from './create-invoice'
-import { isTestPaymentId, TEST_MERCHANT_NAME, verifyTestPaymentId } from './native-sources'
+import { isTestPaymentId, TEST_MERCHANT_NAME, verifyXmrTestPaymentId } from './native-sources'
 import { isOpenRouterQuote } from './openclaw-attribution'
 import { createQuoteReceipt } from './quote-receipt'
 import { fetchRozoPaymentById, loadRecord } from './webhook'
@@ -280,7 +280,12 @@ interface ResolvedLink {
 async function resolveLink(env: Env, rawUrl: unknown): Promise<{ ok: true; link: ResolvedLink } | { ok: false; res: Response }> {
   const bad = (status: number, code: string, message: string) => ({ ok: false as const, res: fail(status, code, message) })
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return bad(400, 'INVALID_LINK', 'Paste the OpenRouter or Venice payment link.')
-  const { normalized, error, provider_detected } = normalizePayInvoiceBody({ url: rawUrl })
+  // A bare internal test id (rozotest_...) is read as a payment id so the
+  // test branch below sees it; it never goes to quote-invoice. Any other
+  // input is normalized exactly as before.
+  const { normalized, error, provider_detected } = normalizePayInvoiceBody(
+    isTestPaymentId(rawUrl.trim()) ? { payment_id: rawUrl.trim() } : { url: rawUrl },
+  )
   if (!normalized || error) return bad(400, 'INVALID_LINK', 'Could not read the payment link.')
   if (provider_detected === 'stripe_crypto') {
     return bad(400, 'LINK_NOT_SUPPORTED', SUPPORTED_LINKS_MESSAGE)
@@ -290,7 +295,8 @@ async function resolveLink(env: Env, rawUrl: unknown): Promise<{ ok: true; link:
     if (env.XMR_BETA_ALLOW_TEST_LINKS !== 'true') {
       return bad(400, 'LINK_NOT_SUPPORTED', SUPPORTED_LINKS_MESSAGE)
     }
-    const cents = await verifyTestPaymentId(env.ROZO_TEST_LINK_SECRET, paymentId)
+    // Exactly the approved 30.00 USD XMR test invoice (native-sources.ts).
+    const cents = await verifyXmrTestPaymentId(env.ROZO_TEST_LINK_SECRET, paymentId)
     if (cents === null) return bad(400, 'INVALID_LINK', 'Invalid test payment id.')
     return {
       ok: true,
@@ -747,7 +753,8 @@ async function ensureRozoOrder(
     method: 'POST',
     headers,
     body: JSON.stringify({
-      url: link.url,
+      // A test invoice has no link: create-invoice reads it from payment_id.
+      ...(link.test ? { payment_id: link.linkId } : { url: link.url }),
       source: { chainId: String(chainId), tokenSymbol: 'USDC' },
       quoteReceipt: receipt,
       client: XMR_CLIENT_LABEL,
@@ -1126,6 +1133,10 @@ export type XmrPublicState =
   | 'swapping'
   | 'usdc_sent'
   | 'credits_delivered'
+  // Internal rozotest_ invoice only (never a real order): the Rozo payout to
+  // the settlement wallet completed and the router closed it as test_settled.
+  // Successful and final, but no merchant credits were bought.
+  | 'test_settled'
   | 'underpaid'
   | 'review'
   | 'refunding'
@@ -1168,6 +1179,8 @@ export function composeXmrState(input: {
 }): XmrPublicState {
   const { view, rozoStatus, fulfillmentStatus } = input
   if (fulfillmentStatus === 'paid' && rozoStatus && ROZO_PAYOUT_DONE.has(rozoStatus)) return 'credits_delivered'
+  // Only a rozotest_ order can carry this router status (webhook.ts).
+  if (fulfillmentStatus === 'test_settled' && rozoStatus && ROZO_PAYOUT_DONE.has(rozoStatus)) return 'test_settled'
   if (fulfillmentStatus && FULFILLMENT_NEEDS_HUMAN.has(fulfillmentStatus)) {
     if (input.amountReceivedAtomic !== null && input.amountReceivedAtomic < input.creditsAtomic) return 'underpaid'
     return 'review'
@@ -1185,7 +1198,8 @@ export function composeXmrState(input: {
  * Early lock release, only on a trusted "nothing more will be paid out" state
  * (pure, exported for tests):
  *   - the provider, read NOW, reports `refunded` (final at both providers), or
- *   - the invoice was paid and the Rozo order reports its payout completed.
+ *   - the invoice was paid (or, for an internal test invoice, closed as
+ *     test_settled) and the Rozo order reports its payout completed.
  * Never on the locally displayed deadline, never on an unreadable provider
  * (view null), and never on provider `expired` / `failed`: those are not
  * final at Wagyu (support can still recover a late deposit). Otherwise the
@@ -1194,7 +1208,7 @@ export function composeXmrState(input: {
  * when the Rozo order can no longer be paid or rotated anyway.
  */
 export function shouldReleaseLock(view: Pick<ProviderOrderView, 'state' | 'final'> | null, state: XmrPublicState): boolean {
-  if (state === 'credits_delivered') return true
+  if (state === 'credits_delivered' || state === 'test_settled') return true
   return view !== null && view.final === true && view.state === 'refunded'
 }
 
@@ -1298,7 +1312,9 @@ export async function handleXmrBetaStatus(request: Request, env: Env): Promise<R
         ? `We are checking this payment. Contact ${CONTACT} if you need help.`
         : state === 'expired'
           ? 'This XMR order expired. Do not send XMR to its address.'
-          : undefined
+          : state === 'test_settled'
+            ? 'Internal test invoice settled. No merchant invoice was paid.'
+            : undefined
   const body: Record<string, unknown> = {
     ...base,
     state,

@@ -13,7 +13,7 @@ import {
 } from '../funder-address'
 import { reportFunderRangeWarning } from '../utils/funder-range-warning'
 import { watchSignedCollector, type PayLine } from './coinbase-collector-watch'
-import { TEST_MERCHANT_NAME, TestInvoiceFundGuardError, containsTestPaymentId, isTestPaymentId } from './native-sources'
+import { TEST_MERCHANT_NAME, TestInvoiceFundGuardError, containsTestPaymentId, isTestPaymentId, xmrTestInvoiceCentsOf } from './native-sources'
 import { isBitrefillOrderId } from './bitrefill-invoice'
 import { settleBitrefillFunderEvent } from './bitrefill-settle'
 import { ROZO_INTENTS_BASE, intentsReadBase } from './intents-base'
@@ -1180,6 +1180,46 @@ export async function settleCoinbaseEvent(
           event_id: eventId,
           detail: { tx: celo.txHash, block: celo.blockNumber, hash: celo.blockHash, test: true },
         })
+      }
+    }
+    // XMR Beta test invoice (an amount only the XMR route accepts): the same
+    // receipt guard a real XMR invoice passes before it is paid, against the
+    // signed test amount instead of the Coinbase amount. Nothing is ever paid
+    // either way; a hold only keeps the test from reading as settled. Every
+    // other test id: no read, no change.
+    const xmrTestCents = closesTest ? xmrTestInvoiceCentsOf(plId) : null
+    if (xmrTestCents !== null) {
+      const order = rozoPaymentId ? await fetchRozoPaymentById(env, rozoPaymentId).catch(() => null) : null
+      const guard = order
+        ? await xmrReceiptGuardDecision(env, plId, order, BigInt(xmrTestCents) * 10_000n)
+        : { hold: { ok: false as const, terminal: false, reason: 'Rozo order unreadable' }, note: null }
+      if (guard.note) {
+        const report = reportXmrGuardNote(env, guard.note)
+        if (waitUntil) waitUntil(report)
+        else await report
+      }
+      const hold = guard.hold && !guard.hold.ok ? guard.hold : null
+      if (hold && hold.terminal) {
+        closesTest = false
+        rec.status = 'order_binding_failed'
+        rec.failureReason = `order binding: ${hold.reason}`
+        rec.events.push({ kind: 'order_binding_failed', at: new Date().toISOString(), event_id: eventId, detail: { reason: hold.reason, test: true } })
+      } else if (hold) {
+        rec.events.push({ kind: 'order_binding_deferred', at: new Date().toISOString(), event_id: eventId, detail: { reason: hold.reason, test: true } })
+        await saveRecordGuarded(env, plId, rec)
+        // Same as a real invoice: forget the dedup marker and queue the
+        // bounded re-drive, which re-runs this branch.
+        await env.MPP_STORE.delete(eventKvKey(eventId)).catch(() => undefined)
+        const queued = await enqueueCeloRetry(env, {
+          provider: 'coinbase',
+          ref: plId,
+          rozoPaymentId: rozoPaymentId ?? rec.settlingRozoPaymentId ?? rec.rozoPaymentId ?? null,
+          eventType,
+          reason: `order binding unverified: ${hold.reason}`,
+        })
+        // A failed queue write answers 503 (webhookStatusFor) so Rozo resends.
+        if (!queued) return { ok: false, test_invoice: true, deferred: 'order_binding_unverified', reason: hold.reason, plId, retryQueueFailed: true }
+        return { ok: true, test_invoice: true, deferred: 'order_binding_unverified', reason: hold.reason, plId, celoQueued: true }
       }
     }
     if (closesTest) {

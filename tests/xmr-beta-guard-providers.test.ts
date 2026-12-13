@@ -288,6 +288,7 @@ describe('provider status mapping', () => {
   it('lock release: only provider refunded (read now) or credits delivered', () => {
     expect(shouldReleaseLock({ state: 'refunded', final: true }, 'refunded')).toBe(true)
     expect(shouldReleaseLock(null, 'credits_delivered')).toBe(true)
+    expect(shouldReleaseLock(null, 'test_settled')).toBe(true) // internal test invoice closed after payout
     expect(shouldReleaseLock(null, 'expired')).toBe(false)
     expect(shouldReleaseLock(null, 'refunded')).toBe(false)
     expect(shouldReleaseLock({ state: 'expired', final: false }, 'expired')).toBe(false)
@@ -301,6 +302,9 @@ describe('provider status mapping', () => {
     expect(composeXmrState({ ...base, rozoStatus: 'payment_payout_completed', fulfillmentStatus: null })).toBe('usdc_sent')
     expect(composeXmrState({ ...base, rozoStatus: 'payment_payout_completed', fulfillmentStatus: 'paid' })).toBe('credits_delivered')
     expect(composeXmrState({ ...base, rozoStatus: 'payment_payin_completed', fulfillmentStatus: 'paid' })).toBe('usdc_sent')
+    // Internal test invoice: its own terminal state, only after the Rozo payout.
+    expect(composeXmrState({ ...base, rozoStatus: 'payment_payout_completed', fulfillmentStatus: 'test_settled' })).toBe('test_settled')
+    expect(composeXmrState({ ...base, rozoStatus: 'payment_payin_completed', fulfillmentStatus: 'test_settled' })).toBe('usdc_sent')
     expect(composeXmrState({ ...base, rozoStatus: 'payment_payout_completed', fulfillmentStatus: 'order_binding_failed', amountReceivedAtomic: 49_500_000n })).toBe('underpaid')
     expect(composeXmrState({ ...base, rozoStatus: 'payment_payout_completed', fulfillmentStatus: 'manual_review', amountReceivedAtomic: 50_000_000n })).toBe('review')
     expect(composeXmrState({ ...base, view: { state: 'awaiting_deposit' }, rozoStatus: 'payment_unpaid', fulfillmentStatus: null, expiresAt: 1, now: 2 })).toBe('expired')

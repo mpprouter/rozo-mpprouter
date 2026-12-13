@@ -88,6 +88,7 @@ import {
   parseZecRail,
   supportedSources,
   verifyTestPaymentId,
+  verifyXmrTestPaymentId,
   withBetaSources,
   stableTokensFor,
   celoTokenAccepted,
@@ -1987,7 +1988,11 @@ async function handleCreateInvoiceTimed(
   const testIdCandidate = 'payment_id' in normalized ? normalized.payment_id : null
   let testInvoiceCents: number | null = null
   if (isTestPaymentId(testIdCandidate)) {
-    testInvoiceCents = await verifyTestPaymentId(env.ROZO_TEST_LINK_SECRET, testIdCandidate as string)
+    // The XMR route (and only it) passes its own 30.00 USD test invoice;
+    // every other caller keeps the TEST_MAX_CENTS rule.
+    testInvoiceCents = xmrBetaInternal
+      ? await verifyXmrTestPaymentId(env.ROZO_TEST_LINK_SECRET, testIdCandidate as string)
+      : await verifyTestPaymentId(env.ROZO_TEST_LINK_SECRET, testIdCandidate as string)
     if (testInvoiceCents === null) {
       return errorResponse(400, {
         code: 'INVALID_INPUT',
