@@ -751,3 +751,24 @@ describe('shared blocklist refactor', () => {
     expect(BITREFILL_BLOCKED_RECEIVERS.has(RETIRED_FUNDER_ADDRESS_20261124.toLowerCase())).toBe(true)
   })
 })
+
+describe('isSignerOrderUnreadable (exact allowlist)', () => {
+  it('accepts only 503 + signed:false + ORDER_UNREADABLE', async () => {
+    const { isSignerOrderUnreadable, SIGNER_ORDER_UNREADABLE_CODES } = await import('../src/funder-address')
+    expect([...SIGNER_ORDER_UNREADABLE_CODES]).toEqual(['ORDER_UNREADABLE'])
+    const ok = { error: 'intents order read failed', code: 'ORDER_UNREADABLE', signed: false }
+    expect(isSignerOrderUnreadable(503, ok)).toBe(true)
+    expect(isSignerOrderUnreadable(500, ok)).toBe(false)
+    expect(isSignerOrderUnreadable(502, ok)).toBe(false)
+    expect(isSignerOrderUnreadable(409, ok)).toBe(false)
+    expect(isSignerOrderUnreadable(503, { ...ok, signed: true })).toBe(false)
+    expect(isSignerOrderUnreadable(503, { ...ok, signed: 'false' })).toBe(false)
+    expect(isSignerOrderUnreadable(503, { ...ok, signed: undefined })).toBe(false)
+    expect(isSignerOrderUnreadable(503, { ...ok, code: 'ALPHA_ORDER_UNREADABLE' })).toBe(false)
+    expect(isSignerOrderUnreadable(503, { ...ok, code: undefined })).toBe(false)
+    expect(isSignerOrderUnreadable(503, { signed: false })).toBe(false)
+    expect(isSignerOrderUnreadable(503, { raw: 'Service Unavailable' })).toBe(false)
+    expect(isSignerOrderUnreadable(503, null)).toBe(false)
+    expect(isSignerOrderUnreadable(503, 'ORDER_UNREADABLE')).toBe(false)
+  })
+})

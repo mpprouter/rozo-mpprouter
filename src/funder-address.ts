@@ -514,6 +514,34 @@ export function isSignerNotPaidOutYet(status: number, body: any): boolean {
   )
 }
 
+/**
+ * Signer refusal codes that mean "the intents order could not be read" and
+ * are answered before any funder is selected or anything is signed
+ * (pay-invoice index.ts: readOrderDestination runs before pickFunder).
+ * Explicit allowlist, one entry on purpose.
+ */
+export const SIGNER_ORDER_UNREADABLE_CODES: ReadonlySet<string> = new Set([
+  'ORDER_UNREADABLE',
+])
+
+/**
+ * The signer refused only because its read of the intents order failed: HTTP
+ * 503, a parsed JSON body with an explicit `signed: false`, and an
+ * allowlisted code. Nothing was signed, so the attempt may be re-driven like a
+ * not-paid-out refusal. Any other status, code, a missing / non-false
+ * `signed`, or an unparsed body is NOT this (stays an unknown outcome).
+ */
+export function isSignerOrderUnreadable(status: number, body: any): boolean {
+  return (
+    status === 503 &&
+    body !== null &&
+    typeof body === 'object' &&
+    body.signed === false &&
+    typeof body.code === 'string' &&
+    SIGNER_ORDER_UNREADABLE_CODES.has(body.code)
+  )
+}
+
 /** metadata.source the TRON / TON alpha route writes on the business order it creates. */
 export const ALPHA_ORDER_SOURCE = 'mpprouter-tron-ton-alpha'
 

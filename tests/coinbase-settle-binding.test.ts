@@ -828,7 +828,8 @@ describe('Coinbase settle: tiered funders', () => {
     const state = {
       orderStatus: 'payment_payin_completed',
       settledAtPayCount: Infinity,
-      payAnswers: [] as Array<{ status: number; body: unknown }>,
+      // `raw` set: the signer body is sent verbatim (not JSON-encoded).
+      payAnswers: [] as Array<{ status: number; body: unknown; raw?: string }>,
       payBodies: [] as any[],
       dingtalk: [] as string[],
     }
@@ -843,7 +844,7 @@ describe('Coinbase settle: tiered funders', () => {
         if (url.includes('agentapi.rozo.ai/pay-invoice')) {
           state.payBodies.push(JSON.parse(String(init?.body)))
           const a = state.payAnswers.shift() ?? { status: 200, body: CAPTURED }
-          return new Response(JSON.stringify(a.body), { status: a.status })
+          return new Response(a.raw ?? JSON.stringify(a.body), { status: a.status })
         }
         if (url.includes('payments.coinbase.com/next-api/')) {
           return Response.json(boundCoinbaseLink(PL, invoiceAmount, {
@@ -1002,6 +1003,111 @@ describe('Coinbase settle: tiered funders', () => {
       expect(rec(kv).status, JSON.stringify(body)).toBe('failed_pay_invoice')
       expect(await readCoinbaseExecGate(env, PL), JSON.stringify(body)).not.toBeNull()
     }
+  })
+
+  // ── Signer could not read the intents order (2026-12-13, order ec689bc6) ──
+  // pay-invoice answers 503 ORDER_UNREADABLE signed:false before it selects a
+  // funder or signs anything. Exactly that answer takes the not-paid-out
+  // step-back; every other 5xx stays an unknown outcome.
+
+  const UNREADABLE = { error: 'intents order read failed', code: 'ORDER_UNREADABLE', signed: false }
+
+  it('flag on: signer 503 ORDER_UNREADABLE (signed:false) steps back like 409 not-paid-out: gate and reservation released, re-drive queued, no alert', async () => {
+    const st = raceStub(T2, '105.00')
+    st.orderStatus = 'payment_payout_completed'
+    st.payAnswers.push({ status: 503, body: UNREADABLE })
+    const { env, kv } = makeEnv({ ...TIERS, COINBASE_SETTLE_DAILY_CAP_USD: '5000' })
+    const first = await handleRozoWebhook(await signed(ev('105.00')), env)
+    expect(first.status).toBe(200)
+    expect((await first.json() as any).deferred).toBe('awaiting_payout')
+    expect(st.payBodies).toHaveLength(1)
+    expect(rec(kv).status).toBe('payin_seen')
+    expect(rec(kv).payingAt).toBeNull()
+    expect(rec(kv).failureReason).toBeNull()
+    expect(rec(kv).events.some((e) => e.kind === 'pay_invoice_order_unreadable')).toBe(true)
+    expect(rec(kv).events.some((e) => e.kind === 'pay_invoice_unknown')).toBe(false)
+    expect(await readCoinbaseExecGate(env, PL)).toBeNull()
+    expect(await readDailySpentAtomic(env, new Date(), 'coinbase')).toBe(0n)
+    expect(st.dingtalk).toEqual([])
+    expect(JSON.parse((await casRead(env, `celo-retry:v1:${PL}`)).value!).ref).toBe(PL)
+  })
+
+  it('flag on: 503 ORDER_UNREADABLE then the queued re-drive pays exactly once when the signer succeeds', async () => {
+    const st = raceStub(T2, '105.00')
+    st.orderStatus = 'payment_payout_completed'
+    st.payAnswers.push({ status: 503, body: UNREADABLE })
+    const { env, kv } = makeEnv({ ...TIERS, CELO_FULFILLMENT_PAUSED: 'off' })
+    await handleRozoWebhook(await signed(ev('105.00')), env)
+    expect(st.payBodies).toHaveLength(1)
+    const later = (min: number) => new Date(Date.now() + min * 60_000)
+    const run = await sweepCeloRetries(env, later(3))
+    expect(run[0].outcome).toBe('handed_back')
+    expect(st.payBodies).toHaveLength(2)
+    expect(st.payBodies[1]).toEqual({ payment_id: PL, expected_funder: T2, rozo_payment_id: ROZO_ID })
+    expect(rec(kv).status).toBe('paid')
+    expect(st.dingtalk).toEqual([])
+    // Nothing left to re-drive; a replayed webhook never pays again.
+    expect(await sweepCeloRetries(env, later(30))).toEqual([])
+    await handleRozoWebhook(await signed(ev('105.00')), env)
+    expect(st.payBodies).toHaveLength(2)
+  })
+
+  it('flag on: two concurrent events after an ORDER_UNREADABLE step-back send pay-invoice at most once', async () => {
+    const st = raceStub(T2, '105.00')
+    st.orderStatus = 'payment_payout_completed'
+    st.payAnswers.push({ status: 503, body: UNREADABLE })
+    const { env, kv } = makeEnv(TIERS)
+    await handleRozoWebhook(await signed(ev('105.00')), env)
+    expect(st.payBodies).toHaveLength(1)
+    expect(rec(kv).status).toBe('payin_seen')
+    const [a, b] = await Promise.all([
+      handleRozoWebhook(await signed(ev('105.00')), env),
+      handleRozoWebhook(await signed(ev('105.00')), env),
+    ])
+    expect([a.status, b.status]).toEqual([200, 200])
+    expect(st.payBodies).toHaveLength(2)
+    expect(rec(kv).status).toBe('paid')
+    expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
+  })
+
+  it.each([
+    ['503 with another code', { status: 503, body: { error: 'x', code: 'ORDER_NOT_PAID_OUT', signed: false } }],
+    ['503 with ALPHA_ORDER_UNREADABLE (not allowlisted)', { status: 503, body: { error: 'x', code: 'ALPHA_ORDER_UNREADABLE', signed: false } }],
+    ['503 with signed:true', { status: 503, body: { ...UNREADABLE, signed: true } }],
+    ['503 with signed missing', { status: 503, body: { error: 'intents order read failed', code: 'ORDER_UNREADABLE' } }],
+    ['503 with signed "false" (string)', { status: 503, body: { ...UNREADABLE, signed: 'false' } }],
+    ['503 with no JSON body', { status: 503, body: null, raw: 'Service Unavailable' }],
+    ['500 with the allowlisted code', { status: 500, body: UNREADABLE }],
+    ['502 with the allowlisted code', { status: 502, body: UNREADABLE }],
+  ] as const)('flag on: %s stays pay_invoice_unknown with the gate and reservation kept and one alert (unchanged)', async (_label, answer) => {
+    const st = raceStub(T2, '105.00')
+    st.orderStatus = 'payment_payout_completed'
+    st.payAnswers.push(answer as { status: number; body: unknown; raw?: string })
+    const { env, kv } = makeEnv({ ...TIERS, COINBASE_SETTLE_DAILY_CAP_USD: '5000' })
+    const evt = ev('105.00')
+    const res = await handleRozoWebhook(await signed(evt), env)
+    expect((await res.json() as any).deferred).toBeUndefined()
+    expect(st.payBodies).toHaveLength(1)
+    expect(rec(kv).status).toBe('pay_invoice_unknown')
+    expect(rec(kv).failureReason).toBe(`agentapi pay-invoice ${answer.status} (outcome unknown)`)
+    expect(rec(kv).events.some((e) => e.kind === 'pay_invoice_order_unreadable')).toBe(false)
+    expect((await readCoinbaseExecGate(env, PL))?.holder).toBe(evt.event_id)
+    expect(await readDailySpentAtomic(env, new Date(), 'coinbase')).toBe(105_000_000n)
+    expect((await casRead(env, `celo-retry:v1:${PL}`)).value).toBeNull()
+    expect(st.dingtalk).toHaveLength(1)
+    // A later event cannot pay while the outcome is unknown.
+    await handleRozoWebhook(await signed(ev('105.00')), env)
+    expect(st.payBodies).toHaveLength(1)
+  })
+
+  it('flag off: a 503 ORDER_UNREADABLE stays pay_invoice_unknown (the step-back is tiers-only)', async () => {
+    const st = raceStub(LEGACY, '105.00')
+    st.payAnswers.push({ status: 503, body: UNREADABLE })
+    const { env, kv } = makeEnv()
+    await handleFast(await signed(ev('105.00')), env)
+    expect(st.payBodies).toHaveLength(1)
+    expect(rec(kv).status).toBe('pay_invoice_unknown')
+    expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
   })
 
   it.each(['ORDER_NOT_PAID_OUT', 'ALPHA_ORDER_NOT_PAID_OUT'])('recovers unsigned %s under the original gate', async code => {
