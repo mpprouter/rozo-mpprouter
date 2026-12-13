@@ -39,8 +39,6 @@ const MOVED: Record<string, string> = {
   BITREFILL_FUNDER_SEND_ENABLED: 'true',
   // Added 2026-12-09: XMR Beta mode switch, off until the launch is approved.
   XMR_BETA_MODE: 'on',
-  // Temporary: XMR acceptance window 2026-12-13, remove with the wrangler.toml line.
-  XMR_BETA_ALLOW_TEST_LINKS: 'true',
   PLAYGROUND_ENABLED: 'true',
   PLAYGROUND_TURNSTILE_SITE_KEY: '0x4AAAAAAEOlP1MJ1iX6PnZl',
   PLAYGROUND_TURNSTILE_DISABLED: 'true',
