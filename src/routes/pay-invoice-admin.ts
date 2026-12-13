@@ -15,9 +15,10 @@ import {
   supportedSources,
   verifyTestPaymentId,
   withBetaSources,
+  withoutOpenRouterOnlySources,
 } from './native-sources'
 import { createQuoteReceipt, quoteIdentity } from './quote-receipt'
-import { recordOpenClawAcceptedQuote } from './openclaw-attribution'
+import { isOpenRouterQuote, recordOpenClawAcceptedQuote } from './openclaw-attribution'
 import { resolveStripeInvoice, StripeResolveError } from './invoice-provider'
 import { invoiceResolveRateLimit } from './invoice-details'
 import {
@@ -1032,11 +1033,14 @@ export async function handleQuoteInvoice(request: Request, env: Env): Promise<Re
 
   // Open native coins for this request: NATIVE_SOURCES plus any
   // NATIVE_SOURCES_BETA coin named by ?beta= (create-invoice reads the same).
-  const nativeAllowed = withBetaSources(
+  // The OpenRouter-only pilot coins (LTC, DOGE, BCH) are never listed for
+  // another merchant (create-invoice refuses them there too).
+  const nativeAllowedAll = withBetaSources(
     parseNativeSources(env.NATIVE_SOURCES),
     env.NATIVE_SOURCES_BETA,
     request.url,
   )
+  const nativeAllowed = isOpenRouterQuote(merchant) ? nativeAllowedAll : withoutOpenRouterOnlySources(nativeAllowedAll)
   const quoteReceipt = await createQuoteReceipt(
     paymentId,
     amount,
