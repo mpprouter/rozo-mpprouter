@@ -1217,7 +1217,9 @@ export async function settleCoinbaseEvent(
           eventType,
           reason: `order binding unverified: ${hold.reason}`,
         })
-        return { ok: queued, test_invoice: true, deferred: 'order_binding_unverified', reason: hold.reason, plId }
+        // A failed queue write answers 503 (webhookStatusFor) so Rozo resends.
+        if (!queued) return { ok: false, test_invoice: true, deferred: 'order_binding_unverified', reason: hold.reason, plId, retryQueueFailed: true }
+        return { ok: true, test_invoice: true, deferred: 'order_binding_unverified', reason: hold.reason, plId, celoQueued: true }
       }
     }
     if (closesTest) {

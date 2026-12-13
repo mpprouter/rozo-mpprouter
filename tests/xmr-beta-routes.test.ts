@@ -1918,6 +1918,68 @@ describe('XMR acceptance test invoice (rozotest_, exactly 30.00 USD)', () => {
     expect((await readLinkRecord(e, id)).attempts.at(-1)!.state).toBe('active')
   })
 
+  /** The atomic store, with every celo-retry queue write failing when `failRetry.on`. */
+  function retryFailingStore(failRetry: { on: boolean }) {
+    const inner = makeAtomicStoreMock()
+    return {
+      idFromName: (name: string) => inner.idFromName(name),
+      get: (id: unknown) => {
+        const stub = inner.get(id as any)
+        return {
+          fetch: async (req: Request) => {
+            if (failRetry.on && new URL(req.url).pathname.endsWith('/commit')) {
+              const body = (await req.clone().json().catch(() => null)) as any
+              if (typeof body?.key === 'string' && body.key.startsWith('celo-retry:v1:')) throw new Error('store down')
+            }
+            return stub.fetch(req)
+          },
+        }
+      },
+    }
+  }
+  /** Payout event whose order cannot be checked yet (amountReceived missing). */
+  async function unverifiablePayout(e: Env, id: string, eventId: string) {
+    const row = w.rows.get('rozo-1')
+    row.status = 'payment_payout_completed'
+    row.source = { ...row.source, amountReceived: undefined }
+    return handleRozoWebhook(await signedWebhook({
+      event_id: eventId, type: 'payment_payout_completed',
+      data: { id: 'rozo-1', orderId: id, appId: row.appId, source: { chainId: '8453' }, destination: { amount: row.destination.amount } },
+    }), e)
+  }
+
+  it('unverifiable receipt, retry queued: 200, deferred and re-driven later, never settled meanwhile', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    expect((await testOrder(id, e)).oo!.status).toBe(200)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const r = await unverifiablePayout(e, id, 'xmr-test-defer-ok')
+    expect(r.status).toBe(200)
+    expect(await r.json()).toMatchObject({ ok: true, test_invoice: true, deferred: 'order_binding_unverified', celoQueued: true })
+    expect(record(e, id).status).not.toBe('test_settled')
+    expect(await casRead(e, `celo-retry:v1:${id}`).then((x) => x.value)).not.toBeNull()
+    // The same event id is processed again (its dedup marker was dropped).
+    expect(await payout(e, id, '30.00', 'xmr-test-defer-ok')).toMatchObject({ status: 'test_settled' })
+    noMerchantSideCalls()
+  })
+
+  it('unverifiable receipt, retry queue write fails: 503 so Rozo resends, record not settled', async () => {
+    const failRetry = { on: true }
+    const e = testEnv({ ATOMIC_STORE: retryFailingStore(failRetry) })
+    const id = await mint(3000)
+    expect((await testOrder(id, e)).oo!.status).toBe(200)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const r = await unverifiablePayout(e, id, 'xmr-test-defer-fail')
+    expect(r.status).toBe(503)
+    expect(await r.json()).toMatchObject({ ok: false, test_invoice: true, deferred: 'order_binding_unverified', retryQueueFailed: true })
+    expect(record(e, id).status).not.toBe('test_settled')
+    // The resend of the same event is accepted and settles once readable.
+    failRetry.on = false
+    expect(await payout(e, id, '30.00', 'xmr-test-defer-fail')).toMatchObject({ status: 'test_settled' })
+    noMerchantSideCalls()
+  })
+
   it('the same 3% receipt guard as a real XMR invoice: a 2.9% shortfall settles, 3.4% is held and never settles', async () => {
     const e = testEnv()
     const id = await mint(3000)
