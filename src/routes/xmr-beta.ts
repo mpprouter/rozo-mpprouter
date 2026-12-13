@@ -1133,6 +1133,10 @@ export type XmrPublicState =
   | 'swapping'
   | 'usdc_sent'
   | 'credits_delivered'
+  // Internal rozotest_ invoice only (never a real order): the Rozo payout to
+  // the settlement wallet completed and the router closed it as test_settled.
+  // Successful and final, but no merchant credits were bought.
+  | 'test_settled'
   | 'underpaid'
   | 'review'
   | 'refunding'
@@ -1175,6 +1179,8 @@ export function composeXmrState(input: {
 }): XmrPublicState {
   const { view, rozoStatus, fulfillmentStatus } = input
   if (fulfillmentStatus === 'paid' && rozoStatus && ROZO_PAYOUT_DONE.has(rozoStatus)) return 'credits_delivered'
+  // Only a rozotest_ order can carry this router status (webhook.ts).
+  if (fulfillmentStatus === 'test_settled' && rozoStatus && ROZO_PAYOUT_DONE.has(rozoStatus)) return 'test_settled'
   if (fulfillmentStatus && FULFILLMENT_NEEDS_HUMAN.has(fulfillmentStatus)) {
     if (input.amountReceivedAtomic !== null && input.amountReceivedAtomic < input.creditsAtomic) return 'underpaid'
     return 'review'
@@ -1192,7 +1198,8 @@ export function composeXmrState(input: {
  * Early lock release, only on a trusted "nothing more will be paid out" state
  * (pure, exported for tests):
  *   - the provider, read NOW, reports `refunded` (final at both providers), or
- *   - the invoice was paid and the Rozo order reports its payout completed.
+ *   - the invoice was paid (or, for an internal test invoice, closed as
+ *     test_settled) and the Rozo order reports its payout completed.
  * Never on the locally displayed deadline, never on an unreadable provider
  * (view null), and never on provider `expired` / `failed`: those are not
  * final at Wagyu (support can still recover a late deposit). Otherwise the
@@ -1201,7 +1208,7 @@ export function composeXmrState(input: {
  * when the Rozo order can no longer be paid or rotated anyway.
  */
 export function shouldReleaseLock(view: Pick<ProviderOrderView, 'state' | 'final'> | null, state: XmrPublicState): boolean {
-  if (state === 'credits_delivered') return true
+  if (state === 'credits_delivered' || state === 'test_settled') return true
   return view !== null && view.final === true && view.state === 'refunded'
 }
 
@@ -1305,7 +1312,9 @@ export async function handleXmrBetaStatus(request: Request, env: Env): Promise<R
         ? `We are checking this payment. Contact ${CONTACT} if you need help.`
         : state === 'expired'
           ? 'This XMR order expired. Do not send XMR to its address.'
-          : undefined
+          : state === 'test_settled'
+            ? 'Internal test invoice settled. No merchant invoice was paid.'
+            : undefined
   const body: Record<string, unknown> = {
     ...base,
     state,

@@ -1882,6 +1882,42 @@ describe('XMR acceptance test invoice (rozotest_, exactly 30.00 USD)', () => {
     noMerchantSideCalls()
   })
 
+  it('status endpoint: a settled test order reports test_settled (not credits_delivered) and releases the lock', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    const { oo } = await testOrder(id, e)
+    expect(oo!.status).toBe(200)
+    // Before settlement the status is not terminal and the lock is held.
+    resetXmrStatusCache()
+    w.rows.get('rozo-1').status = 'payment_payin_completed'
+    const before = await status(oo!.body.orderId, e)
+    expect(before.body.state).toBe('usdc_sent')
+    expect((await readLinkRecord(e, id)).attempts.at(-1)!.state).toBe('active')
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    expect(await payout(e, id, '30.00')).toMatchObject({ status: 'test_settled' })
+    resetXmrStatusCache()
+    const after = await status(oo!.body.orderId, e)
+    expect(after.status).toBe(200)
+    expect(after.body).toMatchObject({ ok: true, state: 'test_settled', rozo: { status: 'payment_payout_completed', amountReceived: '30.00' } })
+    expect(after.body.message).toContain('No merchant invoice was paid')
+    // Released exactly like a paid order.
+    expect((await readLinkRecord(e, id)).attempts.at(-1)!.state).toBe('released')
+    noMerchantSideCalls()
+  })
+
+  it('a held test order (receipt more than 3% short) is reported for review and keeps the lock', async () => {
+    const e = testEnv()
+    const id = await mint(3000)
+    const { oo } = await testOrder(id, e)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expect(await payout(e, id, '28.98')).toMatchObject({ status: 'order_binding_failed' })
+    resetXmrStatusCache()
+    const s = await status(oo!.body.orderId, e)
+    expect(s.body.state).toBe('underpaid')
+    expect((await readLinkRecord(e, id)).attempts.at(-1)!.state).toBe('active')
+  })
+
   it('the same 3% receipt guard as a real XMR invoice: a 2.9% shortfall settles, 3.4% is held and never settles', async () => {
     const e = testEnv()
     const id = await mint(3000)
