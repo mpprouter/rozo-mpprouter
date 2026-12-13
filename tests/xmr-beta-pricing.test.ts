@@ -9,7 +9,10 @@ import {
   XMR_BETA_MAX_GROSS_CENTS,
   XMR_BETA_MIN_CREDITS_CENTS,
   centsToUsd,
+  ROZO_INTENTS_UNDERPAY_BAND_ATOMIC,
   chooseRoute,
+  eligibilityBaseAtomic,
+  eligibilityFloorAtomic,
   deviationExceeds,
   exceedsRequoteTolerance,
   feeLabelFor,
@@ -115,7 +118,8 @@ describe('amounts and rounding', () => {
 })
 
 describe('eligibility and routing', () => {
-  const required = 50_500_000n // $50.50
+  const credits = 50_000_000n // $50.00 invoice
+  const required = 50_500_000n // $50.50 = credits + 1% Rozo fee
 
   it('margin is max($0.10, 0.2%)', () => {
     expect(marginAtomic(50_500_000n)).toBe(101_000n)
@@ -130,15 +134,47 @@ describe('eligibility and routing', () => {
       q({ provider: 'changenow', chainId: 8453, estUsdcAtomic: 52_000_000n, belowMinimum: true }),
       q({ provider: 'changenow', chainId: 42161, estUsdcAtomic: 53_000_000n, available: false }),
     ]
-    const r = chooseRoute(quotes, required)
+    const r = chooseRoute(quotes, credits, required)
     expect(r.chosen?.provider).toBe('wagyu')
     expect(r.chosen?.chainId).toBe(42161)
   })
 
-  it('est exactly at required + margin is eligible; one atomic unit less is not', () => {
-    const floor = required + marginAtomic(required)
-    expect(chooseRoute([q({ estUsdcAtomic: floor })], required).chosen).not.toBeNull()
-    expect(chooseRoute([q({ estUsdcAtomic: floor - 1n })], required).chosen).toBeNull()
+  it('est exactly at credits + margin is eligible; one atomic unit less is not', () => {
+    const floor = credits + marginAtomic(credits)
+    expect(floor).toBe(50_100_000n)
+    expect(eligibilityFloorAtomic(credits, required)).toBe(floor)
+    expect(chooseRoute([q({ estUsdcAtomic: floor })], credits, required).chosen).not.toBeNull()
+    expect(chooseRoute([q({ estUsdcAtomic: floor - 1n })], credits, required).chosen).toBeNull()
+  })
+
+  it('founder 2026-12-13: a $30.00 invoice routes when Wagyu nets $30.29 (floor $30.10, was $30.40)', () => {
+    const c = 30_000_000n
+    const r = 30_300_000n
+    expect(eligibilityFloorAtomic(c, r)).toBe(30_100_000n)
+    expect(chooseRoute([q({ estUsdcAtomic: 30_290_000n })], c, r).chosen?.provider).toBe('wagyu')
+    expect(chooseRoute([q({ estUsdcAtomic: 30_090_000n })], c, r).chosen).toBeNull()
+    expect(chooseRoute([q({ estUsdcAtomic: 30_099_999n })], c, r).chosen).toBeNull()
+  })
+
+  it('a higher Rozo fee does not raise the floor: credits, not callerPays, is the base', () => {
+    const c = 40_000_000n
+    const lowFee = 40_400_000n // 1%
+    const highFee = 40_800_000n // 2%
+    expect(eligibilityFloorAtomic(c, lowFee)).toBe(40_100_000n)
+    expect(eligibilityFloorAtomic(c, highFee)).toBe(40_100_000n)
+    expect(chooseRoute([q({ estUsdcAtomic: 40_150_000n })], c, highFee).chosen).not.toBeNull()
+    // No fee (callerPays == credits): same floor as before the change.
+    expect(eligibilityFloorAtomic(c, c)).toBe(c + marginAtomic(c))
+  })
+
+  it('never more than the Rozo Intents underpay band below callerPays', () => {
+    expect(ROZO_INTENTS_UNDERPAY_BAND_ATOMIC).toBe(1_000_000n)
+    // $500 invoice, $505 Rozo order: base is 504.00 (band), not 500.00.
+    expect(eligibilityBaseAtomic(500_000_000n, 505_000_000n)).toBe(504_000_000n)
+    expect(eligibilityFloorAtomic(500_000_000n, 505_000_000n)).toBe(504_000_000n + 1_008_000n)
+    expect(chooseRoute([q({ estUsdcAtomic: 501_000_000n })], 500_000_000n, 505_000_000n).chosen).toBeNull()
+    // Fee exactly at the band: credits and band agree.
+    expect(eligibilityBaseAtomic(100_000_000n, 101_000_000n)).toBe(100_000_000n)
   })
 
   it('ties go to Wagyu, then Base', () => {
@@ -147,17 +183,17 @@ describe('eligibility and routing', () => {
       q({ provider: 'changenow', chainId: 8453, estUsdcAtomic: same }),
       q({ provider: 'wagyu', chainId: 42161, estUsdcAtomic: same }),
       q({ provider: 'wagyu', chainId: 8453, estUsdcAtomic: same }),
-    ], required)
+    ], credits, required)
     expect([r.chosen?.provider, r.chosen?.chainId]).toEqual(['wagyu', 8453])
     const r2 = chooseRoute([
       q({ provider: 'changenow', chainId: 42161, estUsdcAtomic: same }),
       q({ provider: 'changenow', chainId: 8453, estUsdcAtomic: same }),
-    ], required)
+    ], credits, required)
     expect(r2.chosen?.chainId).toBe(8453)
   })
 
   it('both providers down = no route', () => {
-    expect(chooseRoute([q({ available: false, estUsdcAtomic: null })], required).chosen).toBeNull()
+    expect(chooseRoute([q({ available: false, estUsdcAtomic: null })], credits, required).chosen).toBeNull()
   })
 
   it('fee label: explicit non-zero rate only', () => {

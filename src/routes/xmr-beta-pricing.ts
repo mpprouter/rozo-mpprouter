@@ -61,6 +61,12 @@ export const XMR_PRICE_DEVIATION_MAX_BPS = 500n
 /** Eligibility margin: max($0.10, 0.2% of required USDC). */
 export const XMR_MARGIN_MIN_ATOMIC = 100_000n
 export const XMR_MARGIN_BPS = 20n
+/**
+ * Rozo Intents underpay band: a pay-in at most this far below the Rozo order
+ * amount (callerPays) is still matched; further below, the order is refused
+ * or left unmatched (see the XMR_SHORTFALL_COVER_BPS note above).
+ */
+export const ROZO_INTENTS_UNDERPAY_BAND_ATOMIC = 1_000_000n
 
 export const XMR_DECIMALS = 12
 /** xmrAmount is rounded UP to 8 decimals so wallets accept it as typed. */
@@ -227,7 +233,7 @@ export function parseUsdcDown(raw: unknown): bigint | null {
   return BigInt(m[1]) * 1_000_000n + BigInt((m[2] ?? '').slice(0, 6).padEnd(6, '0'))
 }
 
-/** Required margin above required_usdc for a quote to be eligible. */
+/** Slippage margin added to the eligibility base (eligibilityBaseAtomic). */
 export function marginAtomic(requiredAtomic: bigint): bigint {
   const pct = (requiredAtomic * XMR_MARGIN_BPS + 9_999n) / 10_000n
   return pct > XMR_MARGIN_MIN_ATOMIC ? pct : XMR_MARGIN_MIN_ATOMIC
@@ -277,11 +283,38 @@ export interface RouteChoice {
 }
 
 /**
- * Eligible: available, not below the provider minimum, and est_usdc >=
- * required + margin. Highest est_usdc wins; ties: Wagyu, then Base.
+ * Amount the eligibility margin is added to (pure, exported for tests).
+ *
+ * Founder decision 2026-12-13 ("放宽 … 其他人也可以适当放宽 … 我不想用户再等
+ * … 因为我们已经加了手续费了"): for every XMR order Rozo gives up (part of) its
+ * own service fee rather than refuse a route. The base is the invoice credits,
+ * not callerPays (credits + Rozo fee). The slippage margin stays on top: a
+ * receipt below credits is held as underpaid, so a floor at bare credits
+ * would turn ordinary estimate slippage into held orders.
+ *
+ * The base never drops more than the Rozo Intents underpay band below
+ * callerPays: the Rozo order is still for callerPays, and a pay-in further
+ * short is refused or unmatched by Intents. Up to a fee of about $1 this is
+ * exactly credits; above it the band binds.
  */
-export function chooseRoute(quotes: readonly ProviderQuote[], requiredAtomic: bigint): RouteChoice {
-  const floor = requiredAtomic + marginAtomic(requiredAtomic)
+export function eligibilityBaseAtomic(creditsAtomic: bigint, requiredAtomic: bigint): bigint {
+  const bandFloor = requiredAtomic - ROZO_INTENTS_UNDERPAY_BAND_ATOMIC
+  return creditsAtomic > bandFloor ? creditsAtomic : bandFloor
+}
+
+/** Eligibility floor: base + max($0.10, 0.2% of base). See eligibilityBaseAtomic. */
+export function eligibilityFloorAtomic(creditsAtomic: bigint, requiredAtomic: bigint): bigint {
+  const base = eligibilityBaseAtomic(creditsAtomic, requiredAtomic)
+  return base + marginAtomic(base)
+}
+
+/**
+ * Eligible: available, not below the provider minimum, and est_usdc >=
+ * eligibilityFloorAtomic(credits, required). Highest est_usdc wins; ties:
+ * Wagyu, then Base. `requiredAtomic` (callerPays) is the Rozo order amount.
+ */
+export function chooseRoute(quotes: readonly ProviderQuote[], creditsAtomic: bigint, requiredAtomic: bigint): RouteChoice {
+  const floor = eligibilityFloorAtomic(creditsAtomic, requiredAtomic)
   const eligible = quotes.filter(
     (q) => q.available && !q.belowMinimum && q.estUsdcAtomic !== null && q.estUsdcAtomic >= floor,
   )

@@ -620,6 +620,18 @@ describe('quote', () => {
     expect(r.body).toMatchObject({ code: 'NO_ROUTE', message: 'XMR Beta is temporarily unavailable for this amount.' })
   })
 
+  it('founder 2026-12-13: $30.00 with Wagyu netting $30.29 quotes (credits floor $30.10, not callerPays $30.30 + margin)', async () => {
+    // gross $30.90; 197 bps loss -> about $30.29 delivered.
+    w.wagyuLossBps = { 8453: 197, 42161: 197 }
+    w.changenowLossBps = { 8453: 400, 42161: 400 }
+    const r = await quote({ amountUsd: '30.00' })
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ provider: 'wagyu', chainId: 8453, credits: '30.00', grossUsd: '30.90', requiredUsdc: '30.30' })
+    // Below credits + $0.10 still refuses.
+    w.wagyuLossBps = { 8453: 263, 42161: 263 } // about $30.087
+    expect((await quote({ amountUsd: '30.00' })).body.code).toBe('NO_ROUTE')
+  })
+
   it('reference price unavailable or more than 5% off the provider valuation: fail closed', async () => {
     w.price = null
     expect((await quote({ amountUsd: '50.00' })).body.code).toBe('NO_ROUTE')
@@ -746,6 +758,16 @@ describe('order', () => {
     expect(o.body.code).toBe('PROVIDER_RESPONSE_MISMATCH')
     expect(JSON.stringify(o.body)).not.toContain(DEPOSIT)
     expect((await readLinkRecord(env, PL)).attempts[0].state).toBe('mismatch')
+  })
+
+  it('order-time re-quote accepts a quote that passed only under the credits floor (no QUOTE_CHANGED)', async () => {
+    w.linkAmount = '30.00'
+    w.wagyuLossBps = { 8453: 197, 42161: 197 }
+    w.changenowLossBps = { 8453: 400, 42161: 400 }
+    const o = await quotedOrder()
+    expect(o.status).toBe(200)
+    expect(o.body).toMatchObject({ ok: true, provider: 'wagyu', chainId: 8453, credits: '30.00', grossUsd: '30.90' })
+    expect(w.wagyuCreates).toHaveLength(1)
   })
 
   it('QUOTE_CHANGED: price moved > 0.5%, provider changed, or link amount differs from the typed amount', async () => {
