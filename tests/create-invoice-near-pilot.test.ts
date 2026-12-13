@@ -30,6 +30,7 @@ import { classifyCreateFailure } from '../src/routes/create-failure-alert'
 import {
   ALL_NATIVE_SOURCES,
   BETA_NATIVE_SOURCES,
+  PUBLIC_BETA_NATIVE_SOURCES,
   NEAR_PILOT_MAX_USD,
   ORDER_CAP_USD,
   STABLE_SOURCES,
@@ -268,19 +269,27 @@ describe('pilot source table (N4, N6)', () => {
     }
   })
 
-  it('opens only with a NATIVE_SOURCES_BETA entry AND ?beta=<symbol>', () => {
+  it('Public Beta (2026-12-13): opens whenever listed in NATIVE_SOURCES_BETA, with or without ?beta=', () => {
     const base = parseNativeSources(PROD_NATIVE)
     for (const p of PILOT) {
       const lc = p.sym.toLowerCase()
-      // not listed
+      expect(PUBLIC_BETA_NATIVE_SOURCES.has(p.key)).toBe(true)
+      // not listed: closed even with the param
       expect(withBetaSources(base, 'ZEC@9133,BTC@9000', `https://x/q?beta=${lc}`).has(p.key)).toBe(false)
-      // listed, no param / another param
-      expect(withBetaSources(base, ALL_PILOT_BETA, 'https://x/q').has(p.key)).toBe(false)
-      expect(withBetaSources(base, ALL_PILOT_BETA, 'https://x/q?beta=zec').has(p.key)).toBe(false)
+      expect(withBetaSources(base, '', `https://x/q?beta=${lc}`).has(p.key)).toBe(false)
+      expect(withBetaSources(base, undefined, 'https://x/q').has(p.key)).toBe(false)
+      // listed, no param / another param: open, and the other beta coins stay closed
+      const noParam = withBetaSources(base, ALL_PILOT_BETA, 'https://x/q')
+      expect(noParam.has(p.key)).toBe(true)
+      expect(noParam.has('ZEC@9133')).toBe(false)
+      expect(noParam.has('BTC@9000')).toBe(false)
+      expect(withBetaSources(base, ALL_PILOT_BETA, 'https://x/q?beta=zec').has(p.key)).toBe(true)
+      expect(withBetaSources(base, ALL_PILOT_BETA, null).has(p.key)).toBe(true)
       // listed + param
       const open = withBetaSources(base, ALL_PILOT_BETA, `https://x/q?beta=${lc}`)
       expect(open.has(p.key)).toBe(true)
       expect(open.has('ZEC@9133')).toBe(false)
+      expect(open.has('BTC@9000')).toBe(false)
       expect(supportedSources(STABLE_SOURCES, open)[p.chainId]).toEqual([p.sym])
     }
     expect([...parseBetaNativeSources(ALL_PILOT_BETA)].sort()).toEqual(['BCH@9004', 'BTC@9000', 'DOGE@9003', 'LTC@9001', 'ZEC@9133'])
@@ -460,11 +469,15 @@ describe('N4 gate matrix on create-invoice', () => {
       expect(r.json.code).toBe('UNSUPPORTED_SOURCE')
       expect(createCalls).toBe(0)
     })
-    it(`${p.sym}: listed but no ?beta= -> UNSUPPORTED_SOURCE`, async () => {
+    it(`${p.sym}: listed, no ?beta= -> Public Beta order (2026-12-13)`, async () => {
       const r = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: src(p), refund_address: p.refund })
+      expect(r.status).toBe(200)
+      expect(createCalls).toBe(1)
+      expect(createdIntent.source).toEqual({ chainId: p.chainId, tokenSymbol: p.sym, refundAddress: p.refund })
+    })
+    it(`${p.sym}: listed, no ?beta=, no refund address -> still refused`, async () => {
+      const r = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: src(p) })
       expect(r.status).toBe(400)
-      expect(r.json.code).toBe('UNSUPPORTED_SOURCE')
-      expect(r.json.supported_sources?.[p.chainId]).toBeUndefined()
       expect(createCalls).toBe(0)
     })
     it(`${p.sym}: listed + ?beta= -> exactOut order with the fixed contract body`, async () => {
@@ -640,14 +653,18 @@ describe('N5 OpenRouter only', () => {
 
 describe('quote-invoice listing', () => {
   for (const p of PILOT) {
-    it(`${p.sym}: hidden without NATIVE_SOURCES_BETA or without ?beta=, shown for OpenRouter with both`, async () => {
+    it(`${p.sym}: hidden without NATIVE_SOURCES_BETA, shown for OpenRouter when listed (Public Beta, no ?beta= needed)`, async () => {
       const off = await post(handleQuoteInvoice as any, { payment_id: SESSION_ID }, { env: makeEnv({ NATIVE_SOURCES_BETA: 'ZEC@9133,BTC@9000' }), query: beta(p) })
       expect(off.status).toBe(200)
       expect(off.json.supportedSources[p.chainId]).toBeUndefined()
       expect(off.json.sourceMeta[p.key]).toBeUndefined()
       expect(off.json.nativeMaxUsd[p.chainId]).toBeUndefined()
       const noParam = await post(handleQuoteInvoice as any, { payment_id: SESSION_ID })
-      expect(noParam.json.supportedSources[p.chainId]).toBeUndefined()
+      expect(noParam.json.supportedSources[p.chainId]).toEqual([p.sym])
+      expect(noParam.json.sourceMeta[p.key]).toEqual({ eta_seconds: p.eta, refund_address_required: true, beta: true, address_single_use: true })
+      expect(noParam.json.nativeMaxUsd[p.chainId]).toEqual({ [p.sym]: 500 })
+      // Public Beta of the pilot coins does not open ZEC or on-chain BTC.
+      expect(noParam.json.supportedSources['9133']).toBeUndefined()
       const on = await post(handleQuoteInvoice as any, { payment_id: SESSION_ID }, { query: beta(p) })
       expect(on.json.supportedSources[p.chainId]).toEqual([p.sym])
       expect(on.json.sourceMeta[p.key].refund_address_required).toBe(true)
@@ -659,6 +676,9 @@ describe('quote-invoice listing', () => {
       expect(r.status).toBe(200)
       expect(r.json.supportedSources[p.chainId]).toBeUndefined()
       expect(r.json.sourceMeta[p.key]).toBeUndefined()
+      const plain = await post(handleQuoteInvoice as any, { payment_id: SESSION_ID })
+      expect(plain.json.supportedSources[p.chainId]).toBeUndefined()
+      expect(plain.json.sourceMeta[p.key]).toBeUndefined()
       expect(r.json.supportedSources['9133']).toEqual(['ZEC']) // N1: ZEC listing unchanged
     })
   }
@@ -829,10 +849,8 @@ describe('upstream refusals (rozo-intents-api #1317 vocabulary)', () => {
 
 describe('rozotest_ invoice (internal test, never pays Coinbase)', () => {
   for (const p of PILOT) {
-    it(`${p.sym}: a $20 test invoice is accepted only with ?beta= and the beta listing, with a synthetic link horizon`, async () => {
+    it(`${p.sym}: a $20 test invoice is accepted only with the beta listing (Public Beta: param optional), with a synthetic link horizon`, async () => {
       const id = await signTestPaymentId(SECRET, 2000, `pilot${p.sym.toLowerCase()}1`)
-      const noParam = await post(handleCreateInvoice, { payment_id: id, source: src(p), refund_address: p.refund })
-      expect(noParam.status).toBe(400)
       const notListed = await post(handleCreateInvoice, { payment_id: id, source: src(p), refund_address: p.refund }, {
         env: makeEnv({ NATIVE_SOURCES_BETA: 'ZEC@9133' }), query: beta(p),
       })

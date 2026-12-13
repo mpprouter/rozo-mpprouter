@@ -94,6 +94,12 @@ export interface NativeSourceDef {
   /** Opened only through NATIVE_SOURCES_BETA + `?beta=<symbol>`. */
   beta?: boolean
   /**
+   * Public Beta: a beta coin that, while listed in NATIVE_SOURCES_BETA, is
+   * open on every request with no `?beta=` param (still labelled beta in
+   * sourceMeta). Removing it from NATIVE_SOURCES_BETA closes it again.
+   */
+  publicBeta?: boolean
+  /**
    * Pays only OpenRouter Coinbase invoices (isOpenRouterQuote) or an internal
    * rozotest_ invoice; every other merchant, Stripe, Bitrefill and gift cards
    * refuse it. The coin's own maxUsd is its whole cap (NATIVE_MAX_USD neither
@@ -208,9 +214,11 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
   // address, 1Click swaps it EXACT_OUTPUT to Base USDC and refunds to the
   // payer's own address (refund_address, mandatory, checksum-verified in
   // utxo-refund-address.ts). Rozo holds no wallet for these coins. Internal
-  // chain ids from rozo-intents-api shared/native-create-protocol.ts. Beta
-  // only (NATIVE_SOURCES_BETA + `?beta=ltc|doge|bch`), OpenRouter invoices
-  // and rozotest_ invoices only. etaSeconds is a display estimate.
+  // chain ids from rozo-intents-api shared/native-create-protocol.ts.
+  // OpenRouter invoices and rozotest_ invoices only. etaSeconds is a display
+  // estimate. Public Beta from 2026-12-13 (founder: "if all resolved. make it
+  // test on mainnet ... mention on the page as beta"): open on every request
+  // while listed in NATIVE_SOURCES_BETA, no `?beta=` needed (publicBeta).
   '9001': {
     symbol: 'LTC',
     tokenAddress: '',
@@ -219,6 +227,7 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
     etaSeconds: 900,
     refundAddressRequired: true,
     beta: true,
+    publicBeta: true,
     openRouterOnly: true,
   },
   '9003': {
@@ -229,6 +238,7 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
     etaSeconds: 600,
     refundAddressRequired: true,
     beta: true,
+    publicBeta: true,
     openRouterOnly: true,
   },
   '9004': {
@@ -239,6 +249,7 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
     etaSeconds: 3600,
     refundAddressRequired: true,
     beta: true,
+    publicBeta: true,
     openRouterOnly: true,
   },
 }
@@ -453,6 +464,13 @@ export const BETA_NATIVE_SOURCES: ReadonlySet<string> = new Set(
     .map(([chainId, d]) => nativeKey(chainId, d)),
 )
 
+/** Public Beta coins: beta coins open on every request while listed in NATIVE_SOURCES_BETA. */
+export const PUBLIC_BETA_NATIVE_SOURCES: ReadonlySet<string> = new Set(
+  Object.entries(NATIVE_SOURCE_DEFS)
+    .filter(([, d]) => d.beta && d.publicBeta)
+    .map(([chainId, d]) => nativeKey(chainId, d)),
+)
+
 /**
  * Parse the NATIVE_SOURCES var into "SYMBOL@chainId" keys we actually support.
  * Beta coins are dropped here: they open only per request (withBetaSources).
@@ -529,8 +547,9 @@ export function zecShieldedMaxUsd(raw: string | undefined): number {
 
 /**
  * The native set for one request: `base` plus each NATIVE_SOURCES_BETA coin
- * whose symbol the request named in `?beta=`. No param (or an unset
- * NATIVE_SOURCES_BETA) returns `base` unchanged.
+ * whose symbol the request named in `?beta=`, plus every listed Public Beta
+ * coin (publicBeta) with or without the param. Nothing to add (no param, no
+ * listed Public Beta coin) returns `base` unchanged.
  */
 export function withBetaSources(
   base: ReadonlySet<string>,
@@ -538,9 +557,13 @@ export function withBetaSources(
   requestUrl: string | URL | null | undefined,
 ): ReadonlySet<string> {
   const asked = betaParamSymbols(requestUrl)
-  if (asked.size === 0) return base
+  const listed = parseBetaNativeSources(betaRaw)
+  const publicKeys = [...listed].filter((key) => PUBLIC_BETA_NATIVE_SOURCES.has(key))
+  if (asked.size === 0 && publicKeys.length === 0) return base
   const out = new Set(base)
-  for (const key of parseBetaNativeSources(betaRaw)) {
+  // Public Beta coins open with or without the param.
+  for (const key of publicKeys) out.add(key)
+  for (const key of listed) {
     // A beta stable source opens under its own param name (`?beta=celo`),
     // never under its token symbol (`?beta=usdt` would be ambiguous).
     const param = BETA_STABLE_SOURCES[key]?.param ?? key.split('@')[0].toLowerCase()
