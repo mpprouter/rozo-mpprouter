@@ -325,8 +325,9 @@ INTENTS_WARMUP = "on"
 # To stop new Celo payments without a code change: CELO_FULFILLMENT_PAUSED = "on".
 # Rollback (BTC only): remove BTC@9000 and redeploy.
 # LTC@9001, DOGE@9003, BCH@9004 = NEAR 1Click pilot coins, opened for internal
-# testing 2026-12-13 (founder: "三币后端上线…并且测试一下吧"), only with
-# ?beta=ltc|doge|bch, OpenRouter or signed rozotest_ invoices, cap
+# testing 2026-12-13 (founder: "三币后端上线…并且测试一下吧"), Public Beta the
+# same day (publicBeta in native-sources.ts: open without ?beta= while listed
+# here), OpenRouter or signed rozotest_ invoices only, cap
 # NEAR_PILOT_MAX_USD, refund address required. rozo-intents-api keeps its own
 # switch (merchant_native_tokens <COIN>@<chain> enabled for merchant_openrouter).
 # Rollback (pilot coins only): remove the three entries and redeploy.
