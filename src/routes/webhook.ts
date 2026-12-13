@@ -7,6 +7,7 @@ import {
   coinbaseOrderKind,
   funderTiersEnabled,
   isSignerNotPaidOutYet,
+  isSignerOrderUnreadable,
   orderPaidOutForSigner,
   resolvePayingFunder,
   type NoOrderCoinbaseSource,
@@ -1718,9 +1719,14 @@ export async function settleCoinbaseEvent(
         session_status: payResult.body?.coinbase?.session?.status ?? null,
       },
     })
-  } else if (funder.expectedFunder && isSignerNotPaidOutYet(payResult.status, payResult.body)) {
+  } else if (funder.expectedFunder && (
+    isSignerNotPaidOutYet(payResult.status, payResult.body) ||
+    isSignerOrderUnreadable(payResult.status, payResult.body)
+  )) {
     // Tiers on: the signer read the order before signing anything and found
-    // it not paid out yet (409, signed:false). Not a decision: give back the
+    // it not paid out yet (409, signed:false), or its order read itself failed
+    // before any funder was selected (503 ORDER_UNREADABLE, signed:false; any
+    // other 503 stays pay_invoice_unknown below). Not a decision: give back the
     // reservation and the exec gate (nothing was signed, so this is the
     // definite pre-send case where release is allowed), step the record back
     // to its pre-pay status and wait for the payout, exactly like 7f. The next
@@ -1729,7 +1735,9 @@ export async function settleCoinbaseEvent(
     // and stopped; the re-drive queued below picks the order up.
     await releaseReservation()
     rec.events.push({
-      kind: 'pay_invoice_not_paid_out_yet',
+      kind: isSignerOrderUnreadable(payResult.status, payResult.body)
+        ? 'pay_invoice_order_unreadable'
+        : 'pay_invoice_not_paid_out_yet',
       at: new Date().toISOString(),
       event_id: eventId,
       detail: { status: payResult.status, code: payResult.body?.code ?? null },
