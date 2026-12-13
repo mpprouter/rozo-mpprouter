@@ -414,7 +414,10 @@ export async function computeQuote(
     return { ok: false, res: fail(422, 'AMOUNT_TOO_LARGE', 'This amount is too large for XMR Beta.', { minUsd }) }
   }
   const pricing = resolveCheckoutPricing(centsToUsdcAtomic(creditsCents), merchant, env.CHECKOUT_WEB_FEE_BPS)
+  // Rozo order amount; shown and logged. Eligibility uses the credits floor
+  // (eligibilityFloorAtomic, founder 2026-12-13).
   const requiredAtomic = pricing.callerPaysAtomic
+  const creditsAtomic = pricing.originalAtomic
   const quoteId = `xq_${randomHex(12)}`
   const quotedAt = Date.now()
   const noRoute = (outcome: string, extraLog: Partial<XmrQuoteLog> = {}) => ({
@@ -461,7 +464,7 @@ export async function computeQuote(
   let outcome = 'ok'
   if (crossCheck.length === 0) outcome = 'all_providers_unavailable'
   else if (crossCheck.some((v) => deviationExceeds(refValueCents, v))) outcome = 'reference_deviation'
-  const choice = outcome === 'ok' ? chooseRoute(quotes, requiredAtomic) : { chosen: null, eligible: [] }
+  const choice = outcome === 'ok' ? chooseRoute(quotes, creditsAtomic, requiredAtomic) : { chosen: null, eligible: [] }
   if (outcome === 'ok' && !choice.chosen) outcome = 'no_eligible_quote'
   await writeQuoteLog(env, baseLog(quoteId, quotedAt, priceE8, xmrAtomic, creditsCents, grossCents, requiredAtomic, linkId, quotes, choice.chosen, outcome))
   await background(recordQuoteHealth(env, quoteObservation(quotes, outcome)), opts.waitUntil)
