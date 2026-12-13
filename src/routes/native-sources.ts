@@ -833,4 +833,35 @@ export async function verifyTestPaymentId(secret: string | undefined, id: string
   return diff === 0 ? cents : null
 }
 
+// XMR Beta acceptance test (founder 2026-12-13): one internal test invoice of
+// exactly 30.00 USD, the XMR minimum (xmr-beta-pricing.ts). Same id format and
+// secret as above; only the XMR route (xmr-beta.ts, and create-invoice when
+// that route calls it) accepts this amount. Every other path keeps
+// TEST_MAX_CENTS, so an id of this amount is refused there.
+export const XMR_TEST_INVOICE_CENTS = 3000
+
+/** Cents (always XMR_TEST_INVOICE_CENTS) for a validly signed XMR test id, else null. */
+export async function verifyXmrTestPaymentId(secret: string | undefined, id: string): Promise<number | null> {
+  if (!secret) return null
+  const m = TEST_ID_RE.exec(id)
+  // Canonical amount spelling only (no leading zeros), so one signed id is one link.
+  if (!m || m[1] !== String(XMR_TEST_INVOICE_CENTS)) return null
+  const expected = (await hmacHex(secret, `${XMR_TEST_INVOICE_CENTS}.${m[2]}`)).slice(0, 16)
+  let diff = 0
+  for (let i = 0; i < 16; i++) diff |= expected.charCodeAt(i) ^ m[3].charCodeAt(i)
+  return diff === 0 ? XMR_TEST_INVOICE_CENTS : null
+}
+
+/**
+ * Webhook side: the invoice cents of a test id whose amount only the XMR
+ * route accepts (above TEST_MAX_CENTS), else null. No signature check: the
+ * order was created only after one, and this only adds a hold.
+ */
+export function xmrTestInvoiceCentsOf(id: string | null | undefined): number | null {
+  if (typeof id !== 'string') return null
+  const m = TEST_ID_RE.exec(id)
+  const cents = m ? Number(m[1]) : NaN
+  return Number.isInteger(cents) && cents > TEST_MAX_CENTS ? cents : null
+}
+
 export const TEST_MERCHANT_NAME = 'Rozo Test Invoice'

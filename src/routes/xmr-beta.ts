@@ -29,7 +29,7 @@ import { formatUsdcAtomic, resolveCheckoutPricing } from './checkout-web-pricing
 import { checkCreateInvoiceGate, clientIp, type GateScope } from './create-invoice-gate'
 import { checkoutIntakePaused, checkoutIntakePausedResponse } from './checkout-control'
 import { handleCreateInvoice, resolveCoinbaseLinkExpiry } from './create-invoice'
-import { isTestPaymentId, TEST_MERCHANT_NAME, verifyTestPaymentId } from './native-sources'
+import { isTestPaymentId, TEST_MERCHANT_NAME, verifyXmrTestPaymentId } from './native-sources'
 import { isOpenRouterQuote } from './openclaw-attribution'
 import { createQuoteReceipt } from './quote-receipt'
 import { fetchRozoPaymentById, loadRecord } from './webhook'
@@ -280,7 +280,12 @@ interface ResolvedLink {
 async function resolveLink(env: Env, rawUrl: unknown): Promise<{ ok: true; link: ResolvedLink } | { ok: false; res: Response }> {
   const bad = (status: number, code: string, message: string) => ({ ok: false as const, res: fail(status, code, message) })
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return bad(400, 'INVALID_LINK', 'Paste the OpenRouter or Venice payment link.')
-  const { normalized, error, provider_detected } = normalizePayInvoiceBody({ url: rawUrl })
+  // A bare internal test id (rozotest_...) is read as a payment id so the
+  // test branch below sees it; it never goes to quote-invoice. Any other
+  // input is normalized exactly as before.
+  const { normalized, error, provider_detected } = normalizePayInvoiceBody(
+    isTestPaymentId(rawUrl.trim()) ? { payment_id: rawUrl.trim() } : { url: rawUrl },
+  )
   if (!normalized || error) return bad(400, 'INVALID_LINK', 'Could not read the payment link.')
   if (provider_detected === 'stripe_crypto') {
     return bad(400, 'LINK_NOT_SUPPORTED', SUPPORTED_LINKS_MESSAGE)
@@ -290,7 +295,8 @@ async function resolveLink(env: Env, rawUrl: unknown): Promise<{ ok: true; link:
     if (env.XMR_BETA_ALLOW_TEST_LINKS !== 'true') {
       return bad(400, 'LINK_NOT_SUPPORTED', SUPPORTED_LINKS_MESSAGE)
     }
-    const cents = await verifyTestPaymentId(env.ROZO_TEST_LINK_SECRET, paymentId)
+    // Exactly the approved 30.00 USD XMR test invoice (native-sources.ts).
+    const cents = await verifyXmrTestPaymentId(env.ROZO_TEST_LINK_SECRET, paymentId)
     if (cents === null) return bad(400, 'INVALID_LINK', 'Invalid test payment id.')
     return {
       ok: true,
@@ -747,7 +753,8 @@ async function ensureRozoOrder(
     method: 'POST',
     headers,
     body: JSON.stringify({
-      url: link.url,
+      // A test invoice has no link: create-invoice reads it from payment_id.
+      ...(link.test ? { payment_id: link.linkId } : { url: link.url }),
       source: { chainId: String(chainId), tokenSymbol: 'USDC' },
       quoteReceipt: receipt,
       client: XMR_CLIENT_LABEL,

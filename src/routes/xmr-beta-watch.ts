@@ -23,6 +23,7 @@ import type { Env } from '../index'
 import { casDeleteIfValue, casScan, casUpdate } from './stripe-atomic'
 import { fetchCoinbasePayment, loadRecord, pickCoinbaseCallerSafe } from './webhook'
 import { readSwap, type ProviderOrderView } from './xmr-beta-providers'
+import { isTestPaymentId } from './native-sources'
 import { parseXmrAtomic, type XmrChainId, type XmrProvider } from './xmr-beta-pricing'
 import {
   DEADLINE_HIT,
@@ -466,7 +467,8 @@ async function pollOne(env: Env, claimed: { entry: XmrOpenEntry; raw: string }, 
   // Link paid by someone else: the Coinbase link is settled while the router
   // has not paid it. Read only while this order still needs watching.
   const extra: WatchAlert[] = []
-  if (!verdict.remove && !entry.alerted.link_paid_elsewhere && !(fulfillment && ROUTER_PAYING.has(fulfillment))) {
+  // An internal rozotest_ invoice has no Coinbase link: never read Coinbase for it.
+  if (!verdict.remove && !entry.alerted.link_paid_elsewhere && !(fulfillment && ROUTER_PAYING.has(fulfillment)) && !isTestPaymentId(entry.linkId)) {
     const settled = await deps.coinbaseSettled(entry.linkId).catch(() => null)
     if (settled === true) {
       extra.push({
