@@ -64,6 +64,7 @@ export const SWEEP_MAX_RECORDS = 20
 // tick. Small so approved re-pay confirmation never crowds out the other
 // sweep actions within SWEEP_MAX_RECORDS.
 export const SWEEP_MAX_PARKED_GATE_READS = 5
+const PARKED_CURSOR_KEY = 'coinbase-sweep-parked-cursor:v1'
 const MAX_LIST_PAGES = 5
 
 const MIN = 60 * 1000
@@ -662,14 +663,27 @@ export async function sweepCoinbaseFulfillments(
       cursor = (res as { cursor?: string }).cursor
       if (!cursor) break
     }
-    // 1b: keyed on the DO gate holder. Bounded DO reads per tick, starting at a
-    // window that rotates every minute so every parked record is read within
-    // ceil(n / cap) ticks. A failed or skipped read only defers to a later tick
-    // (the scan-set invariant above is about membership, not one tick).
+    // 1b: keyed on the DO gate holder. Bounded DO reads per tick. A persistent
+    // DO cursor (last plId read) advances through the sorted parked list and
+    // wraps, independent of the cron period, so every parked record is read
+    // within ceil(n / cap) ticks. A failed cursor read starts at the head; a
+    // failed cursor write repeats the window once. A failed or skipped read
+    // only defers to a later tick (the scan-set invariant above is about
+    // membership, not one tick).
     if (parked.length > 0) {
+      parked.sort((x, y) => (x.plId < y.plId ? -1 : x.plId > y.plId ? 1 : 0))
       const n = parked.length
       const reads = Math.min(n, SWEEP_MAX_PARKED_GATE_READS)
-      const start = (Math.floor(now / MIN) * SWEEP_MAX_PARKED_GATE_READS) % n
+      let start = 0
+      if (n > reads) {
+        const last = await casRead(env, PARKED_CURSOR_KEY).then((r) => r.value, () => null)
+        if (last) {
+          const next = parked.findIndex((p) => p.plId > last)
+          start = next === -1 ? 0 : next
+        }
+        const end = parked[(start + reads - 1) % n].plId
+        await casUpdate<null>(env, PARKED_CURSOR_KEY, () => ({ op: 'set', value: end, result: null })).catch(() => undefined)
+      }
       for (let i = 0; i < reads; i++) {
         const { plId, rec } = parked[(start + i) % n]
         const gate = await readCoinbaseExecGate(env, plId).catch(() => null)

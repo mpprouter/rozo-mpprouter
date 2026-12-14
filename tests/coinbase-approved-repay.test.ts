@@ -1134,6 +1134,7 @@ describe('sweep: parked gate reads are bounded and rotate', () => {
     const ns = (env as any).ATOMIC_STORE
     const realGet = ns.get.bind(ns)
     let gateReads = 0
+    const readKeys = new Set<string>()
     ns.get = (id: any) => {
       const st = realGet(id)
       return {
@@ -1141,7 +1142,11 @@ describe('sweep: parked gate reads are bounded and rotate', () => {
         fetch: async (input: any, init?: any) => {
           const req = input instanceof Request ? input : new Request(input, init)
           const text = await req.clone().text()
-          if (req.url.includes('/read') && text.includes('coinbase-pay-exec:v1:paymentSession_park')) gateReads++
+          const m = text.match(/coinbase-pay-exec:v1:(paymentSession_park\d+)/)
+          if (req.url.includes('/read') && m) {
+            gateReads++
+            readKeys.add(m[1])
+          }
           return st.fetch(req)
         },
       }
@@ -1150,14 +1155,67 @@ describe('sweep: parked gate reads are bounded and rotate', () => {
     await sweepCoinbaseFulfillments(env, now)
     expect(gateReads).toBeLessThanOrEqual(SWEEP_MAX_PARKED_GATE_READS)
     expect(JSON.parse(kv._store.get('invoice-fulfillment:paymentSession_zzNormal')!).deliveredReported).toBe(true)
-    for (let t = 0; t < 3; t++) {
+    for (let t = 0; t < 2; t++) {
       gateReads = 0
-      now += MIN
+      now += 2 * MIN // the production cron period
       await sweepCoinbaseFulfillments(env, now)
       expect(gateReads).toBeLessThanOrEqual(SWEEP_MAX_PARKED_GATE_READS)
     }
-    // 13 parked, 5 per tick, window moves each minute: reached within 4 ticks.
+    // 13 parked, 5 per tick, persistent cursor: all read within 3 ticks.
+    expect(readKeys.size).toBe(13)
     expect(JSON.parse(kv._store.get(`invoice-fulfillment:${target}`)!).status).toBe('paid')
     expect(calls.pay).toHaveLength(0)
+  })
+})
+
+describe('sweep: parked cursor with a stable set and a 2-minute cron', () => {
+  it('10 parked records, 2-minute ticks: every gate is read within 2 ticks, and again after', async () => {
+    stub()
+    const { env, kv } = makeEnv()
+    await seedStuck(env, kv)
+    const base = readRec(kv)
+    kv._store.delete(KEY)
+    for (let i = 0; i < 10; i++) kv._store.set(`invoice-fulfillment:paymentSession_park${String(i).padStart(2, '0')}`, JSON.stringify({ ...base, status: 'manual_review' }))
+    const ns = (env as any).ATOMIC_STORE
+    const realGet = ns.get.bind(ns)
+    let tick = new Set<string>()
+    ns.get = (id: any) => {
+      const st = realGet(id)
+      return {
+        ...st,
+        fetch: async (input: any, init?: any) => {
+          const req = input instanceof Request ? input : new Request(input, init)
+          const m = (await req.clone().text()).match(/coinbase-pay-exec:v1:(paymentSession_park\d+)/)
+          if (req.url.includes('/read') && m) tick.add(m[1])
+          return st.fetch(req)
+        },
+      }
+    }
+    let now = Date.UTC(2030, 0, 1)
+    const seen: string[][] = []
+    for (let t = 0; t < 4; t++) {
+      tick = new Set()
+      await sweepCoinbaseFulfillments(env, now)
+      seen.push([...tick].sort())
+      now += 2 * MIN
+    }
+    for (const s of seen) expect(s.length).toBe(SWEEP_MAX_PARKED_GATE_READS)
+    expect(new Set([...seen[0], ...seen[1]]).size).toBe(10)
+    expect(new Set([...seen[2], ...seen[3]]).size).toBe(10)
+  })
+})
+
+describe('approved re-pay: the last Coinbase read before the send marker is the strict one', () => {
+  it('Coinbase settles between the binding re-read and the final read: not_sent, no signer call', async () => {
+    const created = session()
+    const settled = session({ status: 'PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED' })
+    const { calls } = stub({ coinbase: [created, created, created, settled] })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    const res = await handleApprovedRepay(repayReq(gate), env)
+    expect(res.status).toBe(409)
+    expect(calls.coinbase).toBe(4)
+    expect(calls.pay).toHaveLength(0)
+    expect((await readCoinbaseExecGate(env, PL))!.repay).toMatchObject({ phase: 'answered', outcome: 'not_sent' })
   })
 })

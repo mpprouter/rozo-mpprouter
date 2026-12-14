@@ -554,11 +554,14 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
   if (!recNow || !PARKED.has(recNow.status)) return notSent('record is no longer parked')
   const claimNow = await readInvoiceClaim(env, plId)
   if (!claimNow || claimNow.channel !== 'crypto' || claimNow.ref !== plId) return notSent('invoice claim changed')
-  const cb = await coinbaseRepayable(plId, amount, nowFn())
-  if (!cb.ok) return notSent(cb.reason)
   const boundNow = await checkBinding()
   if (!boundNow.ok) return notSent(boundNow.reason)
   if (!sameEvmAddress(boundNow.expectedFunder, funder.expectedFunder) || boundNow.payKind !== payKind) return notSent('funder selection changed')
+  // Last Coinbase read before the send marker: explicitly unsettled, amount,
+  // at least 10 minutes left. Runs after the binding re-read (which also reads
+  // Coinbase) so the newest Coinbase evidence is always the strict one.
+  const cb = await coinbaseRepayable(plId, amount, nowFn())
+  if (!cb.ok) return notSent(cb.reason)
 
   // WRITE 2: preparing → sent (CAS on the gate value). Lost race → never send.
   const sentAt = new Date().toISOString()
