@@ -107,6 +107,8 @@ export const APPROVED_REPAY_HOLDER_RE = /^approved-repay:[0-9a-f-]{36}$/
 const PARKED = new Set(['manual_review', 'failed_pay_invoice'])
 const COINBASE_READ_TIMEOUT_MS = 5000
 
+const CREDENTIAL_NAME_RE = /SECRET|TOKEN|KEY|PASSWORD|PASS\b/i
+
 export function isApprovedRepayHolder(holder: string | null | undefined): boolean {
   return typeof holder === 'string' && APPROVED_REPAY_HOLDER_RE.test(holder)
 }
@@ -120,8 +122,13 @@ export function approvedRepayEnabled(env: Env): boolean {
   if (env.APPROVED_REPAY_ENABLED !== 'true') return false
   const s = env.APPROVED_REPAY_SECRET
   if (typeof s !== 'string' || s.length < APPROVED_REPAY_SECRET_MIN_CHARS) return false
-  for (const other of [env.PAYINVOICE_ADMIN_SECRET, env.ADMIN_TOKEN, env.CHECKOUT_CONTROL_SECRET]) {
-    if (typeof other === 'string' && other.length > 0 && other === s) return false
+  // Equal to ANY other credential-like binding (secret, token, key, password)
+  // → off, so the re-pay secret can never also open another endpoint
+  // (PAYINVOICE_ADMIN_SECRET, ADMIN_TOKEN, CHECKOUT_CONTROL_SECRET,
+  // REFUND_EXECUTOR_TOKEN, UPI_INTERNAL_KEY, ...), now or when one is added.
+  for (const [name, other] of Object.entries(env as unknown as Record<string, unknown>)) {
+    if (name === 'APPROVED_REPAY_SECRET' || !CREDENTIAL_NAME_RE.test(name)) continue
+    if (typeof other === 'string' && other.trim() === s.trim()) return false
   }
   return true
 }
@@ -257,7 +264,7 @@ function str(v: unknown, min: number, max: number): string | null {
   return t.length >= min && t.length <= max ? t : null
 }
 
-interface RepayRequest {
+export interface RepayRequest {
   plId: string
   rozoPaymentId: string
   expectedHolder: string
@@ -271,7 +278,7 @@ interface RepayRequest {
   dryRun: boolean
 }
 
-function parseRequest(body: any): RepayRequest | string {
+export function parseRequest(body: any): RepayRequest | string {
   if (!body || typeof body !== 'object') return 'expected a JSON object'
   const plId = str(body.plId, 1, 200)
   if (!plId || !isCoinbasePaymentId(plId)) return 'plId must be a pl_* or paymentSession_* id'
@@ -504,6 +511,12 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
   if (!claimNow || claimNow.channel !== 'crypto' || claimNow.ref !== plId) return notSent('invoice claim changed')
   const cb = await coinbaseRepayable(plId, amount, nowFn())
   if (!cb.ok) return notSent(cb.reason)
+
+  // The daily ledgers were reserved for `day`; a send on the next UTC day
+  // would count against the wrong day. Never send across midnight.
+  if (new Date(nowFn()).toISOString().slice(0, 10) !== day.toISOString().slice(0, 10)) {
+    return notSent('UTC day changed after the daily caps were reserved; call again')
+  }
 
   // WRITE 2: preparing → sent (CAS on the gate value). Lost race → never send.
   const sentAt = new Date().toISOString()

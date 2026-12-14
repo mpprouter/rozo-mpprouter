@@ -354,13 +354,11 @@ async function confirmApprovedRepay(env: Env, plId: string, rec: FulfillmentReco
   const since = ms(gate.repay?.sentAt ?? gate.at) ?? now
   const settledByOther = Boolean(safe?.settled) && !maySent
   if (!settledByOther && now - since <= APPROVED_REPAY_CONFIRM_ALERT_MS) return
-  if (!(await claimTicketOnce(env, approvedRepayAlertKey(plId, gate.holder), nowIso))) return
-  rec.events.push({
-    kind: 'approved_repay_unresolved',
-    at: nowIso,
-    detail: { gate_holder: gate.holder, gate_at: gate.at, phase: gate.repay?.phase ?? null, outcome: gate.repay?.outcome ?? null, coinbase_status: safe?.status ?? null },
-  })
-  await saveRecordGuarded(env, plId, rec)
+  // One alert per holder, recoverable: the DO key goes pending → sent. A
+  // pending claim older than APPROVED_REPAY_ALERT_RETRY_MS (crash between
+  // claim and send) is re-claimed, so a lost alert is retried, never dropped.
+  const alertKey = approvedRepayAlertKey(plId, gate.holder)
+  if (!(await claimApprovedRepayAlert(env, alertKey, now))) return
   await sendSweepAlert(env, { plId, rec }, [
     settledByOther
       ? '[MPP Router] ⚠️ Approved re-pay never sent, but Coinbase shows the invoice settled'
@@ -369,6 +367,37 @@ async function confirmApprovedRepay(env: Env, plId: string, rec: FulfillmentReco
     `Re-pay holder phase: ${gate.repay?.phase ?? 'unknown'}${gate.repay?.outcome ? ` / ${gate.repay.outcome}` : ''}; record ${rec.status}; Coinbase: ${safe?.status ?? 'unreadable'}`,
     'Never retried automatically. The gate stays with the re-pay holder; a human decides (runbook: invoice-fulfillment techdoc section 9).',
   ])
+  await casUpdate<null>(env, alertKey, () => ({ op: 'set', value: JSON.stringify({ state: 'sent', at: new Date(now).toISOString() }), result: null })).catch(() => undefined)
+  rec.events.push({
+    kind: 'approved_repay_unresolved',
+    at: nowIso,
+    detail: { gate_holder: gate.holder, gate_at: gate.at, phase: gate.repay?.phase ?? null, outcome: gate.repay?.outcome ?? null, coinbase_status: safe?.status ?? null },
+  })
+  await saveRecordGuarded(env, plId, rec).catch(() => undefined)
+}
+
+export const APPROVED_REPAY_ALERT_RETRY_MS = 10 * MIN
+
+// Claims the alert for this run: absent, or pending for longer than the retry
+// window. A `sent` value (or any DO failure) → no alert this run.
+async function claimApprovedRepayAlert(env: Env, key: string, now: number): Promise<boolean> {
+  try {
+    return await casUpdate<boolean>(env, key, (cur) => {
+      if (cur) {
+        let v: any = null
+        try {
+          v = JSON.parse(cur)
+        } catch {
+          v = null
+        }
+        const pendingAt = v && v.state === 'pending' ? ms(v.at) : null
+        if (!(pendingAt !== null && now - pendingAt > APPROVED_REPAY_ALERT_RETRY_MS)) return { op: 'noop', result: false }
+      }
+      return { op: 'set', value: JSON.stringify({ state: 'pending', at: new Date(now).toISOString() }), result: true }
+    })
+  } catch {
+    return false
+  }
 }
 
 async function checkStuck(env: Env, plId: string, rec: FulfillmentRecord, now: number): Promise<void> {

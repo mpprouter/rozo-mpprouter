@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { handleApprovedRepay, currentHolderOutcome, approvedRepayDailyKey, APPROVED_REPAY_HOLDER_RE } from '../src/routes/coinbase-approved-repay'
+import { handleApprovedRepay, runApprovedRepay, parseRequest, type RepayRequest, currentHolderOutcome, approvedRepayDailyKey, APPROVED_REPAY_HOLDER_RE } from '../src/routes/coinbase-approved-repay'
 import {
   acquireCoinbaseExecGate,
   coinbaseExecGateKey,
@@ -18,7 +18,7 @@ import {
 } from '../src/routes/coinbase-exec-gate'
 import { handleCoinbaseExecGateClear } from '../src/routes/coinbase-exec-gate-admin'
 import { handleAdminPayInvoice } from '../src/routes/pay-invoice-admin'
-import { sweepCoinbaseFulfillments, approvedRepayAlertKey } from '../src/routes/coinbase-sweep'
+import { sweepCoinbaseFulfillments, approvedRepayAlertKey, APPROVED_REPAY_ALERT_RETRY_MS } from '../src/routes/coinbase-sweep'
 import { claimInvoiceKey } from '../src/routes/invoice-claim'
 import { casRead, casUpdate } from '../src/routes/stripe-atomic'
 import { CHECKOUT_CONTROL_KEY } from '../src/routes/checkout-control'
@@ -234,6 +234,9 @@ describe('approved re-pay: credential and feature switch', () => {
     ['secret too short', { APPROVED_REPAY_SECRET: 'short' }],
     ['secret equal to PAYINVOICE_ADMIN_SECRET', { APPROVED_REPAY_SECRET: REPAY_SECRET, PAYINVOICE_ADMIN_SECRET: REPAY_SECRET }],
     ['secret equal to ADMIN_TOKEN', { ADMIN_TOKEN: REPAY_SECRET }],
+    ['secret equal to REFUND_EXECUTOR_TOKEN', { REFUND_EXECUTOR_TOKEN: REPAY_SECRET }],
+    ['secret equal to UPI_INTERNAL_KEY', { UPI_INTERNAL_KEY: REPAY_SECRET }],
+    ['secret equal to CHECKOUT_CONTROL_SECRET', { CHECKOUT_CONTROL_SECRET: REPAY_SECRET }],
   ] as const) {
     it(`off (404, nothing read or paid): ${name}`, async () => {
       const { calls } = stub()
@@ -535,6 +538,26 @@ describe('approved re-pay: preconditions (nothing handed over, nothing paid)', (
   })
 })
 
+describe('approved re-pay: UTC midnight between reservation and send', () => {
+  it('never sends on the next UTC day against the previous day caps', async () => {
+    const midnight = Date.UTC(2030, 0, 2)
+    const t0 = midnight - 1000
+    const { calls } = stub({ coinbase: [session({ expiresAt: new Date(t0 + 6 * 60 * MIN).toISOString() })] })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    let n = 0
+    // Calls 1-3 (first Coinbase read, ledger day, handover) are before midnight; the re-read before the signer is after it.
+    const nowFn = () => (n++ < 3 ? t0 : midnight + 1000)
+    const req = parseRequest({ plId: PL, rozoPaymentId: ROZO_ID, expectedHolder: gate.holder, expectedHolderAt: gate.at, expectedAmountAtomic: AMOUNT_ATOMIC, approval: { by: 'founder', ref: 'midnight test ref' } }) as RepayRequest
+    const r = await runApprovedRepay(env, req, nowFn)
+    expect(r.status).toBe(409)
+    expect(String(r.body.error)).toMatch(/UTC day changed/)
+    expect(calls.pay).toHaveLength(0)
+    expect((await readCoinbaseExecGate(env, PL))!.repay).toMatchObject({ phase: 'answered', outcome: 'not_sent' })
+    expect(JSON.parse((await casRead(env, approvedRepayDailyKey(new Date(t0)))).value!)).toEqual({ count: 0, atomic: '0' })
+  })
+})
+
 // ── outcomes, never resent ──────────────────────────────────────────────────
 
 describe('approved re-pay: outcomes', () => {
@@ -702,6 +725,23 @@ describe('sweep: approved re-pay confirmation (keyed on the DO gate holder)', ()
       expect(calls.pay).toHaveLength(0)
     })
   }
+
+  it('alert claim left pending by a crash is retried after the retry window, not before', async () => {
+    const { calls } = stub({ coinbase: [session()] })
+    const { env, kv } = makeEnv()
+    await seedStuck(env, kv)
+    const g = repayGate('sent', undefined, 31)
+    await setGate(env, g)
+    const key = approvedRepayAlertKey(PL, g.holder)
+    await casUpdate(env, key, () => ({ op: 'set', value: JSON.stringify({ state: 'pending', at: new Date(Date.now() - APPROVED_REPAY_ALERT_RETRY_MS + MIN).toISOString() }), result: null }))
+    await sweepCoinbaseFulfillments(env)
+    expect(calls.alerts).toHaveLength(0)
+    await casUpdate(env, key, () => ({ op: 'set', value: JSON.stringify({ state: 'pending', at: new Date(Date.now() - APPROVED_REPAY_ALERT_RETRY_MS - MIN).toISOString() }), result: null }))
+    await sweepCoinbaseFulfillments(env)
+    await sweepCoinbaseFulfillments(env)
+    expect(calls.alerts.filter((a) => a.includes('Approved re-pay'))).toHaveLength(1)
+    expect(JSON.parse((await casRead(env, key)).value!).state).toBe('sent')
+  })
 
   it('re-pay sent < 30 min ago and Coinbase still CREATED: no change, no alert', async () => {
     const { calls } = stub({ coinbase: [session()] })
