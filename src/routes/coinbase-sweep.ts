@@ -33,7 +33,7 @@ import type { Env } from '../index'
 import { alertSinkConfigured, sendAlert } from '../utils/alert'
 import { redactForAlert } from '../utils/alert-redaction'
 import { openStuckOrderTicket, ticketsConfigured } from '../utils/intercom-ticket'
-import { casUpdate } from './stripe-atomic'
+import { casRead, casUpdate } from './stripe-atomic'
 import { readCoinbaseExecGate, type ExecGateHolder } from './coinbase-exec-gate'
 import { isApprovedRepayHolder } from './coinbase-approved-repay'
 import { funderTransferExists } from '../utils/funder-transfer'
@@ -323,6 +323,38 @@ async function confirmFromCoinbase(env: Env, plId: string, rec: FulfillmentRecor
 // starting status.
 export const APPROVED_REPAY_CONFIRM_ALERT_MS = 30 * MIN
 const APPROVED_REPAY_WATCH_MS = 24 * 60 * MIN
+
+/**
+ * THE scan-membership decision for approved re-pay records (the only place).
+ *
+ * INVARIANT: a parked record (manual_review / failed_pay_invoice) whose DO
+ * gate is held by an `approved-repay:` holder leaves the sweep's scan set only
+ * after (a) it is confirmed paid (status leaves the parked set), or (b) that
+ * holder's one alert has a channel-confirmed delivery marker (`state: 'sent'`,
+ * written only after sendAlert returned true). Neither the 24 h observation
+ * window, nor a crash, nor a channel failure can drop it before that: past
+ * the window the record stays in the set until the marker reads `sent`, and
+ * an unreadable marker keeps it in. A failed DO gate read skips one tick only.
+ *
+ * Scope: the invariant follows the holder. A human clearing the gate or a new
+ * founder-approved call replacing the holder ends the watch of the old holder
+ * (the new holder is watched under the same rule).
+ *
+ * Alerting only: this path reads Coinbase, may mark `paid` on a settled
+ * Coinbase read, and sends alerts. It never calls the signer, never touches
+ * the gate, and cannot make a record eligible for a re-pay.
+ */
+async function approvedRepayStaysInScanSet(env: Env, plId: string, gate: ExecGateHolder, now: number): Promise<boolean> {
+  const since = ms(gate.repay?.sentAt ?? gate.at)
+  if (since === null || now - since <= APPROVED_REPAY_WATCH_MS) return true
+  try {
+    const raw = (await casRead(env, approvedRepayAlertKey(plId, gate.holder))).value
+    if (!raw) return true
+    return JSON.parse(raw)?.state !== 'sent'
+  } catch {
+    return true
+  }
+}
 
 export function approvedRepayAlertKey(plId: string, holder: string): string {
   return `approved-repay-alert:v1:${plId}:${holder}`
@@ -620,11 +652,8 @@ export async function sweepCoinbaseFulfillments(
         else if (rec.status === 'manual_review' || rec.status === 'failed_pay_invoice') {
           // 1b: keyed on the DO gate holder. A failed read is skipped this tick.
           const gate = await readCoinbaseExecGate(env, plId).catch(() => null)
-          if (gate && isApprovedRepayHolder(gate.holder)) {
-            const since = ms(gate.repay?.sentAt ?? gate.at)
-            if (since === null || now - since <= APPROVED_REPAY_WATCH_MS) {
-              candidates.push({ plId, rec, action: 'repay_confirm', gate })
-            }
+          if (gate && isApprovedRepayHolder(gate.holder) && (await approvedRepayStaysInScanSet(env, plId, gate, now))) {
+            candidates.push({ plId, rec, action: 'repay_confirm', gate })
           }
         }
       }

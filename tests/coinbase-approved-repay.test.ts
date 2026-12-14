@@ -125,12 +125,14 @@ interface Up {
 
 function stub(cfg: Partial<Up> = {}) {
   const up: Up = { coinbase: [session()], order: order(), payStatus: 200, payBody: CAPTURED, ...cfg }
-  const calls = { pay: [] as any[], coinbase: 0, alerts: [] as string[], delivered: 0 }
+  const calls = { pay: [] as any[], coinbase: 0, alerts: [] as string[], alertsDelivered: 0, delivered: 0 }
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input)
     if (url.includes('oapi.dingtalk.com')) {
       calls.alerts.push(JSON.parse(String(init?.body)).text.content)
-      return up.alertFails ? new Response('down', { status: 503 }) : Response.json({ errcode: 0 })
+      if (up.alertFails) return new Response('down', { status: 503 })
+      calls.alertsDelivered++
+      return Response.json({ errcode: 0 })
     }
     if (url.includes('agentapi.rozo.ai/pay-invoice')) {
       calls.pay.push({ body: JSON.parse(String(init?.body)), secret: new Headers(init?.headers).get('x-admin-secret') })
@@ -743,6 +745,86 @@ describe('sweep: approved re-pay confirmation (keyed on the DO gate holder)', ()
     await sweepCoinbaseFulfillments(env)
     expect(calls.alerts.filter((a) => a.includes('Approved re-pay'))).toHaveLength(1)
     expect(JSON.parse((await casRead(env, key)).value!).state).toBe('sent')
+  })
+
+  it('property: any interleaving of crash, channel failure and time (past 24 h, days) ends in exactly one delivered alert after recovery, never a payment', async () => {
+    let seed = 20261214
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff
+      return seed % n
+    }
+    for (let run = 0; run < 150; run++) {
+      const { up, calls } = stub({ coinbase: [session()] })
+      const { env, kv } = makeEnv()
+      await seedStuck(env, kv)
+      const g = repayGate('sent', undefined, 31)
+      await setGate(env, g)
+      const gateBefore = (await casRead(env, coinbaseExecGateKey(PL))).value
+      const statusBefore = readRec(kv).status
+      const key = approvedRepayAlertKey(PL, g.holder)
+      let now = Date.now()
+      const attempts: number[] = []
+      const sweep = async () => {
+        const before = calls.alerts.length
+        await sweepCoinbaseFulfillments(env, now)
+        if (calls.alerts.length > before) attempts.push(now)
+      }
+      const steps = 3 + rnd(12)
+      for (let i = 0; i < steps; i++) {
+        switch (rnd(6)) {
+          case 0: {
+            // Crash after the claim, before any delivery (only possible before the marker is `sent`).
+            const cur = (await casRead(env, key)).value
+            if (!cur || JSON.parse(cur).state !== 'sent') {
+              await casUpdate(env, key, () => ({ op: 'set', value: JSON.stringify({ state: 'pending', at: new Date(now).toISOString() }), result: null }))
+            }
+            break
+          }
+          case 1: up.alertFails = true; break
+          case 2: up.alertFails = false; break
+          case 3: now += (1 + rnd(20)) * MIN; break
+          case 4: now += (25 + rnd(96)) * 60 * MIN; break // 25 h to ~5 days
+          default: await sweep()
+        }
+        expect(calls.alertsDelivered).toBeLessThanOrEqual(1)
+      }
+      // Channel recovers; time keeps passing.
+      up.alertFails = false
+      for (let i = 0; i < 4; i++) {
+        now += 11 * MIN
+        await sweep()
+      }
+      expect(calls.alertsDelivered).toBe(1)
+      expect(JSON.parse((await casRead(env, key)).value!).state).toBe('sent')
+      // Delivered → leaves the scan set: days later no Coinbase read, no alert.
+      const reads = calls.coinbase
+      now += 3 * 24 * 60 * MIN
+      await sweep()
+      expect(calls.coinbase).toBe(reads)
+      expect(calls.alertsDelivered).toBe(1)
+      // Bounded cadence: attempts at least the retry window apart (one per sweep at most).
+      for (let i = 1; i < attempts.length; i++) expect(attempts[i] - attempts[i - 1]).toBeGreaterThanOrEqual(APPROVED_REPAY_ALERT_RETRY_MS)
+      // Alerting only: no signer call, gate untouched, record still parked.
+      expect(calls.pay).toHaveLength(0)
+      expect((await casRead(env, coinbaseExecGateKey(PL))).value).toBe(gateBefore)
+      expect(readRec(kv).status).toBe(statusBefore)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('past the 24 h window an undelivered alert keeps the record in the scan set until delivered', async () => {
+    const { up, calls } = stub({ coinbase: [session()], alertFails: true })
+    const { env, kv } = makeEnv()
+    await seedStuck(env, kv)
+    const g = repayGate('sent', undefined, 31)
+    await setGate(env, g)
+    let now = Date.now()
+    await sweepCoinbaseFulfillments(env, now)
+    now += 3 * 24 * 60 * MIN
+    up.alertFails = false
+    await sweepCoinbaseFulfillments(env, now)
+    expect(calls.alertsDelivered).toBe(1)
+    expect(calls.pay).toHaveLength(0)
   })
 
   it('a failed alert delivery keeps the claim pending, so a later sweep retries it', async () => {
