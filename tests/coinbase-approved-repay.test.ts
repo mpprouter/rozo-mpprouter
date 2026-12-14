@@ -131,7 +131,7 @@ interface Up {
 
 function stub(cfg: Partial<Up> = {}) {
   const up: Up = { coinbase: [session()], order: order(), payStatus: 200, payBody: CAPTURED, balance: 1_000_000_000n, ...cfg }
-  const calls = { pay: [] as any[], coinbase: 0, alerts: [] as string[], alertsDelivered: 0, delivered: 0, orders: 0 }
+  const calls = { pay: [] as any[], coinbase: 0, alerts: [] as string[], alertsDelivered: 0, delivered: 0, orders: 0, coinbaseUrls: [] as string[] }
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input)
     if (url.includes('oapi.dingtalk.com')) {
@@ -148,6 +148,7 @@ function stub(cfg: Partial<Up> = {}) {
     }
     if (url.includes('payments.coinbase.com/next-api/')) {
       calls.coinbase++
+      calls.coinbaseUrls.push(url)
       if (up.coinbasePause && calls.coinbase === up.coinbasePause.at) {
         up.coinbasePause.reached()
         await up.coinbasePause.gate
@@ -1217,5 +1218,88 @@ describe('approved re-pay: the last Coinbase read before the send marker is the 
     expect(calls.coinbase).toBe(4)
     expect(calls.pay).toHaveLength(0)
     expect((await readCoinbaseExecGate(env, PL))!.repay).toMatchObject({ phase: 'answered', outcome: 'not_sent' })
+  })
+})
+
+describe('sweep: reserved slots for approved re-pay confirmations', () => {
+  async function seedOrdinary(env: Env, kv: ReturnType<typeof makeKv>, n: number) {
+    await seedStuck(env, kv)
+    const base = readRec(kv)
+    kv._store.delete(KEY)
+    const ids: string[] = []
+    for (let i = 0; i < n; i++) {
+      const id = `paymentSession_ord${String(i).padStart(2, '0')}`
+      ids.push(id)
+      kv._store.set(`invoice-fulfillment:${id}`, JSON.stringify({ ...base, status: 'capture_pending' }))
+    }
+    return { base, ids }
+  }
+  // Ordinary candidates acted on this tick, in order (first Coinbase read per id).
+  const actedOrdinary = (urls: string[]) => {
+    const out: string[] = []
+    for (const u of urls) {
+      const m = u.match(/paymentSession_ord\d+/)
+      if (m && !out.includes(m[0])) out.push(m[0])
+    }
+    return out
+  }
+
+  it('no re-pay records: 25 ordinary confirm candidates, exactly the first 20 in the previous order', async () => {
+    // Coinbase unreadable: ordinary confirms stay pending (the starvation case).
+    const { calls } = stub({ coinbase: [null as any] })
+    const { env, kv } = makeEnv()
+    const { ids } = await seedOrdinary(env, kv, 25)
+    const r = await sweepCoinbaseFulfillments(env)
+    expect(r.acted).toBe(20)
+    expect(actedOrdinary(calls.coinbaseUrls)).toEqual(ids.slice(0, 20))
+  })
+
+  it('25 ordinary confirm candidates plus 2 re-pay holders: both re-pays run every tick, ordinary keep their order', async () => {
+    const { calls } = stub({ coinbase: [null as any] })
+    const { env, kv } = makeEnv()
+    const { base, ids } = await seedOrdinary(env, kv, 25)
+    const repays = ['paymentSession_rp1', 'paymentSession_rp2']
+    for (const [i, id] of repays.entries()) {
+      kv._store.set(`invoice-fulfillment:${id}`, JSON.stringify({ ...base, status: 'manual_review' }))
+      await casUpdate(env, coinbaseExecGateKey(id), () => ({ op: 'set', value: JSON.stringify({ holder: `approved-repay:00000000-0000-0000-0000-0000000000d${i}`, at: ago(40), rozoPaymentId: ROZO_ID, repay: { phase: 'sent', sentAt: ago(31), previous: { holder: EVT, at: ago(50) }, approvalRef: 'r', unknownOutcomeAccepted: false } }), result: null }))
+    }
+    const r = await sweepCoinbaseFulfillments(env)
+    expect(r.acted).toBe(20)
+    expect(actedOrdinary(calls.coinbaseUrls)).toEqual(ids.slice(0, 18))
+    for (const id of repays) expect(calls.coinbaseUrls.some((u) => u.includes(id))).toBe(true)
+    // Unconfirmed after 30 min with Coinbase unreadable: one alert each.
+    expect(calls.alerts.filter((a) => a.includes('Approved re-pay'))).toHaveLength(2)
+    expect(calls.pay).toHaveLength(0)
+  })
+})
+
+describe('approved re-pay: expiry re-checked at send time', () => {
+  it('just over 10 minutes left at the last read, under 10 at send: not_sent, ledgers returned, no signer call', async () => {
+    const t0 = Date.UTC(2030, 0, 1, 12)
+    const { calls } = stub({ coinbase: [session({ expiresAt: new Date(t0 + 10 * MIN + 30_000).toISOString() })] })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    let n = 0
+    // Calls 1-4 (first read, ledger day, handover, last strict read) at t0; the send-time check 60 s later.
+    const nowFn = () => (n++ < 4 ? t0 : t0 + 60_000)
+    const req = parseRequest({ plId: PL, rozoPaymentId: ROZO_ID, expectedHolder: gate.holder, expectedHolderAt: gate.at, expectedAmountAtomic: AMOUNT_ATOMIC, approval: { by: 'founder', ref: 'expiry boundary ref' } }) as RepayRequest
+    const r = await runApprovedRepay(env, req, nowFn)
+    expect(r.status).toBe(409)
+    expect(String(r.body.error)).toMatch(/less than 10 minutes left at send time/)
+    expect(calls.pay).toHaveLength(0)
+    expect((await readCoinbaseExecGate(env, PL))!.repay).toMatchObject({ phase: 'answered', outcome: 'not_sent' })
+    expect(JSON.parse((await casRead(env, approvedRepayDailyKey(new Date(t0)))).value!)).toEqual({ count: 0, atomic: '0' })
+  })
+
+  it('still over 10 minutes at send: pays', async () => {
+    const t0 = Date.UTC(2030, 0, 1, 12)
+    const { calls } = stub({ coinbase: [session({ expiresAt: new Date(t0 + 10 * MIN + 90_000).toISOString() })] })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    let n = 0
+    const nowFn = () => (n++ < 4 ? t0 : t0 + 60_000)
+    const req = parseRequest({ plId: PL, rozoPaymentId: ROZO_ID, expectedHolder: gate.holder, expectedHolderAt: gate.at, expectedAmountAtomic: AMOUNT_ATOMIC, approval: { by: 'founder', ref: 'expiry boundary ref' } }) as RepayRequest
+    expect((await runApprovedRepay(env, req, nowFn)).status).toBe(200)
+    expect(calls.pay).toHaveLength(1)
   })
 })

@@ -692,14 +692,22 @@ export async function sweepCoinbaseFulfillments(
         }
       }
     }
+    // Approved re-pay confirmations (at most SWEEP_MAX_PARKED_GATE_READS) get
+    // reserved slots inside SWEEP_MAX_RECORDS, after the ordinary candidates,
+    // so 20+ ordinary candidates can never starve them. With none, the
+    // ordinary selection and order are exactly as before.
+    const repayCandidates = candidates.filter((c) => c.action === 'repay_confirm')
+    const ordinary = candidates.filter((c) => c.action !== 'repay_confirm')
     const rank: Record<Action, number> = { confirm: 0, repay_confirm: 0, deliver: 1, stuck: 2 }
     // Within one action, never-pending records first, then the longest-waiting
     // pending ones, so a burst of pending delivered reports rotates fairly.
     const pendingOrder = (r: FulfillmentRecord) => ms(r.deliveredPendingAt ?? null) ?? -1
-    candidates.sort(
+    ordinary.sort(
       (x, y) => rank[x.action] - rank[y.action] || pendingOrder(x.rec) - pendingOrder(y.rec),
     )
-    for (const { plId, rec, action, gate } of candidates.slice(0, SWEEP_MAX_RECORDS)) {
+    const reserved = repayCandidates.slice(0, SWEEP_MAX_PARKED_GATE_READS)
+    const toRun = [...ordinary.slice(0, SWEEP_MAX_RECORDS - reserved.length), ...reserved]
+    for (const { plId, rec, action, gate } of toRun) {
       acted++
       try {
         if (action === 'confirm') await confirmFromCoinbase(env, plId, rec, now)

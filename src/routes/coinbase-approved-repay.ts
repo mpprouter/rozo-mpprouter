@@ -242,7 +242,7 @@ export async function coinbaseRepayable(
   plId: string,
   expectedAtomic: bigint,
   now: number = Date.now(),
-): Promise<{ ok: true; status: string } | { ok: false; reason: string }> {
+): Promise<{ ok: true; status: string; validBeforeMs: number } | { ok: false; reason: string }> {
   let raw: any
   try {
     raw = await fetchCoinbaseInvoicePayload(plId, AbortSignal.timeout(COINBASE_READ_TIMEOUT_MS))
@@ -264,7 +264,7 @@ export async function coinbaseRepayable(
   if (!Number.isFinite(exp) || exp - now < APPROVED_REPAY_MIN_REMAINING_MS) {
     return { ok: false, reason: 'Coinbase invoice expires in less than 10 minutes (or expiry unreadable)' }
   }
-  return { ok: true, status: unsettled }
+  return { ok: true, status: unsettled, validBeforeMs: exp }
 }
 
 // ── Request parsing ─────────────────────────────────────────────────────────
@@ -583,8 +583,16 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
   // The daily ledgers were reserved for `day`. Checked after the `sent` CAS
   // (which may itself cross midnight) and with no await before the signer
   // call: a send on the next UTC day would count against the wrong day.
-  if (new Date(nowFn()).toISOString().slice(0, 10) !== day.toISOString().slice(0, 10)) {
-    const reason = 'UTC day changed after the daily caps were reserved; nothing sent, call again'
+  // Same for the bill expiry: the 10-minute margin is re-checked with the
+  // current time against the validBefore of the last strict read, because the
+  // read and the CAS above took time.
+  const tSend = nowFn()
+  const dayChanged = new Date(tSend).toISOString().slice(0, 10) !== day.toISOString().slice(0, 10)
+  const tooLate = cb.validBeforeMs - tSend < APPROVED_REPAY_MIN_REMAINING_MS
+  if (dayChanged || tooLate) {
+    const reason = dayChanged
+      ? 'UTC day changed after the daily caps were reserved; nothing sent, call again'
+      : 'Coinbase invoice has less than 10 minutes left at send time; nothing sent'
     // We hold the gate and know nothing went out: sent → answered not_sent.
     // If this write is lost the gate stays `sent` (unknown, fail closed).
     await updateOwnCoinbaseExecGate(env, plId, own, (cur) =>
