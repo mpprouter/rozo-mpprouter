@@ -28,10 +28,11 @@ import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 import { readDailySpentAtomic } from '../src/routes/stripe-fulfillment'
 import { timingSafeEqualStr } from '../src/utils/timing-safe'
 
+import type * as TimingSafe from '../src/utils/timing-safe'
 // Wrap the shared constant-time compare so a test can pin that the founder
 // admin check goes through it (behaviour unchanged).
 vi.mock('../src/utils/timing-safe', async (importOriginal) => {
-  const m = await importOriginal<typeof import('../src/utils/timing-safe')>()
+  const m = (await importOriginal()) as typeof TimingSafe
   return { ...m, timingSafeEqualStr: vi.fn(m.timingSafeEqualStr) }
 })
 
