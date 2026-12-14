@@ -283,8 +283,9 @@ is accepted by this endpoint only.
 1. The founder approves this one order (DECISIONS row or message).
 2. Preview read-only (writes nothing, sends nothing):
    `-d '{"plId":"…","rozoPaymentId":"…","dryRun":true}'` returns the current
-   gate `holder`, `holderAt`, `holderOutcome` (`definite` / `unknown`) and
-   `expectedAmountAtomic`. Show these to the founder with the approval
+   gate `holder`, `holderAt`, `holderOutcome` (`definite` / `unknown`),
+   `expectedAmountAtomic` and `gateClears` (count and times of earlier manual
+   gate clears of this bill). Show these to the founder with the approval
    request, then call with the same values:
 
    ```bash
@@ -310,7 +311,11 @@ is accepted by this endpoint only.
    unsettled (v3 `PAYMENT_SESSION_STATUS_CREATED`, v1 `usageCount < maxUsage`)
    with the recorded amount and at least 10 minutes left, intents order
    `payment_payout_completed` to the funder the router recorded (and would
-   pick now). Caps: 210 USD per bill, 3 re-pays and 420 USD per UTC day, plus
+   pick now), re-read after the handover too. Before any write it also reads
+   the funder's Base USDC balance and refuses (`FUNDER_BALANCE_LOW` /
+   `FUNDER_BALANCE_UNREADABLE`) when it cannot cover the bill. A recorded
+   answer carrying `signed: true` or `signed_collector` always counts as an
+   unknown outcome. Caps (proposed, pending the founder): 210 USD per bill, 3 re-pays and 420 USD per UTC day, plus
    the shared coinbase daily ledger.
 5. It hands the gate over in one CAS (holder id + `at`) to
    `approved-repay:<uuid>`, then pays with the normal settle call

@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { handleApprovedRepay, runApprovedRepay, parseRequest, type RepayRequest, currentHolderOutcome, approvedRepayDailyKey, APPROVED_REPAY_HOLDER_RE } from '../src/routes/coinbase-approved-repay'
+import { handleApprovedRepay, runApprovedRepay, parseRequest, signerAnswerDefinitelyUnsigned, type RepayRequest, currentHolderOutcome, approvedRepayDailyKey, APPROVED_REPAY_HOLDER_RE } from '../src/routes/coinbase-approved-repay'
 import {
   acquireCoinbaseExecGate,
   coinbaseExecGateKey,
@@ -18,7 +18,7 @@ import {
 } from '../src/routes/coinbase-exec-gate'
 import { handleCoinbaseExecGateClear } from '../src/routes/coinbase-exec-gate-admin'
 import { handleAdminPayInvoice } from '../src/routes/pay-invoice-admin'
-import { sweepCoinbaseFulfillments, approvedRepayAlertKey, APPROVED_REPAY_ALERT_RETRY_MS } from '../src/routes/coinbase-sweep'
+import { sweepCoinbaseFulfillments, approvedRepayAlertKey, APPROVED_REPAY_ALERT_RETRY_MS, SWEEP_MAX_PARKED_GATE_READS } from '../src/routes/coinbase-sweep'
 import { claimInvoiceKey } from '../src/routes/invoice-claim'
 import { casRead, casUpdate } from '../src/routes/stripe-atomic'
 import { CHECKOUT_CONTROL_KEY } from '../src/routes/checkout-control'
@@ -121,11 +121,17 @@ interface Up {
   payThrows?: boolean
   payGate?: Promise<void>
   alertFails?: boolean
+  /** Funder Base USDC balance (atomic); null = every RPC fails. */
+  balance: bigint | null
+  /** Awaited on the Nth Coinbase read (1-based), to pause a call mid-flight. */
+  coinbasePause?: { at: number; gate: Promise<void>; reached: () => void }
+  /** Awaited once on the first intents order read for which `when()` is true. */
+  orderPause?: { when: () => boolean; gate: Promise<void>; reached: () => void; fired?: boolean }
 }
 
 function stub(cfg: Partial<Up> = {}) {
-  const up: Up = { coinbase: [session()], order: order(), payStatus: 200, payBody: CAPTURED, ...cfg }
-  const calls = { pay: [] as any[], coinbase: 0, alerts: [] as string[], alertsDelivered: 0, delivered: 0 }
+  const up: Up = { coinbase: [session()], order: order(), payStatus: 200, payBody: CAPTURED, balance: 1_000_000_000n, ...cfg }
+  const calls = { pay: [] as any[], coinbase: 0, alerts: [] as string[], alertsDelivered: 0, delivered: 0, orders: 0 }
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input)
     if (url.includes('oapi.dingtalk.com')) {
@@ -142,6 +148,10 @@ function stub(cfg: Partial<Up> = {}) {
     }
     if (url.includes('payments.coinbase.com/next-api/')) {
       calls.coinbase++
+      if (up.coinbasePause && calls.coinbase === up.coinbasePause.at) {
+        up.coinbasePause.reached()
+        await up.coinbasePause.gate
+      }
       const v = up.coinbase.length > 1 ? up.coinbase.shift()! : up.coinbase[0]
       if (!v) return new Response('down', { status: 500 })
       return Response.json(v)
@@ -151,8 +161,18 @@ function stub(cfg: Partial<Up> = {}) {
       return new Response('{}', { status: 200 })
     }
     if (url.includes('intentapiv4.rozo.ai')) {
+      calls.orders++
+      if (up.orderPause && !up.orderPause.fired && up.orderPause.when()) {
+        up.orderPause.fired = true
+        up.orderPause.reached()
+        await up.orderPause.gate
+      }
       if (!up.order) return new Response('nf', { status: 404 })
       return Response.json(up.order)
+    }
+    if (init?.body && String(init.body).includes('eth_call')) {
+      if (up.balance === null) return new Response('down', { status: 502 })
+      return Response.json({ jsonrpc: '2.0', id: 1, result: '0x' + up.balance.toString(16) })
     }
     return Response.json({ jsonrpc: '2.0', id: 1, result: '0x0' })
   }))
@@ -912,5 +932,232 @@ describe('admin gate clear: approved re-pay holder waits like an admin-pay holde
     await setGate(env, { ...read, repay: { ...read.repay!, phase: 'sent' } })
     expect(await releaseExactCoinbaseExecGate(env, PL, read)).toBe(false)
     expect((await readCoinbaseExecGate(env, PL))!.repay!.phase).toBe('sent')
+  })
+})
+
+// ── review follow-ups ───────────────────────────────────────────────────────
+
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((r) => (resolve = r))
+  return { promise, resolve }
+}
+
+describe('approved re-pay: funder balance before the handover', () => {
+  it('balance below the bill: FUNDER_BALANCE_LOW, no gate change, no ledger use, no signer call', async () => {
+    const { calls } = stub({ balance: 10_499_999n })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    const before = (await casRead(env, coinbaseExecGateKey(PL))).value
+    const res = await handleApprovedRepay(repayReq(gate), env)
+    const body = await res.json() as any
+    expect(res.status).toBe(409)
+    expect(body.code).toBe('FUNDER_BALANCE_LOW')
+    expect(calls.pay).toHaveLength(0)
+    expect((await casRead(env, coinbaseExecGateKey(PL))).value).toBe(before)
+    expect((await casRead(env, approvedRepayDailyKey(new Date()))).value).toBeNull()
+  })
+
+  it('balance unreadable on every RPC: FUNDER_BALANCE_UNREADABLE, nothing written', async () => {
+    const { calls } = stub({ balance: null })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    const before = (await casRead(env, coinbaseExecGateKey(PL))).value
+    const res = await handleApprovedRepay(repayReq(gate), env)
+    expect(res.status).toBe(503)
+    expect((await res.json() as any).code).toBe('FUNDER_BALANCE_UNREADABLE')
+    expect(calls.pay).toHaveLength(0)
+    expect((await casRead(env, coinbaseExecGateKey(PL))).value).toBe(before)
+  })
+
+  it('balance exactly the bill amount pays', async () => {
+    const { calls } = stub({ balance: BigInt(AMOUNT_ATOMIC) })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    expect((await handleApprovedRepay(repayReq(gate), env)).status).toBe(200)
+    expect(calls.pay).toHaveLength(1)
+  })
+})
+
+describe('approved re-pay: any signature marker makes the answer unknown', () => {
+  it('predicate: signed:true or signed_collector is never definite, whatever the status', () => {
+    expect(signerAnswerDefinitelyUnsigned(409, { signed: false, code: 'ORDER_UNDERPAID' })).toBe(true)
+    expect(signerAnswerDefinitelyUnsigned(409, { signed: true })).toBe(false)
+    expect(signerAnswerDefinitelyUnsigned(409, { signed: false, signed_collector: '0x1234567890123456789012345678901234567890' })).toBe(false)
+    expect(signerAnswerDefinitelyUnsigned(503, { signed: false, code: 'ORDER_UNREADABLE', signed_collector: 'x' })).toBe(false)
+  })
+
+  it('a bound 4xx answer carrying signed_collector is unknown and refused without acceptance', async () => {
+    const { calls } = stub()
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv, { answer: { kind: 'pay_invoice_failed', status: 409, body: { signed: false, code: 'ORDER_UNDERPAID', signed_collector: '0xabcdef0000000000000000000000000000abcdef' } } })
+    expect(currentHolderOutcome(gate, readRec(kv))).toBe('unknown')
+    const res = await handleApprovedRepay(repayReq(gate), env)
+    expect(res.status).toBe(409)
+    expect((await res.json() as any).error).toMatch(/unknown outcome/)
+    expect(calls.pay).toHaveLength(0)
+  })
+})
+
+describe('approved re-pay: intents order re-read right before the send marker', () => {
+  for (const [name, change] of [
+    ['order status moved away from payment_payout_completed', { status: 'payment_refunded' }],
+    ['payout destination changed', { destination: { receiverAddress: T3A, chainId: 8453, tokenSymbol: 'USDC', amountUnits: AMOUNT } }],
+  ] as const) {
+    it(`${name} after the handover: not_sent, ledgers returned, no signer call`, async () => {
+      const ctl: { up?: Up } = {}
+      const { up, calls } = stub({
+        orderPause: {
+          when: () => calls.coinbase >= 2, // the re-read after the Coinbase re-check
+          gate: Promise.resolve(),
+          reached: () => {
+            ctl.up!.order = order(change as any)
+          },
+        },
+      })
+      ctl.up = up
+      const { env, kv } = makeEnv()
+      const gate = await seedStuck(env, kv)
+      const res = await handleApprovedRepay(repayReq(gate), env)
+      expect(res.status).toBe(409)
+      expect(calls.pay).toHaveLength(0)
+      expect((await readCoinbaseExecGate(env, PL))!.repay).toMatchObject({ phase: 'answered', outcome: 'not_sent' })
+      expect(JSON.parse((await casRead(env, approvedRepayDailyKey(new Date()))).value!)).toEqual({ count: 0, atomic: '0' })
+    })
+  }
+})
+
+describe('approved re-pay: dry run shows earlier gate clears', () => {
+  it('returns the clear log count and timestamps; still writes nothing', async () => {
+    stub()
+    const { env, kv } = makeEnv()
+    await seedStuck(env, kv)
+    const log = [{ at: '2026-12-13T10:00:00.000Z', clearedBy: 'founder' }, { at: '2026-12-13T12:00:00.000Z', clearedBy: 'founder' }]
+    await casUpdate(env, `coinbase-pay-exec-clear-log:v1:${PL}`, () => ({ op: 'set', value: JSON.stringify(log), result: null }))
+    const gateBefore = (await casRead(env, coinbaseExecGateKey(PL))).value
+    const res = await handleApprovedRepay(new Request('https://router.test/admin/coinbase-approved-repay', {
+      method: 'POST',
+      headers: { 'x-approved-repay-secret': REPAY_SECRET, 'content-type': 'application/json' },
+      body: JSON.stringify({ plId: PL, rozoPaymentId: ROZO_ID, dryRun: true }),
+    }), env)
+    const body = await res.json() as any
+    expect(body.gateClears).toEqual({ count: 2, at: log.map((e) => e.at) })
+    expect((await casRead(env, coinbaseExecGateKey(PL))).value).toBe(gateBefore)
+  })
+})
+
+describe('approved re-pay: real interleavings', () => {
+  it('two overlapping calls: the first paused after the Coinbase re-check is replaced and never sends; exactly one signer call', async () => {
+    const pause = deferred()
+    const reached = deferred()
+    const { calls } = stub({ orderPause: { when: () => calls.coinbase >= 2, gate: pause.promise, reached: reached.resolve } })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    const first = handleApprovedRepay(repayReq(gate), env)
+    await reached.promise
+    const a = await readCoinbaseExecGate(env, PL)
+    expect(a!.repay?.phase).toBe('preparing')
+    const second = await handleApprovedRepay(repayReq(a!), env)
+    expect(second.status).toBe(200)
+    expect(calls.pay).toHaveLength(1)
+    pause.resolve()
+    const r1 = await first
+    expect(r1.status).toBe(503)
+    expect((await r1.json() as any).sent).toBe(false)
+    expect(calls.pay).toHaveLength(1)
+    expect(calls.pay[0].body.rozo_payment_id).toBe(ROZO_ID)
+  })
+
+  const adminClear = (holder: string) => new Request('https://router.test/admin/coinbase-exec-gate/clear', {
+    method: 'POST',
+    headers: { 'x-admin-secret': ADMIN_SECRET, 'content-type': 'application/json' },
+    body: JSON.stringify({ plId: PL, expectedHolder: holder, evidence: 'checked Coinbase CREATED and signer logs', clearedBy: 'test' }),
+  })
+
+  it('admin clear racing a repay paused before the send marker: the clear wins, the repay never sends', async () => {
+    const pause = deferred()
+    const reached = deferred()
+    const { calls } = stub({ orderPause: { when: () => calls.coinbase >= 2, gate: pause.promise, reached: reached.resolve } })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    const run = handleApprovedRepay(repayReq(gate), env)
+    await reached.promise
+    const a = await readCoinbaseExecGate(env, PL)
+    const cleared = await handleCoinbaseExecGateClear(adminClear(a!.holder), env)
+    expect(cleared.status).toBe(200)
+    expect(await readCoinbaseExecGate(env, PL)).toBeNull()
+    pause.resolve()
+    const r = await run
+    expect(r.status).toBe(503)
+    expect(calls.pay).toHaveLength(0)
+    expect(await readCoinbaseExecGate(env, PL)).toBeNull()
+  })
+
+  it('admin clear racing a repay in flight at the signer: refused (sent, < 1 h); the repay finishes once', async () => {
+    const payGate = deferred()
+    const { calls } = stub({ payGate: payGate.promise })
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv)
+    const run = handleApprovedRepay(repayReq(gate), env)
+    for (let i = 0; i < 200 && calls.pay.length === 0; i++) await new Promise((r) => setTimeout(r, 1))
+    expect(calls.pay).toHaveLength(1)
+    const a = await readCoinbaseExecGate(env, PL)
+    expect(a!.repay?.phase).toBe('sent')
+    const cleared = await handleCoinbaseExecGateClear(adminClear(a!.holder), env)
+    expect(cleared.status).toBe(409)
+    expect((await readCoinbaseExecGate(env, PL))!.holder).toBe(a!.holder)
+    payGate.resolve()
+    expect((await run).status).toBe(200)
+    expect(calls.pay).toHaveLength(1)
+    expect(readRec(kv).status).toBe('paid')
+  })
+})
+
+describe('sweep: parked gate reads are bounded and rotate', () => {
+  it('reads at most SWEEP_MAX_PARKED_GATE_READS gates per tick, still sweeps normal records, reaches every parked record', async () => {
+    // Coinbase settled: the normal paid record gets its delivery report, and
+    // the re-pay holder (sent) is confirmed paid once its gate is read.
+    const { calls } = stub({ coinbase: [session({ status: 'PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED' })] })
+    const { env, kv } = makeEnv()
+    await seedStuck(env, kv)
+    const base = readRec(kv)
+    kv._store.delete(KEY)
+    for (let i = 0; i < 13; i++) {
+      kv._store.set(`invoice-fulfillment:paymentSession_park${String(i).padStart(2, '0')}`, JSON.stringify({ ...base, status: 'manual_review' }))
+    }
+    // One approved re-pay holder among them, unconfirmed for 31 minutes.
+    const target = 'paymentSession_park12'
+    await casUpdate(env, coinbaseExecGateKey(target), () => ({ op: 'set', value: JSON.stringify({ holder: 'approved-repay:00000000-0000-0000-0000-0000000000cc', at: ago(40), rozoPaymentId: ROZO_ID, repay: { phase: 'sent', sentAt: ago(31), previous: { holder: EVT, at: ago(50) }, approvalRef: 'r', unknownOutcomeAccepted: false } }), result: null }))
+    // A normal record the sweep must still handle: paid, delivery not reported.
+    kv._store.set('invoice-fulfillment:paymentSession_zzNormal', JSON.stringify({ ...base, status: 'paid', paidAt: ago(5), deliveredReported: false }))
+    // Count DO gate reads.
+    const ns = (env as any).ATOMIC_STORE
+    const realGet = ns.get.bind(ns)
+    let gateReads = 0
+    ns.get = (id: any) => {
+      const st = realGet(id)
+      return {
+        ...st,
+        fetch: async (input: any, init?: any) => {
+          const req = input instanceof Request ? input : new Request(input, init)
+          const text = await req.clone().text()
+          if (req.url.includes('/read') && text.includes('coinbase-pay-exec:v1:paymentSession_park')) gateReads++
+          return st.fetch(req)
+        },
+      }
+    }
+    let now = Date.now()
+    await sweepCoinbaseFulfillments(env, now)
+    expect(gateReads).toBeLessThanOrEqual(SWEEP_MAX_PARKED_GATE_READS)
+    expect(JSON.parse(kv._store.get('invoice-fulfillment:paymentSession_zzNormal')!).deliveredReported).toBe(true)
+    for (let t = 0; t < 3; t++) {
+      gateReads = 0
+      now += MIN
+      await sweepCoinbaseFulfillments(env, now)
+      expect(gateReads).toBeLessThanOrEqual(SWEEP_MAX_PARKED_GATE_READS)
+    }
+    // 13 parked, 5 per tick, window moves each minute: reached within 4 ticks.
+    expect(JSON.parse(kv._store.get(`invoice-fulfillment:${target}`)!).status).toBe('paid')
+    expect(calls.pay).toHaveLength(0)
   })
 })

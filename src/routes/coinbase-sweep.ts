@@ -60,6 +60,10 @@ const KV_PREFIX = 'invoice-fulfillment:'
 // Stripe records live under a provider-qualified namespace; never ours.
 const STRIPE_PREFIX = 'invoice-fulfillment:v2:'
 export const SWEEP_MAX_RECORDS = 20
+// DO gate reads for parked (manual_review / failed_pay_invoice) records per
+// tick. Small so approved re-pay confirmation never crowds out the other
+// sweep actions within SWEEP_MAX_RECORDS.
+export const SWEEP_MAX_PARKED_GATE_READS = 5
 const MAX_LIST_PAGES = 5
 
 const MIN = 60 * 1000
@@ -637,6 +641,9 @@ export async function sweepCoinbaseFulfillments(
     // Collect candidates first so money-state work (confirm, deliver) is never
     // starved by payin-side watch records.
     const candidates: Array<{ plId: string; rec: FulfillmentRecord; action: Action; gate?: ExecGateHolder }> = []
+    // Parked records needing a DO gate read (1b). Collected without any DO
+    // read; at most SWEEP_MAX_PARKED_GATE_READS are read per tick, rotating.
+    const parked: Array<{ plId: string; rec: FulfillmentRecord }> = []
     let cursor: string | undefined
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const res = await env.MPP_STORE.list({ prefix: KV_PREFIX, cursor })
@@ -649,17 +656,27 @@ export async function sweepCoinbaseFulfillments(
         if (!rec) continue
         const action = classify(env, rec, now)
         if (action) candidates.push({ plId, rec, action })
-        else if (rec.status === 'manual_review' || rec.status === 'failed_pay_invoice') {
-          // 1b: keyed on the DO gate holder. A failed read is skipped this tick.
-          const gate = await readCoinbaseExecGate(env, plId).catch(() => null)
-          if (gate && isApprovedRepayHolder(gate.holder) && (await approvedRepayStaysInScanSet(env, plId, gate, now))) {
-            candidates.push({ plId, rec, action: 'repay_confirm', gate })
-          }
-        }
+        else if (rec.status === 'manual_review' || rec.status === 'failed_pay_invoice') parked.push({ plId, rec })
       }
       if (res.list_complete) break
       cursor = (res as { cursor?: string }).cursor
       if (!cursor) break
+    }
+    // 1b: keyed on the DO gate holder. Bounded DO reads per tick, starting at a
+    // window that rotates every minute so every parked record is read within
+    // ceil(n / cap) ticks. A failed or skipped read only defers to a later tick
+    // (the scan-set invariant above is about membership, not one tick).
+    if (parked.length > 0) {
+      const n = parked.length
+      const reads = Math.min(n, SWEEP_MAX_PARKED_GATE_READS)
+      const start = (Math.floor(now / MIN) * SWEEP_MAX_PARKED_GATE_READS) % n
+      for (let i = 0; i < reads; i++) {
+        const { plId, rec } = parked[(start + i) % n]
+        const gate = await readCoinbaseExecGate(env, plId).catch(() => null)
+        if (gate && isApprovedRepayHolder(gate.holder) && (await approvedRepayStaysInScanSet(env, plId, gate, now))) {
+          candidates.push({ plId, rec, action: 'repay_confirm', gate })
+        }
+      }
     }
     const rank: Record<Action, number> = { confirm: 0, repay_confirm: 0, deliver: 1, stuck: 2 }
     // Within one action, never-pending records first, then the longest-waiting

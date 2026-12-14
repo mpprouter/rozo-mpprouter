@@ -45,7 +45,8 @@
 // the gate holder prefix in the DO.
 
 import type { Env } from '../index'
-import { casUpdate } from './stripe-atomic'
+import { casRead, casUpdate } from './stripe-atomic'
+import { getBaseUsdcBalance } from '../utils/base-usdc-balance'
 import {
   coinbaseExplicitlyUnsettled,
   handOverCoinbaseExecGate,
@@ -140,7 +141,16 @@ function json(status: number, payload: unknown): Response {
 /** A signer answer that proves nothing was signed (4xx, or an allowlisted signed:false code). */
 export function signerAnswerDefinitelyUnsigned(status: unknown, body: unknown): boolean {
   if (typeof status !== 'number') return false
+  // Any sign of a signature (signed:true, or a collector the signer reports
+  // having signed for) makes the answer unknown, whatever the status.
+  if (bodyShowsSignature(body)) return false
   return payInvoiceRefusedBeforeSend(status) || isSignerOrderUnreadable(status, body) || isSignerNotPaidOutYet(status, body)
+}
+
+function bodyShowsSignature(body: unknown): boolean {
+  if (!body || typeof body !== 'object') return false
+  const b = body as Record<string, unknown>
+  return b.signed === true || (b.signed_collector !== undefined && b.signed_collector !== null)
 }
 
 // Settle-path events that carry a signer answer bound to a gate acquisition.
@@ -179,6 +189,8 @@ export function currentHolderOutcome(gate: ExecGateHolder, rec: FulfillmentRecor
     // signed:false answer (e.g. 503 ORDER_UNREADABLE on the legacy path);
     // 5xx without it, transport errors and timeouts stay unknown.
     const body = e.kind === 'pay_invoice_failed' || e.kind === 'pay_invoice_unknown' ? d.body : { signed: false, code: d.code }
+    // A signature marker anywhere in the recorded detail → unknown.
+    if (bodyShowsSignature(d) || bodyShowsSignature(d.body)) return 'unknown'
     if (!signerAnswerDefinitelyUnsigned(d.status, body)) return 'unknown'
     definite = true
   }
@@ -336,8 +348,12 @@ export async function handleApprovedRepay(request: Request, env: Env, ctx?: Exec
   }
   const req = parseRequest(body)
   if (typeof req === 'string') return json(400, { error: req })
-  // The work runs to completion even if the caller disconnects: a cancelled
-  // invocation after `sent` would only leave an unknown outcome behind.
+  // waitUntil keeps the work alive only for a short grace period (about 30 s)
+  // after the client disconnects; it is not a guarantee. If the invocation is
+  // cancelled after the `sent` CAS, the gate stays `sent`: an unknown outcome,
+  // fail closed (no further approved call without founder acceptance plus
+  // 1 h, admin clear waits 1 h), confirmed or alerted by the sweep. Cancelled
+  // before `sent`: the gate stays `preparing`, provably nothing sent.
   const work = runApprovedRepay(env, req)
   ctx?.waitUntil(work.catch(() => undefined))
   const r = await work
@@ -400,26 +416,44 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
   if (!claim || claim.channel !== 'crypto' || claim.ref !== plId) return refuse(409, 'invoice claim is not the crypto claim of this link')
 
   // 5. Intents order paid out to the recorded funder, which is also the funder the same rule picks now.
-  const binding = await verifyCoinbaseOrderBinding(
-    env,
-    { plId, rozoPaymentId, eventType: 'payment_payout_completed', eventAppId: null },
-    { retryDelaysMs: [] },
-  )
-  if (!binding.ok) return refuse(409, `order binding: ${binding.reason}`)
-  if (readPaymentStatus(binding.order) !== 'payment_payout_completed') return refuse(409, 'intents order is not payment_payout_completed')
-  if (binding.invoiceAtomic !== amount) return refuse(409, 'Coinbase amount differs from the recorded invoice amount')
-  const dest = binding.order?.destination?.receiverAddress ?? binding.order?.destination_receiver_address
-  const payKind = coinbaseOrderKind(binding.order)
-  const funder = resolvePayingFunder(env, payKind, amount, dest, binding.order?.source ?? null)
-  if (!funder.ok || !funder.expectedFunder) return refuse(409, 'funder re-selection refused')
-  if (!sameEvmAddress(dest, rec.funderAddress) || !sameEvmAddress(funder.expectedFunder, rec.funderAddress)) {
-    return refuse(409, 'payout destination, recorded funder and re-selected funder are not the same wallet')
+  const recordedFunder = rec.funderAddress
+  const checkBinding = async (): Promise<{ ok: true; expectedFunder: string; payKind: ReturnType<typeof coinbaseOrderKind> } | { ok: false; reason: string }> => {
+    const binding = await verifyCoinbaseOrderBinding(
+      env,
+      { plId, rozoPaymentId, eventType: 'payment_payout_completed', eventAppId: null },
+      { retryDelaysMs: [] },
+    )
+    if (!binding.ok) return { ok: false, reason: `order binding: ${binding.reason}` }
+    if (readPaymentStatus(binding.order) !== 'payment_payout_completed') return { ok: false, reason: 'intents order is not payment_payout_completed' }
+    if (binding.invoiceAtomic !== amount) return { ok: false, reason: 'Coinbase amount differs from the recorded invoice amount' }
+    const dest = binding.order?.destination?.receiverAddress ?? binding.order?.destination_receiver_address
+    const kind = coinbaseOrderKind(binding.order)
+    const f = resolvePayingFunder(env, kind, amount, dest, binding.order?.source ?? null)
+    if (!f.ok || !f.expectedFunder) return { ok: false, reason: 'funder re-selection refused' }
+    if (!sameEvmAddress(dest, recordedFunder) || !sameEvmAddress(f.expectedFunder, recordedFunder)) {
+      return { ok: false, reason: 'payout destination, recorded funder and re-selected funder are not the same wallet' }
+    }
+    return { ok: true, expectedFunder: f.expectedFunder, payKind: kind }
   }
+  const bound = await checkBinding()
+  if (!bound.ok) return refuse(409, bound.reason)
+  const funder = { expectedFunder: bound.expectedFunder }
+  const payKind = bound.payKind
 
   // 6. Coinbase (first read; re-read again right before the signer).
   const pre = await coinbaseRepayable(plId, amount, nowFn())
   if (!pre.ok) return refuse(409, pre.reason)
   if (req.dryRun) {
+    // Earlier manual gate clears of this bill (read-only), so the approver
+    // sees them next to the holder being approved.
+    let gateClears: { count: number | null; at: string[] } = { count: null, at: [] }
+    try {
+      const raw = (await casRead(env, `coinbase-pay-exec-clear-log:v1:${plId}`)).value
+      const log = raw ? JSON.parse(raw) : []
+      if (Array.isArray(log)) gateClears = { count: log.length, at: log.map((e: any) => (typeof e?.at === 'string' ? e.at : '?')) }
+    } catch {
+      /* unreadable log: count stays null */
+    }
     return {
       status: 200,
       body: {
@@ -437,8 +471,19 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
         needsUnknownOutcomeAcceptance: outcome === 'unknown',
         expectedAmountAtomic: amount.toString(),
         coinbaseStatus: pre.status,
+        gateClears,
       },
     }
+  }
+
+  // 6b. Funder balance (same read as normal settlement), before any write.
+  // An underfunded signature would turn a provably unpaid bill into an
+  // unknown outcome and leave a signed authorization around. Unreadable
+  // balance → refused too (this path is never the last resort).
+  const bal = await getBaseUsdcBalance(funder.expectedFunder, env.BASE_RPC_URL)
+  if (bal.balance === null) return refuse(503, 'funder balance unreadable; nothing sent', { code: 'FUNDER_BALANCE_UNREADABLE' })
+  if (bal.balance < amount) {
+    return refuse(409, 'funder wallet balance is below the bill amount; nothing sent', { code: 'FUNDER_BALANCE_LOW', balanceAtomic: bal.balance.toString() })
   }
 
   // 7. Daily caps: this entry point's own ledger, then the shared coinbase ledger.
@@ -511,6 +556,9 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
   if (!claimNow || claimNow.channel !== 'crypto' || claimNow.ref !== plId) return notSent('invoice claim changed')
   const cb = await coinbaseRepayable(plId, amount, nowFn())
   if (!cb.ok) return notSent(cb.reason)
+  const boundNow = await checkBinding()
+  if (!boundNow.ok) return notSent(boundNow.reason)
+  if (!sameEvmAddress(boundNow.expectedFunder, funder.expectedFunder) || boundNow.payKind !== payKind) return notSent('funder selection changed')
 
   // WRITE 2: preparing → sent (CAS on the gate value). Lost race → never send.
   const sentAt = new Date().toISOString()
