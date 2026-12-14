@@ -162,7 +162,9 @@ function fmtUsdc(atomic: string | null | undefined): string {
 // Never throws. Masked: addresses first-6/last-4, Rozo id first 8 chars.
 // An XMR Beta order also gets the XMR ID block (one bounded store read, alert
 // path only; xmr-beta-alerts.ts), appended after masking.
-async function sendSweepAlert(env: Env, ref: { plId: string; rec: FulfillmentRecord }, lines: string[]): Promise<void> {
+// Resolves true only when the alert was handed to a configured channel
+// without error; callers that need a retry on failure use the result.
+async function sendSweepAlert(env: Env, ref: { plId: string; rec: FulfillmentRecord }, lines: string[]): Promise<boolean> {
   try {
     const masked = maskAddresses([...lines, `At: ${new Date().toISOString()}`].join('\n'))
     const xmr = alertSinkConfigured(env)
@@ -171,13 +173,14 @@ async function sendSweepAlert(env: Env, ref: { plId: string; rec: FulfillmentRec
     const text = xmr ? `${masked}\nXMR Beta order:\n${formatXmrIdBlock(xmr)}` : masked
     if (!alertSinkConfigured(env)) {
       console.warn(`[coinbase-sweep] alert SKIPPED (no alert channel configured): ${text}`)
-      return
+      return false
     }
-    await sendAlert(env, redactForAlert(text))
+    return await sendAlert(env, redactForAlert(text))
   } catch (err) {
     console.warn(
       `[coinbase-sweep] alert error (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
     )
+    return false
   }
 }
 
@@ -359,7 +362,7 @@ async function confirmApprovedRepay(env: Env, plId: string, rec: FulfillmentReco
   // claim and send) is re-claimed, so a lost alert is retried, never dropped.
   const alertKey = approvedRepayAlertKey(plId, gate.holder)
   if (!(await claimApprovedRepayAlert(env, alertKey, now))) return
-  await sendSweepAlert(env, { plId, rec }, [
+  const delivered = await sendSweepAlert(env, { plId, rec }, [
     settledByOther
       ? '[MPP Router] ⚠️ Approved re-pay never sent, but Coinbase shows the invoice settled'
       : '[MPP Router] 🚨 Approved re-pay not confirmed after 30 min: invoice still NOT delivered',
@@ -367,6 +370,9 @@ async function confirmApprovedRepay(env: Env, plId: string, rec: FulfillmentReco
     `Re-pay holder phase: ${gate.repay?.phase ?? 'unknown'}${gate.repay?.outcome ? ` / ${gate.repay.outcome}` : ''}; record ${rec.status}; Coinbase: ${safe?.status ?? 'unreadable'}`,
     'Never retried automatically. The gate stays with the re-pay holder; a human decides (runbook: invoice-fulfillment techdoc section 9).',
   ])
+  // Not delivered (channel failed, timed out or is not configured): the claim
+  // stays `pending` and is retried after APPROVED_REPAY_ALERT_RETRY_MS.
+  if (!delivered) return
   await casUpdate<null>(env, alertKey, () => ({ op: 'set', value: JSON.stringify({ state: 'sent', at: new Date(now).toISOString() }), result: null })).catch(() => undefined)
   rec.events.push({
     kind: 'approved_repay_unresolved',

@@ -120,6 +120,7 @@ interface Up {
   payBody: unknown
   payThrows?: boolean
   payGate?: Promise<void>
+  alertFails?: boolean
 }
 
 function stub(cfg: Partial<Up> = {}) {
@@ -129,7 +130,7 @@ function stub(cfg: Partial<Up> = {}) {
     const url = String(input instanceof Request ? input.url : input)
     if (url.includes('oapi.dingtalk.com')) {
       calls.alerts.push(JSON.parse(String(init?.body)).text.content)
-      return Response.json({ errcode: 0 })
+      return up.alertFails ? new Response('down', { status: 503 }) : Response.json({ errcode: 0 })
     }
     if (url.includes('agentapi.rozo.ai/pay-invoice')) {
       calls.pay.push({ body: JSON.parse(String(init?.body)), secret: new Headers(init?.headers).get('x-admin-secret') })
@@ -546,8 +547,9 @@ describe('approved re-pay: UTC midnight between reservation and send', () => {
     const { env, kv } = makeEnv()
     const gate = await seedStuck(env, kv)
     let n = 0
-    // Calls 1-3 (first Coinbase read, ledger day, handover) are before midnight; the re-read before the signer is after it.
-    const nowFn = () => (n++ < 3 ? t0 : midnight + 1000)
+    // Calls 1-4 (first Coinbase read, ledger day, handover, re-read) are before midnight;
+    // midnight passes while the `sent` CAS is in flight.
+    const nowFn = () => (n++ < 4 ? t0 : midnight + 1000)
     const req = parseRequest({ plId: PL, rozoPaymentId: ROZO_ID, expectedHolder: gate.holder, expectedHolderAt: gate.at, expectedAmountAtomic: AMOUNT_ATOMIC, approval: { by: 'founder', ref: 'midnight test ref' } }) as RepayRequest
     const r = await runApprovedRepay(env, req, nowFn)
     expect(r.status).toBe(409)
@@ -741,6 +743,19 @@ describe('sweep: approved re-pay confirmation (keyed on the DO gate holder)', ()
     await sweepCoinbaseFulfillments(env)
     expect(calls.alerts.filter((a) => a.includes('Approved re-pay'))).toHaveLength(1)
     expect(JSON.parse((await casRead(env, key)).value!).state).toBe('sent')
+  })
+
+  it('a failed alert delivery keeps the claim pending, so a later sweep retries it', async () => {
+    const { calls } = stub({ coinbase: [session()], alertFails: true })
+    const { env, kv } = makeEnv()
+    await seedStuck(env, kv)
+    const g = repayGate('sent', undefined, 31)
+    await setGate(env, g)
+    await sweepCoinbaseFulfillments(env)
+    expect(calls.alerts.filter((a) => a.includes('Approved re-pay')).length).toBeGreaterThan(0)
+    const claim = JSON.parse((await casRead(env, approvedRepayAlertKey(PL, g.holder))).value!)
+    expect(claim.state).toBe('pending')
+    expect(readRec(kv).events.some((e: any) => e.kind === 'approved_repay_unresolved')).toBe(false)
   })
 
   it('re-pay sent < 30 min ago and Coinbase still CREATED: no change, no alert', async () => {

@@ -512,12 +512,6 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
   const cb = await coinbaseRepayable(plId, amount, nowFn())
   if (!cb.ok) return notSent(cb.reason)
 
-  // The daily ledgers were reserved for `day`; a send on the next UTC day
-  // would count against the wrong day. Never send across midnight.
-  if (new Date(nowFn()).toISOString().slice(0, 10) !== day.toISOString().slice(0, 10)) {
-    return notSent('UTC day changed after the daily caps were reserved; call again')
-  }
-
   // WRITE 2: preparing → sent (CAS on the gate value). Lost race → never send.
   const sentAt = new Date().toISOString()
   let marked = false
@@ -533,6 +527,21 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
     // `preparing`, which is definite and safe) or another writer replaced us.
     await giveBack(true)
     return refuse(503, 'could not record the send marker; nothing sent', { holder })
+  }
+
+  // The daily ledgers were reserved for `day`. Checked after the `sent` CAS
+  // (which may itself cross midnight) and with no await before the signer
+  // call: a send on the next UTC day would count against the wrong day.
+  if (new Date(nowFn()).toISOString().slice(0, 10) !== day.toISOString().slice(0, 10)) {
+    const reason = 'UTC day changed after the daily caps were reserved; nothing sent, call again'
+    // We hold the gate and know nothing went out: sent → answered not_sent.
+    // If this write is lost the gate stays `sent` (unknown, fail closed).
+    await updateOwnCoinbaseExecGate(env, plId, own, (cur) =>
+      cur.repay?.phase === 'sent' && cur.repay.sentAt === sentAt ? { ...cur, repay: { ...cur.repay, phase: 'answered', outcome: 'not_sent', answeredAt: new Date().toISOString() } } : null,
+    ).catch(() => false)
+    await giveBack(true)
+    await appendEvidence(env, plId, ev('approved_repay_answer', { outcome: 'not_sent', reason }))
+    return refuse(409, reason, { holder })
   }
 
   // WRITE 3: the request. From here on this attempt is never repeated.
