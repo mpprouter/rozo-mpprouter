@@ -515,31 +515,42 @@ export function isSignerNotPaidOutYet(status: number, body: any): boolean {
 }
 
 /**
- * Signer refusal codes that mean "the intents order could not be read" and
- * are answered before any funder is selected or anything is signed
- * (pay-invoice index.ts: readOrderDestination runs before pickFunder).
- * Explicit allowlist, one entry on purpose.
+ * HTTP 503 signer refusal codes that mean "the intents order could not be
+ * read" and are answered before any funder is selected or anything is signed
+ * (pay-invoice index.ts: readOrderDestination and verifyAlphaOrder both run
+ * before pickFunder). Explicit allowlist, each code proven one by one.
  */
 export const SIGNER_ORDER_UNREADABLE_CODES: ReadonlySet<string> = new Set([
   'ORDER_UNREADABLE',
+  'ALPHA_ORDER_UNREADABLE',
 ])
 
 /**
- * The signer refused only because its read of the intents order failed: HTTP
- * 503, a parsed JSON body with an explicit `signed: false`, and an
- * allowlisted code. Nothing was signed, so the attempt may be re-driven like a
- * not-paid-out refusal. Any other status, code, a missing / non-false
- * `signed`, or an unparsed body is NOT this (stays an unknown outcome).
+ * HTTP 502 signer refusal codes: its read-only Coinbase invoice read failed
+ * before any funder was selected or anything was signed (pay-invoice index.ts
+ * getCoinbasePayment catch). A 502 without this exact body (a gateway 502)
+ * is not this.
+ */
+export const SIGNER_COINBASE_UNREADABLE_CODES: ReadonlySet<string> = new Set([
+  'COINBASE_PAYMENT_UNREADABLE',
+])
+
+/**
+ * The signer refused only because one of its pre-signature reads failed: a
+ * parsed JSON body with an explicit `signed: false` and a code allowlisted for
+ * that exact status (503 + SIGNER_ORDER_UNREADABLE_CODES, or 502 +
+ * SIGNER_COINBASE_UNREADABLE_CODES). Nothing was signed, so the attempt may be
+ * re-driven like a not-paid-out refusal. Any other status / code pair, a
+ * missing / non-false `signed`, or an unparsed body is NOT this (stays an
+ * unknown outcome). `signed: false` alone is never enough.
  */
 export function isSignerOrderUnreadable(status: number, body: any): boolean {
-  return (
-    status === 503 &&
-    body !== null &&
-    typeof body === 'object' &&
-    body.signed === false &&
-    typeof body.code === 'string' &&
-    SIGNER_ORDER_UNREADABLE_CODES.has(body.code)
-  )
+  if (body === null || typeof body !== 'object' || body.signed !== false || typeof body.code !== 'string') {
+    return false
+  }
+  if (status === 503) return SIGNER_ORDER_UNREADABLE_CODES.has(body.code)
+  if (status === 502) return SIGNER_COINBASE_UNREADABLE_CODES.has(body.code)
+  return false
 }
 
 /** metadata.source the TRON / TON alpha route writes on the business order it creates. */

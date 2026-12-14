@@ -620,6 +620,22 @@ describe('Coinbase settle: tiered funders', () => {
     expect(rec(kv).status).toBe('paid')
   })
 
+  it('phase 2a: an alpha order answered 503 ALPHA_ORDER_UNREADABLE (signed:false) steps back and queues a re-drive, gate released, no alert', async () => {
+    const order = boundRozoOrder(ROZO_ID, PL, {
+      destination: { amount: '20.00', chainId: '8453', receiverAddress: LEGACY },
+      metadata: { source: 'mpprouter-tron-ton-alpha' },
+    })
+    const seen = tierStub(order, '20.00', 503, { error: 'intents order read failed', code: 'ALPHA_ORDER_UNREADABLE', signed: false })
+    const { env, kv } = makeEnv({ ...TIERS, FUNDER_T3A_ADDRESS: undefined, FUNDER_T3B_ADDRESS: undefined, FUNDER_T3_BACKEND: 'legacy' })
+    const res = await handleRozoWebhook(await signed(ev('20.00')), env)
+    expect((await res.json() as any).deferred).toBe('awaiting_payout')
+    expect(seen.payBodies).toEqual([{ payment_id: PL, expected_funder: LEGACY, rozo_payment_id: ROZO_ID, payment_kind: 'tron_ton_alpha' }])
+    expect(rec(kv).status).toBe('payin_seen')
+    expect(rec(kv).events.find((e) => e.kind === 'pay_invoice_order_unreadable')?.detail).toEqual({ status: 503, code: 'ALPHA_ORDER_UNREADABLE' })
+    expect(await readCoinbaseExecGate(env, PL)).toBeNull()
+    expect(JSON.parse((await casRead(env, `celo-retry:v1:${PL}`)).value!).ref).toBe(PL)
+  })
+
   it('alpha-created order, flag off: legacy body, no payment_kind (unchanged)', async () => {
     const order = boundRozoOrder(ROZO_ID, PL, {
       destination: { amount: '20.00', chainId: '8453', receiverAddress: LEGACY },
@@ -1005,17 +1021,26 @@ describe('Coinbase settle: tiered funders', () => {
     }
   })
 
-  // ── Signer could not read the intents order (2026-12-13, order ec689bc6) ──
-  // pay-invoice answers 503 ORDER_UNREADABLE signed:false before it selects a
-  // funder or signs anything. Exactly that answer takes the not-paid-out
-  // step-back; every other 5xx stays an unknown outcome.
+  // ── Signer pre-signature read failures (2026-12-13 order ec689bc6; A0) ──
+  // pay-invoice answers each allowlisted (status, code) pair with signed:false
+  // before it selects a funder or signs anything: 503 ORDER_UNREADABLE
+  // (readOrderDestination), 503 ALPHA_ORDER_UNREADABLE (verifyAlphaOrder) and
+  // 502 COINBASE_PAYMENT_UNREADABLE (getCoinbasePayment). Exactly those answers
+  // take the not-paid-out step-back; every other 5xx stays an unknown outcome.
 
   const UNREADABLE = { error: 'intents order read failed', code: 'ORDER_UNREADABLE', signed: false }
+  const ALPHA_UNREADABLE = { error: 'intents order read failed', code: 'ALPHA_ORDER_UNREADABLE', signed: false }
+  const COINBASE_UNREADABLE = { error: 'failed to fetch Coinbase payment: Coinbase API 503', code: 'COINBASE_PAYMENT_UNREADABLE', signed: false }
+  const ALLOWLISTED = [
+    ['503 ORDER_UNREADABLE', { status: 503, body: UNREADABLE }],
+    ['503 ALPHA_ORDER_UNREADABLE', { status: 503, body: ALPHA_UNREADABLE }],
+    ['502 COINBASE_PAYMENT_UNREADABLE', { status: 502, body: COINBASE_UNREADABLE }],
+  ] as const
 
-  it('flag on: signer 503 ORDER_UNREADABLE (signed:false) steps back like 409 not-paid-out: gate and reservation released, re-drive queued, no alert', async () => {
+  it.each(ALLOWLISTED)('flag on: signer %s (signed:false) steps back like 409 not-paid-out: gate and reservation released, re-drive queued, no alert', async (_label, answer) => {
     const st = raceStub(T2, '105.00')
     st.orderStatus = 'payment_payout_completed'
-    st.payAnswers.push({ status: 503, body: UNREADABLE })
+    st.payAnswers.push(answer)
     const { env, kv } = makeEnv({ ...TIERS, COINBASE_SETTLE_DAILY_CAP_USD: '5000' })
     const first = await handleRozoWebhook(await signed(ev('105.00')), env)
     expect(first.status).toBe(200)
@@ -1024,7 +1049,8 @@ describe('Coinbase settle: tiered funders', () => {
     expect(rec(kv).status).toBe('payin_seen')
     expect(rec(kv).payingAt).toBeNull()
     expect(rec(kv).failureReason).toBeNull()
-    expect(rec(kv).events.some((e) => e.kind === 'pay_invoice_order_unreadable')).toBe(true)
+    const ev0 = rec(kv).events.find((e) => e.kind === 'pay_invoice_order_unreadable')
+    expect(ev0?.detail).toEqual({ status: answer.status, code: answer.body.code })
     expect(rec(kv).events.some((e) => e.kind === 'pay_invoice_unknown')).toBe(false)
     expect(await readCoinbaseExecGate(env, PL)).toBeNull()
     expect(await readDailySpentAtomic(env, new Date(), 'coinbase')).toBe(0n)
@@ -1032,10 +1058,10 @@ describe('Coinbase settle: tiered funders', () => {
     expect(JSON.parse((await casRead(env, `celo-retry:v1:${PL}`)).value!).ref).toBe(PL)
   })
 
-  it('flag on: 503 ORDER_UNREADABLE then the queued re-drive pays exactly once when the signer succeeds', async () => {
+  it.each(ALLOWLISTED)('flag on: %s then the queued re-drive pays exactly once when the signer succeeds', async (_label, answer) => {
     const st = raceStub(T2, '105.00')
     st.orderStatus = 'payment_payout_completed'
-    st.payAnswers.push({ status: 503, body: UNREADABLE })
+    st.payAnswers.push(answer)
     const { env, kv } = makeEnv({ ...TIERS, CELO_FULFILLMENT_PAUSED: 'off' })
     await handleRozoWebhook(await signed(ev('105.00')), env)
     expect(st.payBodies).toHaveLength(1)
@@ -1052,10 +1078,10 @@ describe('Coinbase settle: tiered funders', () => {
     expect(st.payBodies).toHaveLength(2)
   })
 
-  it('flag on: two concurrent events after an ORDER_UNREADABLE step-back send pay-invoice at most once', async () => {
+  it.each(ALLOWLISTED)('flag on: two concurrent events after a %s step-back send pay-invoice at most once', async (_label, answer) => {
     const st = raceStub(T2, '105.00')
     st.orderStatus = 'payment_payout_completed'
-    st.payAnswers.push({ status: 503, body: UNREADABLE })
+    st.payAnswers.push(answer)
     const { env, kv } = makeEnv(TIERS)
     await handleRozoWebhook(await signed(ev('105.00')), env)
     expect(st.payBodies).toHaveLength(1)
@@ -1072,13 +1098,29 @@ describe('Coinbase settle: tiered funders', () => {
 
   it.each([
     ['503 with another code', { status: 503, body: { error: 'x', code: 'ORDER_NOT_PAID_OUT', signed: false } }],
-    ['503 with ALPHA_ORDER_UNREADABLE (not allowlisted)', { status: 503, body: { error: 'x', code: 'ALPHA_ORDER_UNREADABLE', signed: false } }],
     ['503 with signed:true', { status: 503, body: { ...UNREADABLE, signed: true } }],
     ['503 with signed missing', { status: 503, body: { error: 'intents order read failed', code: 'ORDER_UNREADABLE' } }],
     ['503 with signed "false" (string)', { status: 503, body: { ...UNREADABLE, signed: 'false' } }],
+    ['503 ALPHA_ORDER_UNREADABLE with signed missing', { status: 503, body: { error: 'x', code: 'ALPHA_ORDER_UNREADABLE' } }],
     ['503 with no JSON body', { status: 503, body: null, raw: 'Service Unavailable' }],
+    ['503 with the Coinbase code (wrong status)', { status: 503, body: COINBASE_UNREADABLE }],
+    ['503 tier config error (signed:false, not allowlisted)', { status: 503, body: { error: 'server misconfigured', code: 'FUNDER_TIER_STORE_NOT_CONFIGURED', tier: 'T2', signed: false } }],
     ['500 with the allowlisted code', { status: 500, body: UNREADABLE }],
-    ['502 with the allowlisted code', { status: 502, body: UNREADABLE }],
+    ['500 with the Coinbase code', { status: 500, body: COINBASE_UNREADABLE }],
+    ['500 TIER_GUARD_VALIDITY (signed:false, not allowlisted)', { status: 500, body: { error: 'refused', code: 'TIER_GUARD_VALIDITY', signed: false } }],
+    ['500 BAD_RESPONSE (signed:false, may follow a signature)', { status: 500, body: { error: 'refused', code: 'BAD_RESPONSE', signed: false } }],
+    ['500 SIGNATURE_UNRECOVERABLE (signed:false, may follow a signature)', { status: 500, body: { error: 'refused', code: 'SIGNATURE_UNRECOVERABLE', signed: false } }],
+    ['500 KMS_SIGN_FAILED', { status: 500, body: { error: 'kms', code: 'KMS_SIGN_FAILED' } }],
+    ['500 signed:false without a code', { status: 500, body: { error: 'server misconfigured: PRIVATE_KEY not set', signed: false } }],
+    ['502 with the order code (wrong status)', { status: 502, body: UNREADABLE }],
+    ['502 with the alpha code (wrong status)', { status: 502, body: ALPHA_UNREADABLE }],
+    ['502 with no JSON body (gateway)', { status: 502, body: null, raw: 'Bad Gateway' }],
+    ['502 with another code (signed:false)', { status: 502, body: { error: 'stripe tier guard refused', code: 'TIER_GUARD_AMOUNT', signed: false } }],
+    ['502 signed:false without a code (old pre-sign shape)', { status: 502, body: { error: 'stripe pre-sign step failed', signed: false } }],
+    ['502 Coinbase read failure without signed (old signer)', { status: 502, body: { error: 'failed to fetch Coinbase payment: x' } }],
+    ['502 Coinbase code with signed:true', { status: 502, body: { ...COINBASE_UNREADABLE, signed: true } }],
+    ['502 Coinbase code with signed missing', { status: 502, body: { error: 'x', code: 'COINBASE_PAYMENT_UNREADABLE' } }],
+    ['504 with the Coinbase code', { status: 504, body: COINBASE_UNREADABLE }],
   ] as const)('flag on: %s stays pay_invoice_unknown with the gate and reservation kept and one alert (unchanged)', async (_label, answer) => {
     const st = raceStub(T2, '105.00')
     st.orderStatus = 'payment_payout_completed'
