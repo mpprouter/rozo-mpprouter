@@ -18,6 +18,12 @@
 //   Both one-shot "NOT delivered" alerts (manual_review, stuck) also open one
 //   Intercom ticket under the same flag (utils/intercom-ticket.ts). Best
 //   effort: no retry, never affects the alert.
+//   1b. manual_review / failed_pay_invoice whose exec gate (DO, not a KV
+//      event) is held by an approved re-pay holder (coinbase-approved-repay.ts):
+//      read Coinbase. Settled after that holder sent → paid + delivery report.
+//      Otherwise the record stays parked; one alert (DO one-shot per holder)
+//      once the holder is older than 30 min, or at once when Coinbase settled
+//      although that holder never sent. Never pays. Watched for 24 h.
 //   3. paid and not yet reported as delivered, Coinbase settled → report to
 //      Rozo. Only HTTP 200 marks it reported; one alert after 5 failures.
 //      A 409 within 2h of paidAt means Rozo's payout has not completed yet:
@@ -27,8 +33,9 @@ import type { Env } from '../index'
 import { alertSinkConfigured, sendAlert } from '../utils/alert'
 import { redactForAlert } from '../utils/alert-redaction'
 import { openStuckOrderTicket, ticketsConfigured } from '../utils/intercom-ticket'
-import { casUpdate } from './stripe-atomic'
-import { readCoinbaseExecGate } from './coinbase-exec-gate'
+import { casRead, casUpdate } from './stripe-atomic'
+import { readCoinbaseExecGate, type ExecGateHolder } from './coinbase-exec-gate'
+import { isApprovedRepayHolder } from './coinbase-approved-repay'
 import { funderTransferExists } from '../utils/funder-transfer'
 import { decimalToAtomic } from './invoice-provider'
 import { funderTiersEnabled } from '../funder-address'
@@ -53,6 +60,11 @@ const KV_PREFIX = 'invoice-fulfillment:'
 // Stripe records live under a provider-qualified namespace; never ours.
 const STRIPE_PREFIX = 'invoice-fulfillment:v2:'
 export const SWEEP_MAX_RECORDS = 20
+// DO gate reads for parked (manual_review / failed_pay_invoice) records per
+// tick. Small so approved re-pay confirmation never crowds out the other
+// sweep actions within SWEEP_MAX_RECORDS.
+export const SWEEP_MAX_PARKED_GATE_READS = 5
+const PARKED_CURSOR_KEY = 'coinbase-sweep-parked-cursor:v1'
 const MAX_LIST_PAGES = 5
 
 const MIN = 60 * 1000
@@ -66,7 +78,7 @@ export const DELIVERED_MAX_ATTEMPTS = 5
 // After a "payout not done yet" 409, wait this long before asking Rozo again.
 const DELIVERED_PENDING_RECHECK_MS = 6 * MIN
 
-type Action = 'confirm' | 'stuck' | 'deliver'
+type Action = 'confirm' | 'stuck' | 'deliver' | 'repay_confirm'
 
 function ms(iso: string | null | undefined): number | null {
   if (!iso) return null
@@ -155,7 +167,9 @@ function fmtUsdc(atomic: string | null | undefined): string {
 // Never throws. Masked: addresses first-6/last-4, Rozo id first 8 chars.
 // An XMR Beta order also gets the XMR ID block (one bounded store read, alert
 // path only; xmr-beta-alerts.ts), appended after masking.
-async function sendSweepAlert(env: Env, ref: { plId: string; rec: FulfillmentRecord }, lines: string[]): Promise<void> {
+// Resolves true only when the alert was handed to a configured channel
+// without error; callers that need a retry on failure use the result.
+async function sendSweepAlert(env: Env, ref: { plId: string; rec: FulfillmentRecord }, lines: string[]): Promise<boolean> {
   try {
     const masked = maskAddresses([...lines, `At: ${new Date().toISOString()}`].join('\n'))
     const xmr = alertSinkConfigured(env)
@@ -164,13 +178,14 @@ async function sendSweepAlert(env: Env, ref: { plId: string; rec: FulfillmentRec
     const text = xmr ? `${masked}\nXMR Beta order:\n${formatXmrIdBlock(xmr)}` : masked
     if (!alertSinkConfigured(env)) {
       console.warn(`[coinbase-sweep] alert SKIPPED (no alert channel configured): ${text}`)
-      return
+      return false
     }
-    await sendAlert(env, redactForAlert(text))
+    return await sendAlert(env, redactForAlert(text))
   } catch (err) {
     console.warn(
       `[coinbase-sweep] alert error (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
     )
+    return false
   }
 }
 
@@ -303,6 +318,129 @@ async function confirmFromCoinbase(env: Env, plId: string, rec: FulfillmentRecor
   // Still pending inside the 30-minute window: persist the cleared query
   // failure marker only.
   await saveRecordGuarded(env, plId, rec)
+}
+
+// ── Approved re-pay confirmation (1b) ──────────────────────────────────────
+// The record cannot drop from manual_review / failed_pay_invoice to
+// capture_pending (STATUS_RANK), and the confirm path above never scans those
+// statuses. So a re-pay is confirmed here, identified by the gate holder in
+// the Durable Object (never by the best-effort KV event), from either
+// starting status.
+export const APPROVED_REPAY_CONFIRM_ALERT_MS = 30 * MIN
+const APPROVED_REPAY_WATCH_MS = 24 * 60 * MIN
+
+/**
+ * THE scan-membership decision for approved re-pay records (the only place).
+ *
+ * INVARIANT: a parked record (manual_review / failed_pay_invoice) whose DO
+ * gate is held by an `approved-repay:` holder leaves the sweep's scan set only
+ * after (a) it is confirmed paid (status leaves the parked set), or (b) that
+ * holder's one alert has a channel-confirmed delivery marker (`state: 'sent'`,
+ * written only after sendAlert returned true). Neither the 24 h observation
+ * window, nor a crash, nor a channel failure can drop it before that: past
+ * the window the record stays in the set until the marker reads `sent`, and
+ * an unreadable marker keeps it in. A failed DO gate read skips one tick only.
+ *
+ * Scope: the invariant follows the holder. A human clearing the gate or a new
+ * founder-approved call replacing the holder ends the watch of the old holder
+ * (the new holder is watched under the same rule).
+ *
+ * Alerting only: this path reads Coinbase, may mark `paid` on a settled
+ * Coinbase read, and sends alerts. It never calls the signer, never touches
+ * the gate, and cannot make a record eligible for a re-pay.
+ */
+async function approvedRepayStaysInScanSet(env: Env, plId: string, gate: ExecGateHolder, now: number): Promise<boolean> {
+  const since = ms(gate.repay?.sentAt ?? gate.at)
+  if (since === null || now - since <= APPROVED_REPAY_WATCH_MS) return true
+  try {
+    const raw = (await casRead(env, approvedRepayAlertKey(plId, gate.holder))).value
+    if (!raw) return true
+    return JSON.parse(raw)?.state !== 'sent'
+  } catch {
+    return true
+  }
+}
+
+export function approvedRepayAlertKey(plId: string, holder: string): string {
+  return `approved-repay-alert:v1:${plId}:${holder}`
+}
+
+/** True when the approved re-pay holder may have sent its pay request. */
+function approvedRepayMaySent(gate: ExecGateHolder): boolean {
+  const r = gate.repay
+  if (!r) return true // malformed: assume it may have sent (fail closed for "never sent" claims)
+  if (r.phase === 'sent') return true
+  return r.phase === 'answered' && r.outcome !== 'refused' && r.outcome !== 'not_sent'
+}
+
+async function confirmApprovedRepay(env: Env, plId: string, rec: FulfillmentRecord, gate: ExecGateHolder, now: number): Promise<void> {
+  const nowIso = new Date(now).toISOString()
+  const raw = await fetchCoinbasePayment(plId)
+  const safe = raw ? pickCoinbaseCallerSafe(raw) : null
+  const maySent = approvedRepayMaySent(gate)
+  if (safe?.settled && maySent) {
+    const from = rec.status
+    rec.status = 'paid'
+    rec.paidAt = rec.paidAt ?? nowIso
+    rec.events.push({
+      kind: 'approved_repay_confirmed',
+      at: nowIso,
+      detail: { from, coinbase_status: safe.status, gate_holder: gate.holder, gate_at: gate.at, phase: gate.repay?.phase ?? null },
+    })
+    const saved = await saveRecordGuarded(env, plId, rec)
+    if (saved.status === 'paid') await reportDelivered(env, plId, saved, now)
+    return
+  }
+  const since = ms(gate.repay?.sentAt ?? gate.at) ?? now
+  const settledByOther = Boolean(safe?.settled) && !maySent
+  if (!settledByOther && now - since <= APPROVED_REPAY_CONFIRM_ALERT_MS) return
+  // One alert per holder, recoverable: the DO key goes pending → sent. A
+  // pending claim older than APPROVED_REPAY_ALERT_RETRY_MS (crash between
+  // claim and send) is re-claimed, so a lost alert is retried, never dropped.
+  const alertKey = approvedRepayAlertKey(plId, gate.holder)
+  if (!(await claimApprovedRepayAlert(env, alertKey, now))) return
+  const delivered = await sendSweepAlert(env, { plId, rec }, [
+    settledByOther
+      ? '[MPP Router] ⚠️ Approved re-pay never sent, but Coinbase shows the invoice settled'
+      : '[MPP Router] 🚨 Approved re-pay not confirmed after 30 min: invoice still NOT delivered',
+    header(rec, plId),
+    `Re-pay holder phase: ${gate.repay?.phase ?? 'unknown'}${gate.repay?.outcome ? ` / ${gate.repay.outcome}` : ''}; record ${rec.status}; Coinbase: ${safe?.status ?? 'unreadable'}`,
+    'Never retried automatically. The gate stays with the re-pay holder; a human decides (runbook: invoice-fulfillment techdoc section 9).',
+  ])
+  // Not delivered (channel failed, timed out or is not configured): the claim
+  // stays `pending` and is retried after APPROVED_REPAY_ALERT_RETRY_MS.
+  if (!delivered) return
+  await casUpdate<null>(env, alertKey, () => ({ op: 'set', value: JSON.stringify({ state: 'sent', at: new Date(now).toISOString() }), result: null })).catch(() => undefined)
+  rec.events.push({
+    kind: 'approved_repay_unresolved',
+    at: nowIso,
+    detail: { gate_holder: gate.holder, gate_at: gate.at, phase: gate.repay?.phase ?? null, outcome: gate.repay?.outcome ?? null, coinbase_status: safe?.status ?? null },
+  })
+  await saveRecordGuarded(env, plId, rec).catch(() => undefined)
+}
+
+export const APPROVED_REPAY_ALERT_RETRY_MS = 10 * MIN
+
+// Claims the alert for this run: absent, or pending for longer than the retry
+// window. A `sent` value (or any DO failure) → no alert this run.
+async function claimApprovedRepayAlert(env: Env, key: string, now: number): Promise<boolean> {
+  try {
+    return await casUpdate<boolean>(env, key, (cur) => {
+      if (cur) {
+        let v: any = null
+        try {
+          v = JSON.parse(cur)
+        } catch {
+          v = null
+        }
+        const pendingAt = v && v.state === 'pending' ? ms(v.at) : null
+        if (!(pendingAt !== null && now - pendingAt > APPROVED_REPAY_ALERT_RETRY_MS)) return { op: 'noop', result: false }
+      }
+      return { op: 'set', value: JSON.stringify({ state: 'pending', at: new Date(now).toISOString() }), result: true }
+    })
+  } catch {
+    return false
+  }
 }
 
 async function checkStuck(env: Env, plId: string, rec: FulfillmentRecord, now: number): Promise<void> {
@@ -503,7 +641,10 @@ export async function sweepCoinbaseFulfillments(
   try {
     // Collect candidates first so money-state work (confirm, deliver) is never
     // starved by payin-side watch records.
-    const candidates: Array<{ plId: string; rec: FulfillmentRecord; action: Action }> = []
+    const candidates: Array<{ plId: string; rec: FulfillmentRecord; action: Action; gate?: ExecGateHolder }> = []
+    // Parked records needing a DO gate read (1b). Collected without any DO
+    // read; at most SWEEP_MAX_PARKED_GATE_READS are read per tick, rotating.
+    const parked: Array<{ plId: string; rec: FulfillmentRecord }> = []
     let cursor: string | undefined
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const res = await env.MPP_STORE.list({ prefix: KV_PREFIX, cursor })
@@ -516,22 +657,61 @@ export async function sweepCoinbaseFulfillments(
         if (!rec) continue
         const action = classify(env, rec, now)
         if (action) candidates.push({ plId, rec, action })
+        else if (rec.status === 'manual_review' || rec.status === 'failed_pay_invoice') parked.push({ plId, rec })
       }
       if (res.list_complete) break
       cursor = (res as { cursor?: string }).cursor
       if (!cursor) break
     }
-    const rank: Record<Action, number> = { confirm: 0, deliver: 1, stuck: 2 }
+    // 1b: keyed on the DO gate holder. Bounded DO reads per tick. A persistent
+    // DO cursor (last plId read) advances through the sorted parked list and
+    // wraps, independent of the cron period, so every parked record is read
+    // within ceil(n / cap) ticks. A failed cursor read starts at the head; a
+    // failed cursor write repeats the window once. A failed or skipped read
+    // only defers to a later tick (the scan-set invariant above is about
+    // membership, not one tick).
+    if (parked.length > 0) {
+      parked.sort((x, y) => (x.plId < y.plId ? -1 : x.plId > y.plId ? 1 : 0))
+      const n = parked.length
+      const reads = Math.min(n, SWEEP_MAX_PARKED_GATE_READS)
+      let start = 0
+      if (n > reads) {
+        const last = await casRead(env, PARKED_CURSOR_KEY).then((r) => r.value, () => null)
+        if (last) {
+          const next = parked.findIndex((p) => p.plId > last)
+          start = next === -1 ? 0 : next
+        }
+        const end = parked[(start + reads - 1) % n].plId
+        await casUpdate<null>(env, PARKED_CURSOR_KEY, () => ({ op: 'set', value: end, result: null })).catch(() => undefined)
+      }
+      for (let i = 0; i < reads; i++) {
+        const { plId, rec } = parked[(start + i) % n]
+        const gate = await readCoinbaseExecGate(env, plId).catch(() => null)
+        if (gate && isApprovedRepayHolder(gate.holder) && (await approvedRepayStaysInScanSet(env, plId, gate, now))) {
+          candidates.push({ plId, rec, action: 'repay_confirm', gate })
+        }
+      }
+    }
+    // Approved re-pay confirmations (at most SWEEP_MAX_PARKED_GATE_READS) get
+    // reserved slots inside SWEEP_MAX_RECORDS, after the ordinary candidates,
+    // so 20+ ordinary candidates can never starve them. With none, the
+    // ordinary selection and order are exactly as before.
+    const repayCandidates = candidates.filter((c) => c.action === 'repay_confirm')
+    const ordinary = candidates.filter((c) => c.action !== 'repay_confirm')
+    const rank: Record<Action, number> = { confirm: 0, repay_confirm: 0, deliver: 1, stuck: 2 }
     // Within one action, never-pending records first, then the longest-waiting
     // pending ones, so a burst of pending delivered reports rotates fairly.
     const pendingOrder = (r: FulfillmentRecord) => ms(r.deliveredPendingAt ?? null) ?? -1
-    candidates.sort(
+    ordinary.sort(
       (x, y) => rank[x.action] - rank[y.action] || pendingOrder(x.rec) - pendingOrder(y.rec),
     )
-    for (const { plId, rec, action } of candidates.slice(0, SWEEP_MAX_RECORDS)) {
+    const reserved = repayCandidates.slice(0, SWEEP_MAX_PARKED_GATE_READS)
+    const toRun = [...ordinary.slice(0, SWEEP_MAX_RECORDS - reserved.length), ...reserved]
+    for (const { plId, rec, action, gate } of toRun) {
       acted++
       try {
         if (action === 'confirm') await confirmFromCoinbase(env, plId, rec, now)
+        else if (action === 'repay_confirm') await confirmApprovedRepay(env, plId, rec, gate as ExecGateHolder, now)
         else if (action === 'stuck') await checkStuck(env, plId, rec, now)
         else await deliverIfSettled(env, plId, rec, now)
       } catch (err) {

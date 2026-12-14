@@ -27,7 +27,8 @@
 
 import type { Env } from '../index'
 import { casRead, casUpdate } from './stripe-atomic'
-import { coinbaseExplicitlyUnsettled, readCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exec-gate'
+import { coinbaseExplicitlyUnsettled, readCoinbaseExecGate, releaseCoinbaseExecGate, releaseExactCoinbaseExecGate } from './coinbase-exec-gate'
+import { isApprovedRepayHolder } from './coinbase-approved-repay'
 import { casRead as couponCasRead, couponKey, parseRecord as parseCouponRecord } from './coupon'
 import { fetchCoinbasePayment, isCoinbasePaymentId, loadRecord, saveRecordGuarded } from './webhook'
 import { handOverCryptoClaim, readInvoiceClaim, type HandOverResult } from './invoice-claim'
@@ -131,6 +132,28 @@ export async function handleCoinbaseExecGateClear(request: Request, env: Env): P
         couponStatus: coupon?.status ?? null,
       })
     }
+  } else if (isApprovedRepayHolder(expectedHolder)) {
+    // Approved re-pay holder (coinbase-approved-repay.ts). Its record stays
+    // manual_review / failed_pay_invoice WHILE its request is in flight, so the
+    // record status proves nothing here. Like an admin-pay holder: clearable
+    // at once only when its own phase (stored in the gate value, DO) proves
+    // nothing was signed (preparing: it must CAS to `sent` first and this
+    // clear makes that fail; answered refused / not_sent). A request that was
+    // sent (sent, or answered with anything else) waits until it is older
+    // than ADMIN_PAY_UNKNOWN_CLEAR_AFTER_MS, so no request taken under it can
+    // still be running. The release below compares holder id AND `at`.
+    const r = holder.repay
+    const definite = !!r && (r.phase === 'preparing' || (r.phase === 'answered' && (r.outcome === 'refused' || r.outcome === 'not_sent')))
+    const since = Date.parse(r?.sentAt ?? holder.at)
+    const oldEnough = Number.isFinite(since) && Date.now() - since >= ADMIN_PAY_UNKNOWN_CLEAR_AFTER_MS
+    if (!definite && !oldEnough) {
+      return json(409, {
+        error: 'approved re-pay attempt may still be in flight (sent or unknown, younger than 1 h); refusing to clear',
+        plId,
+        repayPhase: r?.phase ?? null,
+        repayOutcome: r?.outcome ?? null,
+      })
+    }
   } else if (ADMIN_PAY_HOLDER_RE.test(expectedHolder)) {
     // Manual /admin/pay-invoice holder: its own attempt record must exist for
     // this holder and be a definite failure, or an unknown outcome old enough.
@@ -213,7 +236,12 @@ export async function handleCoinbaseExecGateClear(request: Request, env: Env): P
   })
 
   // (d) Single CAS: clears only if the stored holder still equals expectedHolder.
-  const cleared = await releaseCoinbaseExecGate(env, plId, expectedHolder)
+  // Approved re-pay holders also compare the acquisition time read above, so
+  // a newer value under the same holder (phase change) is never cleared on
+  // the strength of checks made against the older one.
+  const cleared = isApprovedRepayHolder(expectedHolder)
+    ? await releaseExactCoinbaseExecGate(env, plId, holder)
+    : await releaseCoinbaseExecGate(env, plId, expectedHolder)
   if (!cleared) return json(409, { error: 'gate holder changed during the request; gate not released', plId })
 
   const rec = await loadRecord(env, plId)

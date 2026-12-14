@@ -256,12 +256,84 @@ Changes (code: `src/routes/webhook.ts`, `coinbase-exec-gate.ts`,
 3. Pay deliberately, through exactly one route:
    - coupon: release the coupon via `/admin/coupon/resolve` and redeem again (the
      new attempt takes the gate again, so a concurrent second re-pay is refused);
-   - webhook record in `manual_review` / `failed_pay_invoice`: these statuses are
-     terminal, so a replayed payout webhook will NOT pay. Pay with the agentapi
-     `pay-invoice` admin call directly (same call the router makes). The terminal
-     KV status keeps the router from paying in parallel.
+   - webhook record in `manual_review` / `failed_pay_invoice`: use the approved
+     re-pay entry point below. Do NOT clear the gate first (it needs the held
+     gate) and do NOT call agentapi `pay-invoice` directly.
 4. Note the outcome (tx / Coinbase status) in the ops channel.
 
 Note: `/admin/pay-invoice` (router) and a direct agentapi `pay-invoice` call do NOT
 take the execution gate. Never use them on a link whose gate is held by an
 in-flight or unresolved attempt; clear the gate through the endpoint above first.
+
+### Approved re-pay of a stuck webhook record (2026-12-14)
+
+**Forbidden from now on:** the 2026-12-13 recovery (clear the gate, then call
+agentapi `pay-invoice` directly with the founder's admin secret). A direct
+signer call goes around the execution gate, picks no order, and cannot be
+confirmed by the sweep. Once `/admin/coinbase-approved-repay` is enabled it is
+the only re-pay path for a webhook record in `manual_review` /
+`failed_pay_invoice` up to 210 USD. Above 210 USD, or for coupon / admin-pay
+holders, the founder decides case by case.
+
+Code: `src/routes/coinbase-approved-repay.ts`. Off (404) unless
+`APPROVED_REPAY_ENABLED="true"` and the secret `APPROVED_REPAY_SECRET` is set
+(at least 32 characters, different from every other admin secret). That secret
+is accepted by this endpoint only.
+
+1. The founder approves this one order (DECISIONS row or message).
+2. Preview read-only (writes nothing, sends nothing):
+   `-d '{"plId":"…","rozoPaymentId":"…","dryRun":true}'` returns the current
+   gate `holder`, `holderAt`, `holderOutcome` (`definite` / `unknown`),
+   `needsFounderAdminSecret` (true for an unknown outcome; the dry run itself
+   never needs it), `expectedAmountAtomic` and `gateClears` (count and times of earlier manual
+   gate clears of this bill). Show these to the founder with the approval
+   request, then call with the same values:
+
+   ```bash
+   curl -sS -X POST https://apiserver.mpprouter.dev/admin/coinbase-approved-repay \
+     -H "x-approved-repay-secret: $APPROVED_REPAY_SECRET" -H 'content-type: application/json' \
+     -d '{"plId":"paymentSession_…","rozoPaymentId":"<order id>","expectedHolder":"<holder>","expectedHolderAt":"<at>","expectedAmountAtomic":"10610000","approval":{"by":"founder","ref":"<where he approved>"}}'
+   ```
+
+   It pays directly only when the current holder (id AND `at`) has a definite
+   recorded answer proving nothing was signed: a 4xx refusal, or an
+   allowlisted `signed:false` answer (503 `ORDER_UNREADABLE` /
+   `ALPHA_ORDER_UNREADABLE`, 502 `COINBASE_PAYMENT_UNREADABLE`, 409
+   `ORDER_NOT_PAID_OUT` / `ALPHA_ORDER_NOT_PAID_OUT`), recorded with `gate_holder` and `gate_at`.
+   Records written before 2026-12-14 have no such binding and count as an
+   unknown outcome.
+3. Unknown outcome (no answer, 5xx, timeout, swept from `paying` /
+   `pay_invoice_unknown` to `manual_review`): refused unless ALL of these
+   hold: the founder explicitly accepts the unknown-outcome risk for this
+   order, the holder is older than 1 hour, and the same request also carries
+   the founder's own admin secret (`-H "x-admin-secret: $PAYINVOICE_ADMIN_SECRET"`,
+   the same header and constant-time check as `/admin/coinbase-exec-gate/clear`;
+   founder 2026-12-14). Add
+   `"acceptUnknownOutcome":{"by":"founder","ref":"…","plId":"…","rozoPaymentId":"…","holder":"<holder>","holderAt":"<at>"}`.
+   The scoped `x-approved-repay-secret` alone never passes an unknown outcome
+   (403, nothing written, nothing sent, no daily cap used). If
+   `PAYINVOICE_ADMIN_SECRET` is unset or empty this branch is impossible. On
+   every other path the `x-admin-secret` header is ignored. The risk is the
+   same as the old manual clear plus direct call, and it is the founder's own
+   credential that takes it.
+4. The endpoint checks again, immediately before the signer call: record still
+   parked, crypto claim of this link, checkout not paused, Coinbase explicitly
+   unsettled (v3 `PAYMENT_SESSION_STATUS_CREATED`, v1 `usageCount < maxUsage`)
+   with the recorded amount and at least 10 minutes left, intents order
+   `payment_payout_completed` to the funder the router recorded (and would
+   pick now), re-read after the handover too. Before any write it also reads
+   the funder's Base USDC balance and refuses (`FUNDER_BALANCE_LOW` /
+   `FUNDER_BALANCE_UNREADABLE`) when it cannot cover the bill. A recorded
+   answer carrying `signed: true` or `signed_collector` always counts as an
+   unknown outcome. Caps (proposed, pending the founder): 210 USD per bill, 3 re-pays and 420 USD per UTC day, plus
+   the shared coinbase daily ledger.
+5. It hands the gate over in one CAS (holder id + `at`) to
+   `approved-repay:<uuid>`, then pays with the normal settle call
+   (`expected_funder` + `rozo_payment_id`). The gate is never emptied. The
+   answer is `paid`, `capture_pending`, `refused` or `unknown`; it is never
+   resent. A capture that lands later is confirmed by the sweep (record goes
+   to `paid` and delivery is reported); no confirmation after 30 minutes sends
+   one alert and the record stays parked for a human.
+6. Clearing an `approved-repay:` holder through `/admin/coinbase-exec-gate/clear`
+   is allowed at once only when it never sent or was refused; after a send it
+   waits 1 hour, like an admin-pay holder.

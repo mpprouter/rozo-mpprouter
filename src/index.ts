@@ -68,6 +68,7 @@ import { handleAdminSeedStore } from './routes/admin-seed-store'
 import { resolveOpenX402Settlements } from './services/x402-settlement'
 import { handleStripeFulfillmentResolve, handleStripeFulfillmentRetry } from './routes/stripe-fulfillment-admin'
 import { handleCoinbaseExecGateClear } from './routes/coinbase-exec-gate-admin'
+import { handleApprovedRepay } from './routes/coinbase-approved-repay'
 import { handleCheckoutControl } from './routes/checkout-control-admin'
 import { handleCreateInvoice } from './routes/create-invoice'
 import { scheduleCreateFailureAlert, type CreateFailureNote } from './routes/create-failure-alert'
@@ -378,6 +379,14 @@ export interface Env extends GiftEnv {
   // still works and fails closed).
   // Set via: wrangler secret put CHECKOUT_CONTROL_SECRET
   CHECKOUT_CONTROL_SECRET?: string
+  // /admin/coinbase-approved-repay (routes/coinbase-approved-repay.ts): pays
+  // ONE founder-approved stuck Coinbase invoice through the execution gate.
+  // Its own credential: accepted by that endpoint only, grants nothing else,
+  // and the endpoint stays off (404) unless APPROVED_REPAY_ENABLED="true" and
+  // this secret is set (>= 32 chars, different from every other admin secret).
+  // Set via: wrangler secret put APPROVED_REPAY_SECRET (founder's decision)
+  APPROVED_REPAY_SECRET?: string
+  APPROVED_REPAY_ENABLED?: string
 
   // Coupon issuance secret (routes/coupon.ts). Deliberately separate from
   // PAYINVOICE_ADMIN_SECRET: leaking the coupon-issuance key must not grant
@@ -1305,6 +1314,14 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
       // nothing. Gated by x-admin-secret. See routes/coinbase-exec-gate-admin.ts.
       if (url.pathname === '/admin/coinbase-exec-gate/clear') {
         return handleCoinbaseExecGateClear(request, env)
+      }
+
+      // Approved re-pay of one stuck Coinbase invoice: atomic gate handover
+      // plus the normal settle pay call, under its own credential
+      // (x-approved-repay-secret). Off (404) by default. See
+      // routes/coinbase-approved-repay.ts.
+      if (url.pathname === '/admin/coinbase-approved-repay') {
+        return handleApprovedRepay(request, env, ctx)
       }
 
       // Checkout emergency stop / resume / backlog replay. Gated by
