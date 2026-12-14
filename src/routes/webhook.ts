@@ -1724,9 +1724,11 @@ export async function settleCoinbaseEvent(
     isSignerOrderUnreadable(payResult.status, payResult.body)
   )) {
     // Tiers on: the signer read the order before signing anything and found
-    // it not paid out yet (409, signed:false), or its order read itself failed
-    // before any funder was selected (503 ORDER_UNREADABLE, signed:false; any
-    // other 503 stays pay_invoice_unknown below). Not a decision: give back the
+    // it not paid out yet (409, signed:false), or one of its pre-signature reads
+    // failed before any funder was selected (isSignerOrderUnreadable: 503
+    // ORDER_UNREADABLE / ALPHA_ORDER_UNREADABLE or 502
+    // COINBASE_PAYMENT_UNREADABLE, signed:false; any other 5xx stays
+    // pay_invoice_unknown below). Not a decision: give back the
     // reservation and the exec gate (nothing was signed, so this is the
     // definite pre-send case where release is allowed), step the record back
     // to its pre-pay status and wait for the payout, exactly like 7f. The next

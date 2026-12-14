@@ -752,23 +752,43 @@ describe('shared blocklist refactor', () => {
   })
 })
 
-describe('isSignerOrderUnreadable (exact allowlist)', () => {
-  it('accepts only 503 + signed:false + ORDER_UNREADABLE', async () => {
-    const { isSignerOrderUnreadable, SIGNER_ORDER_UNREADABLE_CODES } = await import('../src/funder-address')
-    expect([...SIGNER_ORDER_UNREADABLE_CODES]).toEqual(['ORDER_UNREADABLE'])
+describe('isSignerOrderUnreadable (exact status + code allowlist)', () => {
+  it('accepts only 503 + signed:false + ORDER_UNREADABLE / ALPHA_ORDER_UNREADABLE, or 502 + signed:false + COINBASE_PAYMENT_UNREADABLE', async () => {
+    const { isSignerOrderUnreadable, SIGNER_ORDER_UNREADABLE_CODES, SIGNER_COINBASE_UNREADABLE_CODES } = await import('../src/funder-address')
+    expect([...SIGNER_ORDER_UNREADABLE_CODES]).toEqual(['ORDER_UNREADABLE', 'ALPHA_ORDER_UNREADABLE'])
+    expect([...SIGNER_COINBASE_UNREADABLE_CODES]).toEqual(['COINBASE_PAYMENT_UNREADABLE'])
     const ok = { error: 'intents order read failed', code: 'ORDER_UNREADABLE', signed: false }
+    const alpha = { ...ok, code: 'ALPHA_ORDER_UNREADABLE' }
+    const cb = { error: 'failed to fetch Coinbase payment: x', code: 'COINBASE_PAYMENT_UNREADABLE', signed: false }
     expect(isSignerOrderUnreadable(503, ok)).toBe(true)
-    expect(isSignerOrderUnreadable(500, ok)).toBe(false)
-    expect(isSignerOrderUnreadable(502, ok)).toBe(false)
-    expect(isSignerOrderUnreadable(409, ok)).toBe(false)
-    expect(isSignerOrderUnreadable(503, { ...ok, signed: true })).toBe(false)
-    expect(isSignerOrderUnreadable(503, { ...ok, signed: 'false' })).toBe(false)
-    expect(isSignerOrderUnreadable(503, { ...ok, signed: undefined })).toBe(false)
-    expect(isSignerOrderUnreadable(503, { ...ok, code: 'ALPHA_ORDER_UNREADABLE' })).toBe(false)
-    expect(isSignerOrderUnreadable(503, { ...ok, code: undefined })).toBe(false)
-    expect(isSignerOrderUnreadable(503, { signed: false })).toBe(false)
-    expect(isSignerOrderUnreadable(503, { raw: 'Service Unavailable' })).toBe(false)
-    expect(isSignerOrderUnreadable(503, null)).toBe(false)
-    expect(isSignerOrderUnreadable(503, 'ORDER_UNREADABLE')).toBe(false)
+    expect(isSignerOrderUnreadable(503, alpha)).toBe(true)
+    expect(isSignerOrderUnreadable(502, cb)).toBe(true)
+    // Each code only with its own status.
+    for (const s of [200, 400, 409, 500, 501, 502, 504]) {
+      expect(isSignerOrderUnreadable(s, ok)).toBe(false)
+      expect(isSignerOrderUnreadable(s, alpha)).toBe(false)
+    }
+    for (const s of [200, 400, 409, 500, 501, 503, 504]) expect(isSignerOrderUnreadable(s, cb)).toBe(false)
+    for (const [s, body] of [[503, ok], [503, alpha], [502, cb]] as const) {
+      expect(isSignerOrderUnreadable(s, { ...body, signed: true })).toBe(false)
+      expect(isSignerOrderUnreadable(s, { ...body, signed: 'false' })).toBe(false)
+      expect(isSignerOrderUnreadable(s, { ...body, signed: undefined })).toBe(false)
+      expect(isSignerOrderUnreadable(s, { ...body, signed: null })).toBe(false)
+      expect(isSignerOrderUnreadable(s, { ...body, signed: 0 })).toBe(false)
+      expect(isSignerOrderUnreadable(s, { ...body, code: undefined })).toBe(false)
+      expect(isSignerOrderUnreadable(s, { ...body, code: body.code.toLowerCase() })).toBe(false)
+      expect(isSignerOrderUnreadable(s, { signed: false })).toBe(false)
+      expect(isSignerOrderUnreadable(s, { raw: 'Service Unavailable' })).toBe(false)
+      expect(isSignerOrderUnreadable(s, null)).toBe(false)
+      expect(isSignerOrderUnreadable(s, body.code)).toBe(false)
+    }
+    // signed:false alone is never enough: every other signer signed:false code stays out.
+    for (const code of [
+      'ORDER_NOT_PAID_OUT', 'ALPHA_ORDER_NOT_PAID_OUT', 'BAD_RESPONSE', 'SIGNATURE_UNRECOVERABLE', 'KMS_SIGN_FAILED',
+      'TIER_GUARD_VALIDITY', 'TIER_GUARD_AMOUNT', 'TIER_GUARD_STORE', 'FUNDER_TIER_STORE_NOT_CONFIGURED',
+      'FUNDER_TIER_UNKNOWN', 'funder_tier_refused', 'funder_tier_mismatch', 'stripe_fulfillment_disabled',
+    ]) {
+      for (const s of [409, 422, 500, 502, 503]) expect(isSignerOrderUnreadable(s, { code, signed: false }), `${s} ${code}`).toBe(false)
+    }
   })
 })
