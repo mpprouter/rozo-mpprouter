@@ -32,6 +32,31 @@ export interface ExecGateHolder {
   // 2026-10-26 and on coupon gates). The sweep only adopts a lost settlement
   // for the order that held the gate.
   rozoPaymentId?: string
+  // Approved re-pay holders only (coinbase-approved-repay.ts): the phase of
+  // that one attempt, kept IN the gate value so every phase change is a CAS on
+  // the same key as the handover (see ApprovedRepayState).
+  repay?: ApprovedRepayState
+}
+
+/**
+ * Phase of an approved re-pay attempt, stored on its own gate value.
+ *   preparing: the gate was handed over; NOTHING has been sent. The holder
+ *              must CAS preparing → sent before it may send, so once another
+ *              writer replaces this gate value the old holder can never send.
+ *   sent:      the pay-invoice request may be on the wire (outcome unknown
+ *              until `answered` is written).
+ *   answered:  the request returned; `outcome` is what it answered.
+ */
+export interface ApprovedRepayState {
+  phase: 'preparing' | 'sent' | 'answered'
+  outcome?: 'paid' | 'capture_pending' | 'refused' | 'unknown' | 'not_sent'
+  httpStatus?: number
+  code?: string | null
+  sentAt?: string
+  answeredAt?: string
+  previous: { holder: string; at: string }
+  approvalRef: string
+  unknownOutcomeAccepted: boolean
 }
 
 export type ExecGateResult = { ok: true; gate: ExecGateHolder } | { ok: false; holder: ExecGateHolder }
@@ -83,6 +108,67 @@ export async function releaseCoinbaseExecGate(env: Env, plId: string, holder: st
     if (!existing || existing.holder !== holder) return { op: 'noop', result: false }
     // An empty value parses as "no gate" (parseGate → null).
     return { op: 'set', value: '', result: true }
+  })
+}
+
+/**
+ * Release the gate only if its stored value is still exactly `expected`
+ * (holder id, acquisition time AND every other field, e.g. an approved
+ * re-pay phase). One CAS. Used by the admin clear for approved re-pay holders,
+ * whose phase can move preparing → sent under the same holder and `at`.
+ */
+export async function releaseExactCoinbaseExecGate(env: Env, plId: string, expected: ExecGateHolder): Promise<boolean> {
+  return casUpdate<boolean>(env, coinbaseExecGateKey(plId), (raw) => {
+    const existing = parseGate(raw)
+    if (!existing || existing.holder !== expected.holder || existing.at !== expected.at) return { op: 'noop', result: false }
+    if (JSON.stringify(existing) !== JSON.stringify(expected)) return { op: 'noop', result: false }
+    return { op: 'set', value: '', result: true }
+  })
+}
+
+export type HandOverGateResult = { ok: true; previous: ExecGateHolder } | { ok: false; current: ExecGateHolder | null }
+
+/**
+ * Atomically replace the gate held by exactly (`expected.holder`,
+ * `expected.at`) with `next`, in ONE CAS. The gate is never empty in between,
+ * so no other path can take it. Holder id alone is not enough: a replayed
+ * webhook event re-takes the gate under the same id with a new `at`.
+ * `check` may refuse based on the stored value (e.g. an approved re-pay holder
+ * that already sent). Used only by the approved re-pay entry point.
+ */
+export async function handOverCoinbaseExecGate(
+  env: Env,
+  plId: string,
+  expected: { holder: string; at: string },
+  next: ExecGateHolder,
+  check: (current: ExecGateHolder) => boolean = () => true,
+): Promise<HandOverGateResult> {
+  return casUpdate<HandOverGateResult>(env, coinbaseExecGateKey(plId), (raw) => {
+    const existing = parseGate(raw)
+    if (!existing || existing.holder !== expected.holder || existing.at !== expected.at || !check(existing)) {
+      return { op: 'noop', result: { ok: false, current: existing } }
+    }
+    return { op: 'set', value: JSON.stringify(next), result: { ok: true, previous: existing } }
+  })
+}
+
+/**
+ * Atomically rewrite the gate held by exactly (`holder`, `at`) via `fn`, only
+ * while `fn` returns a value (null = refuse, nothing written). Never empties
+ * the gate. Used for the approved re-pay phase changes.
+ */
+export async function updateOwnCoinbaseExecGate(
+  env: Env,
+  plId: string,
+  own: { holder: string; at: string },
+  fn: (current: ExecGateHolder) => ExecGateHolder | null,
+): Promise<boolean> {
+  return casUpdate<boolean>(env, coinbaseExecGateKey(plId), (raw) => {
+    const existing = parseGate(raw)
+    if (!existing || existing.holder !== own.holder || existing.at !== own.at) return { op: 'noop', result: false }
+    const next = fn(existing)
+    if (!next || next.holder !== own.holder || next.at !== own.at) return { op: 'noop', result: false }
+    return { op: 'set', value: JSON.stringify(next), result: true }
   })
 }
 

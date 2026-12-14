@@ -1050,7 +1050,11 @@ describe('Coinbase settle: tiered funders', () => {
     expect(rec(kv).payingAt).toBeNull()
     expect(rec(kv).failureReason).toBeNull()
     const ev0 = rec(kv).events.find((e) => e.kind === 'pay_invoice_order_unreadable')
-    expect(ev0?.detail).toEqual({ status: answer.status, code: answer.body.code })
+    // Exactly status + code, plus the acquisition it answered (holder id + at).
+    const { gate_holder, gate_at, ...rest } = (ev0?.detail ?? {}) as any
+    expect(rest).toEqual({ status: answer.status, code: answer.body.code })
+    expect(typeof gate_holder).toBe('string')
+    expect(Number.isFinite(Date.parse(gate_at))).toBe(true)
     expect(rec(kv).events.some((e) => e.kind === 'pay_invoice_unknown')).toBe(false)
     expect(await readCoinbaseExecGate(env, PL)).toBeNull()
     expect(await readDailySpentAtomic(env, new Date(), 'coinbase')).toBe(0n)

@@ -1742,7 +1742,7 @@ export async function settleCoinbaseEvent(
         : 'pay_invoice_not_paid_out_yet',
       at: new Date().toISOString(),
       event_id: eventId,
-      detail: { status: payResult.status, code: payResult.body?.code ?? null },
+      detail: { status: payResult.status, code: payResult.body?.code ?? null, gate_holder: eventId, gate_at: gate.gate.at },
     })
     await stepBackFromPaying(env, plId, rec)
     await releaseCoinbaseExecGate(env, plId, eventId).catch(() => false)
@@ -1756,10 +1756,14 @@ export async function settleCoinbaseEvent(
     rec.failureReason = `agentapi pay-invoice ${payResult.status}${
       isFunderTierMismatch(payResult.status, payResult.body) ? ' funder_tier_mismatch (nothing signed)' : ''
     }`
+    // gate_holder + gate_at bind this answer to THIS acquisition of the exec
+    // gate (a replayed event re-takes it under the same id with a new `at`).
+    // The approved re-pay entry point (coinbase-approved-repay.ts) only treats
+    // an answer as the current holder's when both match.
     rec.events.push({
       kind: 'pay_invoice_failed',
       at: new Date().toISOString(),
-      detail: { status: payResult.status, body: payResult.body },
+      detail: { status: payResult.status, body: payResult.body, gate_holder: eventId, gate_at: gate.gate.at },
     })
     // Ops alert: caller paid but the Coinbase settlement call was refused.
     // sendInvoiceFailureAlert never throws.
@@ -1781,7 +1785,7 @@ export async function settleCoinbaseEvent(
     rec.events.push({
       kind: 'pay_invoice_unknown',
       at: new Date().toISOString(),
-      detail: { status: payResult.status, body: payResult.body },
+      detail: { status: payResult.status, body: payResult.body, gate_holder: eventId, gate_at: gate.gate.at },
     })
     await sendInvoiceFailureAlert(env, {
       rozoPaymentId: alertRozoId, xmr: xmrIds,

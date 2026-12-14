@@ -380,6 +380,12 @@ describe('pay-invoice outcome split: refused (failed_pay_invoice) vs unknown (pa
       const rec = readRec(kv)
       expect(rec.status).toBe('failed_pay_invoice')
       expect(rec.events.some((e) => e.kind === 'pay_invoice_failed')).toBe(true)
+      // The answer is bound to this acquisition of the gate (holder id + at),
+      // the evidence the approved re-pay entry point requires.
+      const gateNow = await readCoinbaseExecGate(env, PL)
+      const failed = rec.events.find((e) => e.kind === 'pay_invoice_failed')!.detail as any
+      expect(failed.gate_holder).toBe(gateNow!.holder)
+      expect(failed.gate_at).toBe(gateNow!.at)
       expect(calls.dingtalk).toHaveLength(1)
       expect(calls.dingtalk[0]).toContain('FAILED')
       expect(await readCoinbaseExecGate(env, PL)).not.toBeNull()
@@ -405,6 +411,10 @@ describe('pay-invoice outcome split: refused (failed_pay_invoice) vs unknown (pa
       expect(rec.status).toBe('pay_invoice_unknown')
       expect(rec.failureReason).toContain('outcome unknown')
       expect(rec.events.some((e) => e.kind === 'pay_invoice_unknown')).toBe(true)
+      const unknownDetail = rec.events.find((e) => e.kind === 'pay_invoice_unknown')!.detail as any
+      const heldGate = await readCoinbaseExecGate(env, PL)
+      expect(unknownDetail.gate_holder).toBe(heldGate!.holder)
+      expect(unknownDetail.gate_at).toBe(heldGate!.at)
       expect(calls.pay).toBe(1)
       expect(calls.dingtalk).toHaveLength(1)
       expect(calls.dingtalk[0]).toContain('UNKNOWN')
