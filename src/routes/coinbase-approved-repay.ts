@@ -23,8 +23,12 @@
 //     `answered` with outcome refused / not_sent. Anything else (no answer,
 //     5xx, timeout, sweep timeout to manual_review, a record written before
 //     the gate fields existed) is an UNKNOWN outcome: refused unless the
-//     request carries the founder's per-order acceptance of that risk AND the
-//     holder is older than APPROVED_REPAY_UNKNOWN_MIN_AGE_MS.
+//     request carries the founder's per-order acceptance of that risk, the
+//     holder is older than APPROVED_REPAY_UNKNOWN_MIN_AGE_MS, AND the request
+//     also carries the founder's own admin secret (header x-admin-secret,
+//     PAYINVOICE_ADMIN_SECRET, same check as /admin/coinbase-exec-gate/clear).
+//     The scoped re-pay secret alone can never pass an unknown outcome
+//     (founder 2026-12-14). Unset admin secret → that branch is impossible.
 //   - The attempt phase lives in the gate value itself. The holder must CAS
 //     preparing → sent before it sends, so a holder that was replaced can
 //     never send afterwards.
@@ -284,6 +288,10 @@ export interface RepayRequest {
   expectedAmountAtomic: bigint
   approval: { by: string; ref: string }
   acceptUnknown: { by: string; ref: string } | null
+  // Set ONLY by the HTTP handler from the x-admin-secret header (never from
+  // the body): true when it matched PAYINVOICE_ADMIN_SECRET in constant time.
+  // Consulted only on the unknown-outcome branch; ignored everywhere else.
+  founderAdminVerified: boolean
   // Read-only preview: runs every check up to the first Coinbase read with the
   // CURRENT gate holder, writes nothing, sends nothing. Returns the holder,
   // its `at` and the outcome class so the founder's approval can name them.
@@ -298,7 +306,7 @@ export function parseRequest(body: any): RepayRequest | string {
   if (!rozoPaymentId) return 'rozoPaymentId is required (the order the founder approved)'
   if (body.dryRun === true) {
     const amt = typeof body.expectedAmountAtomic === 'string' && ATOMIC_RE.test(body.expectedAmountAtomic) ? BigInt(body.expectedAmountAtomic) : 0n
-    return { plId, rozoPaymentId, expectedHolder: '', expectedHolderAt: '', expectedAmountAtomic: amt, approval: { by: '', ref: '' }, acceptUnknown: null, dryRun: true }
+    return { plId, rozoPaymentId, expectedHolder: '', expectedHolderAt: '', expectedAmountAtomic: amt, approval: { by: '', ref: '' }, acceptUnknown: null, founderAdminVerified: false, dryRun: true }
   }
   const expectedHolder = str(body.expectedHolder, 1, 200)
   const expectedHolderAt = str(body.expectedHolderAt, 10, 40)
@@ -328,6 +336,7 @@ export function parseRequest(body: any): RepayRequest | string {
     expectedAmountAtomic: BigInt(amt),
     approval: { by: approval.by, ref: approval.ref },
     acceptUnknown,
+    founderAdminVerified: false,
     dryRun: false,
   }
 }
@@ -348,6 +357,10 @@ export async function handleApprovedRepay(request: Request, env: Env, ctx?: Exec
   }
   const req = parseRequest(body)
   if (typeof req === 'string') return json(400, { error: req })
+  // Pure request-level check, decided before any state is read or written.
+  // Only the unknown-outcome branch consults it; on every other path a
+  // missing or wrong header changes nothing (no extra oracle).
+  req.founderAdminVerified = founderAdminSecretValid(request, env)
   // waitUntil keeps the work alive only for a short grace period (about 30 s)
   // after the client disconnects; it is not a guarantee. If the invocation is
   // cancelled after the `sent` CAS, the gate stays `sent`: an unknown outcome,
@@ -358,6 +371,18 @@ export async function handleApprovedRepay(request: Request, env: Env, ctx?: Exec
   ctx?.waitUntil(work.catch(() => undefined))
   const r = await work
   return json(r.status, r.body)
+}
+
+/**
+ * The founder's own admin credential, checked exactly like the other admin
+ * routes (x-admin-secret vs PAYINVOICE_ADMIN_SECRET, trimmed, constant time).
+ * Unset or empty env → always false (fail closed, never "skip the check").
+ */
+export function founderAdminSecretValid(request: Request, env: Env): boolean {
+  const configured = env.PAYINVOICE_ADMIN_SECRET
+  if (typeof configured !== 'string' || configured.length === 0) return false
+  const given = request.headers.get('x-admin-secret')?.trim()
+  return !!given && timingSafeEqualStr(given, configured)
 }
 
 type Result = { status: number; body: Record<string, unknown> }
@@ -406,6 +431,12 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
   const holderSince = Date.parse(gate.repay?.sentAt ?? gate.at)
   if (outcome === 'unknown' && !req.dryRun) {
     if (!req.acceptUnknown) return refuse(409, 'the current holder has no definite answer (unknown outcome); needs acceptUnknownOutcome from the founder for this order')
+    // The scoped secret alone never passes an unknown outcome: the founder's
+    // own admin secret must be on this same request. Checked here, before any
+    // write (ledger, gate, KV), from a value computed once from the request.
+    if (req.founderAdminVerified !== true) {
+      return refuse(403, 'unknown outcome also needs the founder admin secret (x-admin-secret) on this request')
+    }
     if (!Number.isFinite(holderSince) || nowFn() - holderSince < APPROVED_REPAY_UNKNOWN_MIN_AGE_MS) {
       return refuse(409, 'unknown-outcome holder is younger than 1 hour')
     }
@@ -469,6 +500,7 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
         holderOutcome: outcome,
         holderOlderThan1h: Number.isFinite(holderSince) && nowFn() - holderSince >= APPROVED_REPAY_UNKNOWN_MIN_AGE_MS,
         needsUnknownOutcomeAcceptance: outcome === 'unknown',
+        needsFounderAdminSecret: outcome === 'unknown',
         expectedAmountAtomic: amount.toString(),
         coinbaseStatus: pre.status,
         gateClears,
@@ -538,6 +570,7 @@ export async function runApprovedRepay(env: Env, req: RepayRequest, nowFn: () =>
     approved_by: req.approval.by,
     approval_ref: req.approval.ref,
     unknown_outcome_accepted: req.acceptUnknown ? { by: req.acceptUnknown.by, ref: req.acceptUnknown.ref } : null,
+    founder_admin_secret_used: outcome === 'unknown',
   }))
 
   // 9. Re-checks immediately before the signer call.

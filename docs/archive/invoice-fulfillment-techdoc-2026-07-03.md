@@ -284,7 +284,8 @@ is accepted by this endpoint only.
 2. Preview read-only (writes nothing, sends nothing):
    `-d '{"plId":"…","rozoPaymentId":"…","dryRun":true}'` returns the current
    gate `holder`, `holderAt`, `holderOutcome` (`definite` / `unknown`),
-   `expectedAmountAtomic` and `gateClears` (count and times of earlier manual
+   `needsFounderAdminSecret` (true for an unknown outcome; the dry run itself
+   never needs it), `expectedAmountAtomic` and `gateClears` (count and times of earlier manual
    gate clears of this bill). Show these to the founder with the approval
    request, then call with the same values:
 
@@ -296,16 +297,25 @@ is accepted by this endpoint only.
 
    It pays directly only when the current holder (id AND `at`) has a definite
    recorded answer proving nothing was signed: a 4xx refusal, or an
-   allowlisted `signed:false` code (`ORDER_UNREADABLE`, `ORDER_NOT_PAID_OUT`,
-   `ALPHA_ORDER_NOT_PAID_OUT`), recorded with `gate_holder` and `gate_at`.
+   allowlisted `signed:false` answer (503 `ORDER_UNREADABLE` /
+   `ALPHA_ORDER_UNREADABLE`, 502 `COINBASE_PAYMENT_UNREADABLE`, 409
+   `ORDER_NOT_PAID_OUT` / `ALPHA_ORDER_NOT_PAID_OUT`), recorded with `gate_holder` and `gate_at`.
    Records written before 2026-12-14 have no such binding and count as an
    unknown outcome.
 3. Unknown outcome (no answer, 5xx, timeout, swept from `paying` /
-   `pay_invoice_unknown` to `manual_review`): refused unless the founder
-   explicitly accepts the unknown-outcome risk for this order and the holder
-   is older than 1 hour. Add
+   `pay_invoice_unknown` to `manual_review`): refused unless ALL of these
+   hold: the founder explicitly accepts the unknown-outcome risk for this
+   order, the holder is older than 1 hour, and the same request also carries
+   the founder's own admin secret (`-H "x-admin-secret: $PAYINVOICE_ADMIN_SECRET"`,
+   the same header and constant-time check as `/admin/coinbase-exec-gate/clear`;
+   founder 2026-12-14). Add
    `"acceptUnknownOutcome":{"by":"founder","ref":"…","plId":"…","rozoPaymentId":"…","holder":"<holder>","holderAt":"<at>"}`.
-   The risk is the same as the old manual clear plus direct call.
+   The scoped `x-approved-repay-secret` alone never passes an unknown outcome
+   (403, nothing written, nothing sent, no daily cap used). If
+   `PAYINVOICE_ADMIN_SECRET` is unset or empty this branch is impossible. On
+   every other path the `x-admin-secret` header is ignored. The risk is the
+   same as the old manual clear plus direct call, and it is the founder's own
+   credential that takes it.
 4. The endpoint checks again, immediately before the signer call: record still
    parked, crypto claim of this link, checkout not paused, Coinbase explicitly
    unsettled (v3 `PAYMENT_SESSION_STATUS_CREATED`, v1 `usageCount < maxUsage`)

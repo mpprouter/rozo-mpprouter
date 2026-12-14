@@ -631,7 +631,11 @@ describe('Coinbase settle: tiered funders', () => {
     expect((await res.json() as any).deferred).toBe('awaiting_payout')
     expect(seen.payBodies).toEqual([{ payment_id: PL, expected_funder: LEGACY, rozo_payment_id: ROZO_ID, payment_kind: 'tron_ton_alpha' }])
     expect(rec(kv).status).toBe('payin_seen')
-    expect(rec(kv).events.find((e) => e.kind === 'pay_invoice_order_unreadable')?.detail).toEqual({ status: 503, code: 'ALPHA_ORDER_UNREADABLE' })
+    // Exactly status + code, plus the acquisition it answered (holder id + at).
+    const { gate_holder, gate_at, ...alphaRest } = (rec(kv).events.find((e) => e.kind === 'pay_invoice_order_unreadable')?.detail ?? {}) as any
+    expect(alphaRest).toEqual({ status: 503, code: 'ALPHA_ORDER_UNREADABLE' })
+    expect(typeof gate_holder).toBe('string')
+    expect(Number.isFinite(Date.parse(gate_at))).toBe(true)
     expect(await readCoinbaseExecGate(env, PL)).toBeNull()
     expect(JSON.parse((await casRead(env, `celo-retry:v1:${PL}`)).value!).ref).toBe(PL)
   })

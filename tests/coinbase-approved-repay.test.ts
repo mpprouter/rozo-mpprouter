@@ -25,6 +25,15 @@ import { CHECKOUT_CONTROL_KEY } from '../src/routes/checkout-control'
 import type { FulfillmentRecord } from '../src/routes/webhook'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
+import { readDailySpentAtomic } from '../src/routes/stripe-fulfillment'
+import { timingSafeEqualStr } from '../src/utils/timing-safe'
+
+// Wrap the shared constant-time compare so a test can pin that the founder
+// admin check goes through it (behaviour unchanged).
+vi.mock('../src/utils/timing-safe', async (importOriginal) => {
+  const m = await importOriginal<typeof import('../src/utils/timing-safe')>()
+  return { ...m, timingSafeEqualStr: vi.fn(m.timingSafeEqualStr) }
+})
 
 const PL = 'paymentSession_testApprovedRepay1'
 const ROZO_ID = '22222222-3333-4444-5555-666666666666'
@@ -217,10 +226,13 @@ async function seedStuck(
   return g.gate
 }
 
-function repayReq(gate: { holder: string; at: string }, over: Record<string, unknown> = {}, secret = REPAY_SECRET): Request {
+function repayReq(gate: { holder: string; at: string }, over: Record<string, unknown> = {}, secret: string | null = REPAY_SECRET, admin?: string): Request {
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (secret !== null) headers['x-approved-repay-secret'] = secret
+  if (admin !== undefined) headers['x-admin-secret'] = admin
   return new Request('https://router.test/admin/coinbase-approved-repay', {
     method: 'POST',
-    headers: { 'x-approved-repay-secret': secret, 'content-type': 'application/json' },
+    headers,
     body: JSON.stringify({
       plId: PL,
       rozoPaymentId: ROZO_ID,
@@ -413,7 +425,7 @@ describe('approved re-pay: unknown outcome is refused without per-order founder 
     const { calls } = stub()
     const { env, kv } = makeEnv()
     const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 59 })
-    const res = await handleApprovedRepay(repayReq(gate, acceptance(gate)), env)
+    const res = await handleApprovedRepay(repayReq(gate, acceptance(gate), REPAY_SECRET, ADMIN_SECRET), env)
     expect(res.status).toBe(409)
     expect(calls.pay).toHaveLength(0)
   })
@@ -430,7 +442,7 @@ describe('approved re-pay: unknown outcome is refused without per-order founder 
     const { calls } = stub()
     const { env, kv } = makeEnv()
     const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 61 })
-    const res = await handleApprovedRepay(repayReq(gate, acceptance(gate)), env)
+    const res = await handleApprovedRepay(repayReq(gate, acceptance(gate), REPAY_SECRET, ADMIN_SECRET), env)
     expect(res.status).toBe(200)
     expect(calls.pay).toHaveLength(1)
     expect((await readCoinbaseExecGate(env, PL))!.repay!.unknownOutcomeAccepted).toBe(true)
@@ -583,6 +595,180 @@ describe('approved re-pay: UTC midnight between reservation and send', () => {
   })
 })
 
+// ── unknown outcome: the founder admin secret is also required ──────────────
+
+describe('approved re-pay: unknown outcome also needs the founder admin secret (2026-12-14)', () => {
+  async function snapshot(env: Env, kv: ReturnType<typeof makeKv>) {
+    return {
+      kv: JSON.stringify([...kv._store.entries()].sort()),
+      gate: (await casRead(env, coinbaseExecGateKey(PL))).value,
+      own: (await casRead(env, approvedRepayDailyKey(new Date()))).value,
+      coinbase: (await readDailySpentAtomic(env, new Date(), 'coinbase')).toString(),
+    }
+  }
+
+  for (const [name, admin] of [
+    ['no x-admin-secret header', undefined],
+    ['wrong x-admin-secret', 'test-admin-secret-wrong'],
+    ['empty x-admin-secret', ''],
+    ['x-admin-secret carrying the scoped re-pay secret', REPAY_SECRET],
+    ['x-admin-secret differing only in case', ADMIN_SECRET.toUpperCase()],
+  ] as const) {
+    it(`acceptance + holder older than 1 h + ${name}: 403, nothing written, nothing sent, no cap used`, async () => {
+      const { calls } = stub()
+      const { env, kv } = makeEnv()
+      const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+      const before = await snapshot(env, kv)
+      const res = await handleApprovedRepay(repayReq(gate, acceptance(gate), REPAY_SECRET, admin), env)
+      expect(res.status).toBe(403)
+      expect(((await res.json()) as any).error).toMatch(/founder admin secret/)
+      expect(calls.pay).toHaveLength(0)
+      expect(await snapshot(env, kv)).toEqual(before)
+      expect((await readCoinbaseExecGate(env, PL))!.holder).toBe(EVT)
+    })
+  }
+
+  for (const [name, over] of [
+    ['PAYINVOICE_ADMIN_SECRET unset', { PAYINVOICE_ADMIN_SECRET: undefined }],
+    ['PAYINVOICE_ADMIN_SECRET empty', { PAYINVOICE_ADMIN_SECRET: '' }],
+  ] as const) {
+    it(`fail closed: ${name} makes the unknown-outcome branch impossible (even with an empty header)`, async () => {
+      const { calls } = stub()
+      const { env, kv } = makeEnv(over as Record<string, unknown>)
+      const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+      const before = await snapshot(env, kv)
+      for (const admin of [undefined, '', ADMIN_SECRET]) {
+        expect((await handleApprovedRepay(repayReq(gate, acceptance(gate), REPAY_SECRET, admin), env)).status).toBe(403)
+      }
+      expect(calls.pay).toHaveLength(0)
+      expect(await snapshot(env, kv)).toEqual(before)
+    })
+  }
+
+  it('the admin check uses the shared constant-time compare against PAYINVOICE_ADMIN_SECRET', async () => {
+    stub()
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+    const spy = vi.mocked(timingSafeEqualStr)
+    spy.mockClear()
+    await handleApprovedRepay(repayReq(gate, acceptance(gate), REPAY_SECRET, 'test-admin-secret-wrong'), env)
+    expect(spy).toHaveBeenCalledWith('test-admin-secret-wrong', ADMIN_SECRET)
+  })
+
+  it('the admin secret alone (no scoped secret) is 401 on the unknown branch; with the switch off it is 404', async () => {
+    const { calls } = stub()
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+    expect((await handleApprovedRepay(repayReq(gate, acceptance(gate), null, ADMIN_SECRET), env)).status).toBe(401)
+    expect((await handleApprovedRepay(repayReq(gate, acceptance(gate), ADMIN_SECRET, ADMIN_SECRET), env)).status).toBe(401)
+    const off = makeEnv({ APPROVED_REPAY_ENABLED: 'false' })
+    const offGate = await seedStuck(off.env, off.kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+    expect((await handleApprovedRepay(repayReq(offGate, acceptance(offGate), REPAY_SECRET, ADMIN_SECRET), off.env)).status).toBe(404)
+    expect(calls.pay).toHaveLength(0)
+  })
+
+  it('the body can never set the admin flag: parseRequest ignores it and runApprovedRepay refuses', async () => {
+    const { calls } = stub()
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+    const req = parseRequest({ plId: PL, rozoPaymentId: ROZO_ID, expectedHolder: gate.holder, expectedHolderAt: gate.at, expectedAmountAtomic: AMOUNT_ATOMIC, approval: { by: 'founder', ref: 'body flag test ref' }, founderAdminVerified: true, ...acceptance(gate) }) as RepayRequest
+    expect(req.founderAdminVerified).toBe(false)
+    expect((await runApprovedRepay(env, req)).status).toBe(403)
+    // A sent header in the body is not a header either.
+    const res = await handleApprovedRepay(repayReq(gate, { ...acceptance(gate), 'x-admin-secret': ADMIN_SECRET }), env)
+    expect(res.status).toBe(403)
+    expect(calls.pay).toHaveLength(0)
+  })
+
+  it('with both secrets, acceptance and age: pays once and records that the founder admin secret was used', async () => {
+    const { calls } = stub()
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+    const res = await handleApprovedRepay(repayReq(gate, acceptance(gate), REPAY_SECRET, ADMIN_SECRET), env)
+    expect(res.status).toBe(200)
+    expect(calls.pay).toHaveLength(1)
+    const started = readRec(kv).events.find((e) => e.kind === 'approved_repay_started')!
+    expect((started.detail as any).founder_admin_secret_used).toBe(true)
+  })
+
+  it('both secrets but no acceptance, or younger than 1 hour: still refused (admin secret adds, never replaces)', async () => {
+    const { calls } = stub()
+    const { env, kv } = makeEnv()
+    const gate = await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+    const r1 = await handleApprovedRepay(repayReq(gate, {}, REPAY_SECRET, ADMIN_SECRET), env)
+    expect(r1.status).toBe(409)
+    expect(((await r1.json()) as any).error).toMatch(/acceptUnknownOutcome/)
+    const young = makeEnv()
+    const yGate = await seedStuck(young.env, young.kv, { status: 'manual_review', answer: null, gateAgoMin: 30 })
+    expect((await handleApprovedRepay(repayReq(yGate, acceptance(yGate), REPAY_SECRET, ADMIN_SECRET), young.env)).status).toBe(409)
+    expect(calls.pay).toHaveLength(0)
+  })
+
+  it('definite path: no, wrong or right admin header give the same result (header ignored there)', async () => {
+    for (const admin of [undefined, 'test-admin-secret-wrong', ADMIN_SECRET]) {
+      const { calls } = stub()
+      const { env, kv } = makeEnv()
+      const gate = await seedStuck(env, kv)
+      const res = await handleApprovedRepay(repayReq(gate, {}, REPAY_SECRET, admin), env)
+      const body = await res.json() as any
+      expect(res.status).toBe(200)
+      expect(body.outcome).toBe('paid')
+      expect(calls.pay).toHaveLength(1)
+      const started = readRec(kv).events.find((e) => e.kind === 'approved_repay_started')!
+      expect((started.detail as any).founder_admin_secret_used).toBe(false)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('no oracle: on refusals before the unknown branch a wrong admin header changes neither status nor body', async () => {
+    for (const setup of ['holder-mismatch', 'not-parked', 'no-acceptance'] as const) {
+      const bodies: string[] = []
+      for (const admin of [undefined, 'test-admin-secret-wrong', ADMIN_SECRET]) {
+        stub()
+        const { env, kv } = makeEnv()
+        const gate = setup === 'no-acceptance'
+          ? await seedStuck(env, kv, { status: 'manual_review', answer: null, gateAgoMin: 120 })
+          : await seedStuck(env, kv, setup === 'not-parked' ? { rec: { status: 'paying' as FulfillmentRecord['status'] } } : {})
+        const target = setup === 'holder-mismatch' ? { holder: 'evt-someone-else', at: gate.at } : gate
+        const res = await handleApprovedRepay(repayReq(target, {}, REPAY_SECRET, admin), env)
+        // holderAt is the per-test seed time; everything else must be identical.
+        const { holderAt: _at, ...rest } = (await res.json()) as any
+        bodies.push(`${res.status} ${JSON.stringify(rest)}`)
+        vi.unstubAllGlobals()
+      }
+      expect(new Set(bodies).size).toBe(1)
+    }
+  })
+
+  it('dryRun needs no admin secret and reports needsFounderAdminSecret only for an unknown outcome; header does not change the answer', async () => {
+    const dry = (admin?: string) => new Request('https://router.test/admin/coinbase-approved-repay', {
+      method: 'POST',
+      headers: { 'x-approved-repay-secret': REPAY_SECRET, 'content-type': 'application/json', ...(admin !== undefined ? { 'x-admin-secret': admin } : {}) },
+      body: JSON.stringify({ plId: PL, rozoPaymentId: ROZO_ID, dryRun: true }),
+    })
+    for (const [answer, expected] of [[null, true], [undefined, false]] as const) {
+      const seen: string[] = []
+      for (const admin of [undefined, 'test-admin-secret-wrong', ADMIN_SECRET]) {
+        const { calls } = stub()
+        const { env, kv } = makeEnv()
+        await seedStuck(env, kv, answer === null ? { status: 'manual_review', answer: null, gateAgoMin: 120 } : {})
+        const before = await snapshot(env, kv)
+        const res = await handleApprovedRepay(dry(admin), env)
+        const body = await res.json() as any
+        expect(res.status).toBe(200)
+        expect(body.needsFounderAdminSecret).toBe(expected)
+        expect(body.needsUnknownOutcomeAcceptance).toBe(expected)
+        expect(calls.pay).toHaveLength(0)
+        expect(await snapshot(env, kv)).toEqual(before)
+        const { holderAt: _at, ...rest } = body
+        seen.push(JSON.stringify(rest))
+        vi.unstubAllGlobals()
+      }
+      expect(new Set(seen).size).toBe(1)
+    }
+  })
+})
+
 // ── outcomes, never resent ──────────────────────────────────────────────────
 
 describe('approved re-pay: outcomes', () => {
@@ -687,7 +873,7 @@ describe('approved re-pay: atomic handover', () => {
     for (const outcome of ['paid', 'capture_pending'] as const) {
       const g: ExecGateHolder = { holder: 'approved-repay:00000000-0000-0000-0000-000000000003', at: ago(120), rozoPaymentId: ROZO_ID, repay: { phase: 'answered', outcome, sentAt: ago(120), previous: { holder: EVT, at: ago(130) }, approvalRef: 'r', unknownOutcomeAccepted: false } }
       await setGate(env, g)
-      expect((await handleApprovedRepay(repayReq(g, acceptance(g)), env)).status).toBe(409)
+      expect((await handleApprovedRepay(repayReq(g, acceptance(g), REPAY_SECRET, ADMIN_SECRET), env)).status).toBe(409)
     }
     expect(calls.pay).toHaveLength(0)
   })
@@ -699,11 +885,14 @@ describe('approved re-pay: atomic handover', () => {
     const sentHolder: ExecGateHolder = { holder: 'approved-repay:00000000-0000-0000-0000-000000000002', at: ago(40), rozoPaymentId: ROZO_ID, repay: { phase: 'sent', sentAt: ago(40), previous: { holder: EVT, at: ago(45) }, approvalRef: 'r', unknownOutcomeAccepted: false } }
     await setGate(env, sentHolder)
     expect((await handleApprovedRepay(repayReq(sentHolder), env)).status).toBe(409)
-    expect((await handleApprovedRepay(repayReq(sentHolder, acceptance(sentHolder)), env)).status).toBe(409)
+    expect((await handleApprovedRepay(repayReq(sentHolder, acceptance(sentHolder), REPAY_SECRET, ADMIN_SECRET), env)).status).toBe(409)
     expect(calls.pay).toHaveLength(0)
     const old: ExecGateHolder = { ...sentHolder, at: ago(70), repay: { ...sentHolder.repay!, sentAt: ago(61) } }
     await setGate(env, old)
-    expect((await handleApprovedRepay(repayReq(old, acceptance(old)), env)).status).toBe(200)
+    // Acceptance and age without the founder admin secret: still refused.
+    expect((await handleApprovedRepay(repayReq(old, acceptance(old)), env)).status).toBe(403)
+    expect(calls.pay).toHaveLength(0)
+    expect((await handleApprovedRepay(repayReq(old, acceptance(old), REPAY_SECRET, ADMIN_SECRET), env)).status).toBe(200)
     expect(calls.pay).toHaveLength(1)
   })
 })
