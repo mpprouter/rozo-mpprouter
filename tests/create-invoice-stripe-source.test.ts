@@ -160,14 +160,14 @@ function installFetchMock() {
   }) as typeof fetch)
 }
 
-async function createInvoice(body: Record<string, unknown>, feeBps?: string) {
+async function createInvoice(body: Record<string, unknown>, feeBps?: string, extraEnv: Record<string, string> = {}) {
   const res = await handleCreateInvoice(
     new Request('https://mpp.test/create-invoice', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     }),
-    makeEnv(feeBps),
+    { ...makeEnv(feeBps), ...extraEnv } as Env,
   )
   return { status: res.status, json: (await res.json()) as any }
 }
@@ -332,6 +332,17 @@ describe('Stripe create-invoice — source is honored, not swallowed', () => {
     expect(createdIntent.intent).toBe('stellar_payin_contracts')
     expect(createdIntent.source).toMatchObject({ chainId: '1500', tokenSymbol: 'USDC' })
     expect(json.intentMismatch).toBeUndefined()
+  })
+
+  it('rule: a Stripe invoice always stays on the shared Stellar address plus memo, even with the dedicated switch on and requested', async () => {
+    const { status } = await createInvoice(
+      { url: STRIPE_URL, source: { chainId: '1500', tokenSymbol: 'USDC' }, stellarPayinMode: 'dedicated_address' },
+      undefined,
+      { STELLAR_DEDICATED_CREATE_INVOICE: 'on' },
+    )
+    expect(status).toBe(200)
+    expect(createdIntent.source).toMatchObject({ chainId: '1500', tokenSymbol: 'USDC' })
+    expect(createdIntent.source.stellarPayinMode).toBeUndefined()
   })
 
   it('omits intent from the Stripe intents body when not requested', async () => {

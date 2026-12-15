@@ -1,0 +1,198 @@
+/**
+ * create-invoice memo-free Stellar USDC (STELLAR_DEDICATED_CREATE_INVOICE,
+ * default off): the optional top-level `stellarPayinMode: "dedicated_address"`
+ * is forwarded as source.stellarPayinMode only when the switch is "on" and the
+ * source is Stellar USDC without the contract intent; when rozo-intents-api
+ * cannot allocate, the same create is sent once more without it.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { handleCreateInvoice } from '../src/routes/create-invoice'
+import { dedicatedFallbackReason, PRE_ROW_DEDICATED_REFUSALS, wantsStellarDedicated, withoutDedicated } from '../src/routes/stellar-dedicated-create'
+import type { Env } from '../src/index'
+import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
+
+function makeKvStub() {
+  const store = new Map<string, string>()
+  return {
+    get: async (k: string) => store.get(k) ?? null,
+    put: async (k: string, v: string) => void store.set(k, v),
+  }
+}
+
+function makeEnv(extra: Record<string, string> = {}): Env {
+  return {
+    PAYINVOICE_ADMIN_SECRET: 'test-admin-secret',
+    ROZO_INTENTS_API_KEY: 'test-key',
+    ATOMIC_STORE: makeAtomicStoreMock(),
+    MPP_STORE: makeKvStub(),
+    ...extra,
+  } as unknown as Env
+}
+
+let creates: any[] = []
+let createSignals: boolean[] = []
+let createAnswers: Array<() => Response> = []
+
+function installFetchMock() {
+  creates = []
+  createSignals = []
+  createAnswers = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (u.includes('/quote-invoice')) {
+      return new Response(JSON.stringify({ invoice: { amount: '10.5' }, merchant: 'OpenRouter, Inc', linkId: 'paymentSession_ded_test' }), { status: 200 })
+    }
+    if (u.includes('/payments/order/')) {
+      return new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+    }
+    if (u.includes('/payment-api') && init?.method === 'POST') {
+      creates.push(JSON.parse(String(init?.body ?? '{}')))
+      createSignals.push(!!init?.signal)
+      const next = createAnswers.shift()
+      if (next) return next()
+      return new Response(JSON.stringify({ id: 'rozo-pay-1', paymentLink: 'https://pay.rozo.ai/x', expiresAt: '2999-01-01T00:00:00.000Z' }), { status: 200 })
+    }
+    if (u.includes('/payment-api')) return new Response(JSON.stringify({ status: 'payment_unpaid' }), { status: 200 })
+    return new Response('{}', { status: 200 })
+  }) as typeof fetch)
+}
+
+async function create(body: Record<string, unknown>, env: Record<string, string> = {}) {
+  const res = await handleCreateInvoice(
+    new Request('https://mpp.test/create-invoice', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+    makeEnv(env),
+  )
+  return { status: res.status, json: (await res.json()) as any }
+}
+
+const ON = { STELLAR_DEDICATED_CREATE_INVOICE: 'on' }
+const STELLAR_USDC = { chainId: '1500', tokenSymbol: 'USDC' }
+const base = { payment_id: 'paymentSession_ded_test', source: STELLAR_USDC }
+/** rozo-intents-api error shape (shared/cors.ts errorResponse). */
+const upstreamError = (code: string) => JSON.stringify({ error: { code, message: 'x' }, requestId: '00000000-0000-4000-8000-000000000000' })
+const refusal = (code: string, status = 503) => () => new Response(upstreamError(code), { status })
+
+/**
+ * Every refusal on the rozo-intents-api create path for a request that carries
+ * source.stellarPayinMode, in path order (payment-api payment-handler create,
+ * shared/stellar-dedicated-payin.ts). `row` says whether an order row for this
+ * orderId exists when the refusal is sent; `fallback` is what the router does.
+ * Rule: fall back exactly when the refusal is caused by the dedicated request
+ * and no row exists. A row (or a refusal not about the pay-in mode) never
+ * falls back: one order, one pay-in method.
+ */
+const UPSTREAM_REFUSALS: Array<{ step: string; status: number; code: string; row: boolean; dedicated: boolean; fallback: boolean }> = [
+  { step: 'parse source.stellarPayinMode (value other than dedicated_address)', status: 400, code: 'invalidStellarPayinMode', row: false, dedicated: true, fallback: true },
+  { step: 'scenario: native swap, rewards or MP merchant app; non-Stellar, non-USDC, blocked intent, anyAmount', status: 400, code: 'stellarPayinModeUnsupported', row: false, dedicated: true, fallback: true },
+  { step: 'keyed create rate limit (before dedupe)', status: 429, code: 'rateLimited', row: false, dedicated: false, fallback: false },
+  { step: 'dedupe: orderId exists in the other pay-in mode', status: 409, code: 'payinModeConflict', row: true, dedicated: true, fallback: false },
+  { step: 'dedupe: orderId exists (same mode, resumed)', status: 409, code: 'orderIdConflict', row: true, dedicated: false, fallback: false },
+  { step: 'provider is not rozo / routing check / no order expiry', status: 400, code: 'stellarPayinModeUnsupported', row: false, dedicated: true, fallback: true },
+  { step: 'API key not bound to the app (checkDedicatedCredential)', status: 403, code: 'stellarDedicatedAddressNotAllowed', row: false, dedicated: true, fallback: true },
+  { step: 'gate: allocation switch off', status: 503, code: 'stellarDedicatedAddressDisabled', row: false, dedicated: true, fallback: true },
+  { step: 'gate: network mismatch', status: 503, code: 'stellarDedicatedAddressNetworkMismatch', row: false, dedicated: true, fallback: true },
+  { step: 'gate: app policy not allowed', status: 403, code: 'stellarDedicatedAddressNotAllowed', row: false, dedicated: true, fallback: true },
+  { step: 'gate read failed / order deps not configured / allocation error', status: 503, code: 'stellarDedicatedAddressUnavailable', row: false, dedicated: true, fallback: true },
+  { step: 'allocation: address pool empty', status: 503, code: 'stellarDedicatedAddressCapacity', row: false, dedicated: true, fallback: true },
+  { step: 'allocation: bad amount or expiry', status: 400, code: 'stellarPayinModeUnsupported', row: false, dedicated: true, fallback: true },
+  { step: 'freeze route (stellar_fwd_freeze_route rpc error), allocation cancelled', status: 503, code: 'stellarRouteUnavailable', row: false, dedicated: true, fallback: true },
+  { step: 'legacy freeze destination: frozen to another value', status: 409, code: 'stellarDedicatedAddressDestinationMismatch', row: false, dedicated: true, fallback: true },
+  { step: 'insert or later failure without a dedicated code', status: 500, code: 'internalError', row: false, dedicated: false, fallback: false },
+]
+
+beforeEach(() => installFetchMock())
+afterEach(() => vi.restoreAllMocks())
+
+describe('helpers', () => {
+  it('wantsStellarDedicated: switch exactly on, the exact value, Stellar USDC, no contract intent', () => {
+    expect(wantsStellarDedicated(ON, 'dedicated_address', STELLAR_USDC, null)).toBe(true)
+    for (const v of [undefined, '', 'ON', 'true', 'off']) expect(wantsStellarDedicated({ STELLAR_DEDICATED_CREATE_INVOICE: v }, 'dedicated_address', STELLAR_USDC, null)).toBe(false)
+    expect(wantsStellarDedicated(ON, 'dedicated', STELLAR_USDC, null)).toBe(false)
+    expect(wantsStellarDedicated(ON, 'dedicated_address', { chainId: '1500', tokenSymbol: 'XLM' }, null)).toBe(false)
+    expect(wantsStellarDedicated(ON, 'dedicated_address', { chainId: '8453', tokenSymbol: 'USDC' }, null)).toBe(false)
+    expect(wantsStellarDedicated(ON, 'dedicated_address', STELLAR_USDC, 'stellar_payin_contracts')).toBe(false)
+  })
+
+  it.each(UPSTREAM_REFUSALS)('upstream refusal table: $step ($status $code) -> fallback $fallback', ({ status, code, fallback }) => {
+    expect(dedicatedFallbackReason(status, upstreamError(code))).toBe(fallback ? code : null)
+  })
+
+  it('the fallback list is exactly the pre-row dedicated refusals of the table (complete by construction)', () => {
+    const fromTable = new Set(UPSTREAM_REFUSALS.filter((r) => r.fallback).map((r) => `${r.status}:${r.code}`))
+    expect(new Set(PRE_ROW_DEDICATED_REFUSALS.map(([st, c]) => `${st}:${c}`))).toEqual(fromTable)
+    for (const r of UPSTREAM_REFUSALS) expect(r.fallback, r.step).toBe(!r.row && r.dedicated)
+  })
+
+  it('reads the real upstream shape; a known code with another status, a flat body or garbage behave as specified', () => {
+    expect(dedicatedFallbackReason(503, JSON.stringify({ code: 'stellarRouteUnavailable' }))).toBe('stellarRouteUnavailable')
+    expect(dedicatedFallbackReason(500, upstreamError('stellarRouteUnavailable'))).toBeNull()
+    expect(dedicatedFallbackReason(429, upstreamError('stellarDedicatedAddressCapacity'))).toBeNull()
+    expect(dedicatedFallbackReason(503, 'not json')).toBeNull()
+    expect(dedicatedFallbackReason(503, JSON.stringify({ error: 'stellarRouteUnavailable' }))).toBeNull()
+    expect(withoutDedicated({ source: { chainId: '1500', stellarPayinMode: 'dedicated_address' } })).toEqual({ source: { chainId: '1500' } })
+  })
+})
+
+describe('create-invoice', () => {
+  it('switch off: the field is ignored and the intents body is byte for byte the same as without it', async () => {
+    await create(base)
+    const plain = JSON.stringify({ ...creates[0], orderId: 'X', metadata: { ...creates[0].metadata } })
+    installFetchMock()
+    await create({ ...base, stellarPayinMode: 'dedicated_address' })
+    expect(creates).toHaveLength(1)
+    expect(creates[0].source.stellarPayinMode).toBeUndefined()
+    expect(JSON.stringify({ ...creates[0], orderId: 'X', metadata: { ...creates[0].metadata } })).toBe(plain)
+  })
+
+  it('switch on: forwarded as source.stellarPayinMode on a Stellar USDC create', async () => {
+    const r = await create({ ...base, stellarPayinMode: 'dedicated_address' }, ON)
+    expect(r.status).toBe(200)
+    expect(creates).toHaveLength(1)
+    expect(creates[0].source).toMatchObject({ chainId: '1500', tokenSymbol: 'USDC', stellarPayinMode: 'dedicated_address' })
+  })
+
+  it('switch on, no request field or another source: not forwarded', async () => {
+    await create(base, ON)
+    await create({ payment_id: 'paymentSession_ded_test', source: { chainId: '8453', tokenSymbol: 'USDC' }, stellarPayinMode: 'dedicated_address' }, ON)
+    for (const c of creates) expect(c.source.stellarPayinMode).toBeUndefined()
+  })
+
+  it.each([
+    ['stellarDedicatedAddressCapacity', 503],
+    ['stellarDedicatedAddressNotAllowed', 403],
+    ['stellarRouteUnavailable', 503],
+  ])('intents refuses (%s): one retry without the field, the order is shared address plus memo', async (code, status) => {
+    createAnswers.push(refusal(code, status))
+    const r = await create({ ...base, stellarPayinMode: 'dedicated_address' }, ON)
+    expect(r.status).toBe(200)
+    expect(creates).toHaveLength(2)
+    expect(creates[0].source.stellarPayinMode).toBe('dedicated_address')
+    expect(creates[1].source.stellarPayinMode).toBeUndefined()
+    expect({ ...creates[1], source: { ...creates[1].source } }).toEqual(withoutDedicated(creates[0]))
+  })
+
+  it.each([
+    ['stellarDedicatedAddressCapacity', 503],
+    ['stellarRouteUnavailable', 503],
+  ])('while holding the checkout lock (XMR_BETA_MODE on): same fallback (%s), fence re-checked, retry carries its signal', async (code, status) => {
+    createAnswers.push(refusal(code, status))
+    const r = await create({ ...base, stellarPayinMode: 'dedicated_address' }, { ...ON, XMR_BETA_MODE: 'on' })
+    expect(r.status).toBe(200)
+    expect(creates).toHaveLength(2)
+    expect(createSignals).toEqual([true, true])
+    expect(creates[0].source.stellarPayinMode).toBe('dedicated_address')
+    expect(creates[1].source.stellarPayinMode).toBeUndefined()
+  })
+
+  it.each([
+    ['invalidAmount', 400],
+    ['payinModeConflict', 409],
+    ['orderIdConflict', 409],
+    ['rateLimited', 429],
+  ])('a refusal that is not pre-row dedicated (%s) is returned as it is, no retry', async (code, status) => {
+    createAnswers.push(refusal(code, status))
+    const r = await create({ ...base, stellarPayinMode: 'dedicated_address' }, ON)
+    expect(creates).toHaveLength(1)
+    expect(r.status).not.toBe(200)
+  })
+})

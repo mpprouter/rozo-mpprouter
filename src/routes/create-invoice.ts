@@ -1,5 +1,6 @@
 import { SOLANA_STABLE_MINTS } from './native-sources'
 import type { Env } from '../index'
+import { dedicatedFallbackReason, STELLAR_PAYIN_MODE_DEDICATED, wantsStellarDedicated, withoutDedicated } from './stellar-dedicated-create'
 import {
   BASE_FUNDER_ADDRESS,
   RETIRED_FUNDER_ADDRESS_20261124,
@@ -2283,6 +2284,21 @@ async function handleCreateInvoiceTimed(
     payinIntent = 'stellar_payin_contracts'
   }
 
+  // Optional memo-free Stellar USDC (routes/stellar-dedicated-create.ts):
+  // ignored unless STELLAR_DEDICATED_CREATE_INVOICE is "on".
+  // Rule: only Coinbase payment links get it. Stripe crypto invoices always
+  // stay on the shared address plus memo (their create body, reuse and
+  // fulfillment lock are separate); tested in
+  // tests/create-invoice-stellar-dedicated.test.ts.
+  const stellarDedicated =
+    provider_detected !== 'stripe_crypto' &&
+    wantsStellarDedicated(
+      env,
+      (parsed as Record<string, unknown> | null)?.stellarPayinMode,
+      source,
+      payinIntent,
+    )
+
   // Optional `keepExistingSource`. Only the literal boolean `true` turns it on;
   // any other value (absent, false, "true", 1, null) is ignored, like the other
   // never-failing optional fields, so existing callers are unaffected. When on,
@@ -3636,6 +3652,7 @@ async function handleCreateInvoiceTimed(
           tokenSymbol: source.tokenSymbol,
           amount: callerPays,
           tokenAddress: source.tokenAddress,
+          ...(stellarDedicated ? { stellarPayinMode: STELLAR_PAYIN_MODE_DEDICATED } : {}),
         },
         destination: {
           chainId: SETTLEMENT_CHAIN_ID,
@@ -3703,6 +3720,47 @@ async function handleCreateInvoiceTimed(
     }
   } else {
     intentsText = await intentsResp.text()
+  }
+  // Memo-free Stellar: rozo-intents-api could not allocate a dedicated
+  // address. Create the same order once more as shared address plus memo, on
+  // both paths (with and without the checkout lock). Under the lock the fence
+  // is re-checked first and the retry uses its own signal, exactly like the
+  // first create.
+  const fallback = stellarDedicated ? dedicatedFallbackReason(intentsResp.status, intentsText) : null
+  if (fallback) {
+    console.warn(JSON.stringify({ event: 'create_invoice.stellar_dedicated_fallback', reason: fallback, link_id: linkId }))
+    const retrySignal = fence ? await fenceBeforeWrite(env, fence) : undefined
+    if (retrySignal === null) return writeFenceLostResponse(linkId)
+    try {
+      intentsResp = await fetch(ROZO_INTENTS_URL, {
+        method: 'POST',
+        headers: withForwardedClientHint(
+          {
+            'content-type': 'application/json',
+            'X-API-Key': env.ROZO_INTENTS_API_KEY,
+          },
+          forwardedHint,
+        ),
+        body: JSON.stringify(withoutDedicated(intentsBody as { source?: Record<string, unknown> })),
+        ...(retrySignal ? { signal: retrySignal } : {}),
+      })
+      intentsText = await intentsResp.text()
+    } catch (err: any) {
+      timer.mark('upstream')
+      if (retrySignal) {
+        // Outcome unknown: write nothing more, keep the lock quarantined.
+        lease.tainted = true
+        return writeTimedOutResponse(linkId)
+      }
+      return errorResponse(502, {
+        code: 'INTENTS_API_FAILED',
+        stage: 'create_unreachable',
+        upstream_status: null,
+        message: `Rozo intents API unreachable: ${err?.message ?? 'unknown error'}`,
+        normalized_input: normalized,
+        link_id_detected,
+      })
+    }
   }
   timer.mark('upstream')
   timer.upstreamServerTiming = intentsResp.headers.get('Server-Timing')
