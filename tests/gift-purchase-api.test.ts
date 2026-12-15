@@ -1,3 +1,4 @@
+import { StrKey } from '@stellar/stellar-sdk'
 import { SOLANA_STABLE_MINTS } from '../src/routes/native-sources'
 /* Gift purchase API (src/gift-cards/purchase-*.ts): hermetic tests. Fake
  * Bitrefill (US Netflix and US Steam, sanitized), fake Rozo Intents
@@ -41,7 +42,7 @@ const WEBHOOK_SECRET = 'synthetic-webhook-secret'
 const SINK = '0x' + 'ab'.repeat(20) // Bitrefill invoice receiving address (sanitized)
 const T3B = '0x4000000000000000000000000000000000000004'
 const DEPOSIT_BASE = '0x' + 'cd'.repeat(20)
-const DEPOSIT_STELLAR = 'G' + 'D'.repeat(55)
+const DEPOSIT_STELLAR = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 42))
 const FAKE_CODE = 'TEST-PLACEHOLDER-CODE-7731'
 const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 const b64 = (x: Uint8Array) => Buffer.from(x).toString('base64url')
@@ -113,7 +114,7 @@ async function fixture(over: Record<string, unknown> = {}) {
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
     range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
-  const intents = { sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
+  const intents = { dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -172,9 +173,12 @@ async function fixture(over: Record<string, unknown> = {}) {
         count('intents:create')
         if (intents.rows.has(body.orderId)) return Response.json({ error: { code: 'orderIdConflict' } }, { status: 409 })
         const stellar = body.source.chainId === '1500'
+        const dedicated = body.source.stellarPayinMode === 'dedicated_address' && intents.dedicated !== 'legacy'
+        if (body.intent || !stellar) expect(body.source.stellarPayinMode).toBeUndefined()
         const amount = intents.sourceAmount ?? (Number(body.destination.amount) + 0.05).toFixed(stellar ? 7 : 6).replace(/0+$/, '').replace(/\.$/, '')
         const row: any = { id: crypto.randomUUID(), appId: body.appId, orderId: body.orderId, status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3600000).toISOString(), metadata: body.metadata,
-          source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: intents.sourceTokenAddress ?? (stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC), receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar ? 'memo-7731' : null, amount, amountReceived: null, confirmedAt: null, txHash: null },
+          source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: intents.sourceTokenAddress ?? (stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC), receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar && (!dedicated || intents.dedicated === 'memo') ? 'memo-7731' : null,
+            ...(dedicated && { stellarPayin: { mode: 'dedicated_address', status: intents.dedicated === 'pending' ? 'pending' : 'ready' } }), amount, amountReceived: null, confirmedAt: null, txHash: null },
           destination: { chainId: body.destination.chainId, tokenSymbol: body.destination.tokenSymbol, tokenAddress: body.destination.tokenAddress, receiverAddress: intents.createMode === 'wrongDestination' ? '0x' + '77'.repeat(20) : body.destination.receiverAddress, amount: body.destination.amount, txHash: null, confirmedAt: null } }
         intents.rows.set(body.orderId, row)
         if (intents.createMode === 'lost') throw Error('synthetic intents response lost')
@@ -554,7 +558,34 @@ describe('order confirmation rules', () => {
     const s = await buy(f, BRANDS[1], { cred: { jws: SUB2 }, source: { chainId: '1500', tokenSymbol: 'USDC' } })
     const ra = f.rowOf(a.o.order_id), rs = f.rowOf(s.o.order_id)
     for (const r of [ra, rs]) expect(r.destination).toMatchObject({ chainId: '8453', tokenSymbol: 'USDC', tokenAddress: BASE_USDC, receiverAddress: T3B })
-    expect(s.o.next_action.payment).toMatchObject({ chainId: '1500', tokenSymbol: 'USDC', receiverAddress: DEPOSIT_STELLAR, memo: 'memo-7731' })
+    expect(s.o.next_action.payment).toMatchObject({ chainId: '1500', tokenSymbol: 'USDC', receiverAddress: DEPOSIT_STELLAR })
+    expect(s.o.next_action.payment).not.toHaveProperty('memo')
+  })
+
+  it('waits for a dedicated address on the same order before exposing a QR target', async () => {
+    const f = await fixture()
+    await f.bind()
+    f.intents.dedicated = 'pending'
+    f.intents.sourceReceiver = ''
+    const { o } = await buy(f, BRANDS[0], { source: { chainId: '1500', tokenSymbol: 'USDC' } })
+    expect(o.next_action.type).toBe('wait')
+    const src = f.rowOf(o.order_id).source
+    src.stellarPayin.status = 'ready'
+    src.receiverAddress = DEPOSIT_STELLAR
+    step()
+    const v = (await f.api('GET', '/v1/orders/' + o.order_id)).json
+    expect(v.next_action.payment.receiverAddress).toBe(DEPOSIT_STELLAR)
+    expect(v.next_action.payment).not.toHaveProperty('memo')
+    expect(f.calls['intents:create']).toBe(1)
+  })
+
+  it.each(['legacy', 'memo', 'invalid'])('refuses a %s response to a dedicated request', async mode => {
+    const f = await fixture()
+    await f.bind()
+    f.intents.dedicated = mode
+    if (mode === 'invalid') f.intents.sourceReceiver = 'G' + 'D'.repeat(55)
+    const { o } = await buy(f, BRANDS[0], { source: { chainId: '1500', tokenSymbol: 'USDC' } })
+    expect(o.next_action.payment).toBeUndefined()
   })
 
   it('keeps the classic quote distinct from a Rozo Wallet contract quote and returns the read-back rail', async () => {
