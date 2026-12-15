@@ -110,7 +110,9 @@ async function fixture(over: Record<string, unknown> = {}) {
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
   const bitrefill = { invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string>,
     // Open catalog: list pages by country (gift card filter / exclusion filter), dynamic product details, supplier USDC amounts.
-    list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string> }
+    list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
+    // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
+    range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
   const intents = { sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
@@ -137,13 +139,14 @@ async function fixture(over: Record<string, unknown> = {}) {
       const dyn = bitrefill.dynamic.get(url.pathname.replace('/v2/products/', ''))
       if (dyn && url.pathname.startsWith('/v2/products/')) { count('bitrefill:product'); count('bitrefill:dynamic-detail'); return Response.json({ data: structuredClone(dyn) }) }
       const b = mockProducts.find(x => url.pathname === '/v2/products/' + x.product)
-      if (b) { count('bitrefill:product'); return Response.json({ data: { id: b.product, name: b.name, country_code: bitrefill.detailCountry[b.product] ?? (b === VIETNAM ? 'VN' : 'US'), currency: b === VIETNAM ? 'VND' : 'USD', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: b.packages.map(([package_id, value]) => ({ package_id, value })) } }) }
+      if (b) { count('bitrefill:product'); return Response.json({ data: { id: b.product, name: b.name, country_code: bitrefill.detailCountry[b.product] ?? (b === VIETNAM ? 'VN' : 'US'), currency: b === VIETNAM ? 'VND' : 'USD', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: b.packages.map(([package_id, value]) => ({ package_id, value })), ...bitrefill.range[b.product] !== undefined && { range: bitrefill.range[b.product] } } }) }
       if (url.pathname === '/v2/products/search') { count('bitrefill:search'); return bitrefill.searchFails ? new Response(null, { status: 502 }) : Response.json({ data: SEARCH }) }
       if (url.pathname === '/v2/invoices' && method === 'POST') {
         count('bitrefill:invoice')
         const p = body.products[0], d = bitrefill.dynamic.get(p.product_id)
         const b2 = d ? { product: d.id, packages: d.packages.map((x: any) => [x.id ?? x.package_id, x.value]) as [string, number][] } : mockProducts.find(x => x.product === p.product_id)!
-        const value = String(b2.packages.find(([id]) => id === p.package_id)![1])
+        bitrefill.invoiceLines.push(structuredClone(p))
+        const value = bitrefill.lineValue ?? (p.package_id !== undefined ? String(b2.packages.find(([id]) => id === p.package_id)![1]) : String(p.value))
         const id = crypto.randomUUID()
         const supplierAmount = d ? bitrefill.dynamicAmount[d.id] ?? value + '.5' : b2 === VIETNAM ? '4.25' : value + '.5'
         const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: d ? d.currency : b2 === VIETNAM ? 'VND' : 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: supplierAmount, amount_base: Number(supplierAmount) * 1e6, decimals: 6, expires_at: new Date(Date.now() + 3600000).toISOString(), status: 'unpaid', address: SINK } }
@@ -1519,5 +1522,239 @@ describe('open gift card catalog (GIFT_OPEN_CATALOG_ENABLED)', () => {
     expect(f.calls['bitrefill:list']).toBe(calls)
     expect([...f.store.data.keys()].filter(k => /^ocat:(ZZ|QQ|AA)/.test(k))).toEqual([])
     expect(f.store.data.size).toBe(before)
+  })
+})
+
+describe('custom face amounts (GIFT_CUSTOM_AMOUNT_ENABLED)', () => {
+  const OPENAI_ENV = { GIFT_PILOT_MAX_FACE_USD: '250', GIFT_PUBLIC_ORDERS_ENABLED: 'true',
+    GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa,openai-usa',
+    GIFT_BITREFILL_PRODUCTS_JSON: JSON.stringify([['NETFLIX', 'US', 'USD', 'netflix-usa'], ['STEAM', 'US', 'USD', 'steam-usa'], ['OPENAI', 'US', 'USD', 'openai-usa']]) }
+  // Live shape (2026-12-15): fixed packages 20..240 plus a range 15..250 step 5.
+  const RANGE = { min: 15, max: 250, step: 5, price_rate: 1 }
+  async function openai(over: Record<string, unknown> = {}) {
+    const f = await fixture({ ...OPENAI_ENV, GIFT_CUSTOM_AMOUNT_ENABLED: 'true', ...over })
+    f.bitrefill.range['openai-usa'] = RANGE
+    await f.bind()
+    return f
+  }
+  const faceQuote = (face: unknown, product = 'openai-usa') => ({ product_id: product, face_amount: face, source: { chainId: '8453', tokenSymbol: 'USDC' } })
+
+  it('detail offers the clipped range and a schema with both options', async () => {
+    const f = await openai()
+    const d = await f.api('GET', '/v1/catalog/openai-usa')
+    expect(d.status).toBe(200)
+    expect(d.json.packages.map((x: any) => x.face_amount)).toEqual(['20', '40', '60', '80', '100', '120', '140', '160', '180', '200', '220', '240'])
+    expect(d.json.range).toEqual({ min: '15', max: '250', step: '5', currency: 'USD' })
+    expect(d.json.purchase_schema.required).toEqual(['product_id', 'source'])
+    expect(d.json.purchase_schema.oneOf).toEqual([{ required: ['package_id'] }, { required: ['face_amount'] }])
+    expect(d.json.purchase_schema.properties.face_amount).toMatchObject({ type: 'string', 'x-minimum': '15', 'x-maximum': '250', 'x-step': '5' })
+    expect(JSON.stringify(d.json).toLowerCase()).not.toContain('bitrefill')
+    // Cap below the supplier max: max clipped down onto the grid.
+    const g = await openai({ GIFT_PILOT_MAX_FACE_USD: '122' })
+    expect((await g.api('GET', '/v1/catalog/openai-usa')).json.range).toEqual({ min: '15', max: '120', step: '5', currency: 'USD' })
+    // Cap below min: no range at all.
+    const h = await openai({ GIFT_PILOT_MAX_FACE_USD: '10' })
+    expect((await h.api('GET', '/v1/catalog/openai-usa')).json).not.toHaveProperty('range')
+  })
+
+  it('OpenAI: 15, 25 and 250 quote as custom values; 255 and 12 are refused before any supplier call', async () => {
+    const f = await openai()
+    for (const face of ['15', '25', '250']) {
+      const q = await f.api('POST', '/v1/quotes', { body: faceQuote(face) })
+      expect(q.status, face).toBe(200)
+      expect(q.json).toMatchObject({ status: 'payable', package_id: null, amount_type: 'custom', face: { amount: face, currency: 'USD' }, supplier: { amount: face + '.5' }, service_fee: { amount: '0', bps: 0 }, total: { amount: face + '.5' } })
+      // The supplier invoice is for exactly this value, without a package.
+      expect(f.bitrefill.invoiceLines.at(-1)).toEqual({ product_id: 'openai-usa', quantity: 1, value: Number(face) })
+      // Release the open invoice so the per-buyer open limit does not interfere.
+      for (const [k, a] of [...f.store.data.entries()]) if (k.startsWith('pinv:') && (a as any).state === 'created') f.store.data.set(k, { ...(a as any), state: 'released' })
+    }
+    const invoices = f.calls['bitrefill:invoice']
+    for (const [face, reason] of [['255', 'above_max'], ['12', 'below_min'], ['17', 'off_grid']]) {
+      const r = await f.api('POST', '/v1/quotes', { body: faceQuote(face) })
+      expect(r.status, face).toBe(422)
+      expect(r.json).toMatchObject({ error: 'INPUT_REQUIRED', fields: ['face_amount'], reason, allowed: { range: { min: '15', max: '250', step: '5', currency: 'USD' } } })
+    }
+    expect(f.calls['bitrefill:invoice']).toBe(invoices)
+  })
+
+  it('a face amount equal to a package buys that package (same card value)', async () => {
+    const f = await openai()
+    const q = await f.api('POST', '/v1/quotes', { body: faceQuote('40') })
+    expect(q.json).toMatchObject({ status: 'payable', package_id: 'openai-usa<&>40', face: { amount: '40' } })
+    expect(q.json).not.toHaveProperty('amount_type')
+    expect(f.bitrefill.invoiceLines.at(-1)).toEqual({ product_id: 'openai-usa', quantity: 1, package_id: 'openai-usa<&>40' })
+    // The package path for the same value shares the same open invoice.
+    const p = await f.api('POST', '/v1/quotes', { body: quoteBody({ ...OPENAI_USA, pick: 'openai-usa<&>40', face: '40' }) })
+    expect(p.json.quote_id).toBe(q.json.quote_id)
+    expect(f.calls['bitrefill:invoice']).toBe(1)
+  })
+
+  it.each([
+    ['face 3 decimals', { face_amount: '25.001' }, ['face_amount']],
+    ['negative', { face_amount: '-25' }, ['face_amount']],
+    ['zero', { face_amount: '0' }, ['face_amount']],
+    ['zero decimals', { face_amount: '0.00' }, ['face_amount']],
+    ['non numeric', { face_amount: 'abc' }, ['face_amount']],
+    ['number not string', { face_amount: 25 }, ['face_amount']],
+    ['exponent', { face_amount: '2.5e1' }, ['face_amount']],
+    ['leading zero', { face_amount: '025' }, ['face_amount']],
+    ['both', { face_amount: '25', package_id: 'openai-usa<&>20' }, ['package_id', 'face_amount']],
+    ['neither', {}, ['package_id', 'face_amount']],
+  ])('grid validation refuses: %s', async (_, extra, fields) => {
+    const f = await openai()
+    const r = await f.api('POST', '/v1/quotes', { body: { product_id: 'openai-usa', source: { chainId: '8453', tokenSymbol: 'USDC' }, ...extra } })
+    expect(r.status).toBe(422)
+    expect(r.json.fields).toEqual(fields)
+    expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)
+  })
+
+  it('order: 25 settles as 25 (invoice amount, fee 0), order view marks the custom value, replay never creates another invoice', async () => {
+    const f = await openai()
+    const q = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
+    const again = await f.api('POST', '/v1/quotes', { body: faceQuote('25.00') })
+    expect(again.json.quote_id).toBe(q.json.quote_id)
+    expect(f.calls['bitrefill:invoice']).toBe(1)
+    const idem = 'idem-' + crypto.randomUUID()
+    const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem })
+    expect(o.status).toBe(201)
+    expect(o.json).toMatchObject({ product_id: 'openai-usa', package_id: null, amount_type: 'custom', face: { amount: '25', currency: 'USD' }, total: { amount: '25.5' } })
+    const stored = f.order(o.json.order_id)
+    expect(stored.product).toMatchObject({ face_amount: '25', package_id: '', custom: true })
+    expect(stored.selection).toEqual({ productId: 'openai-usa', faceValue: '25', faceCurrency: 'USD' })
+    expect(f.rowOf(o.json.order_id).destination.amount).toBe('25.5')
+    const replay = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem })
+    expect(replay.json.order_id).toBe(o.json.order_id)
+    expect(f.calls['bitrefill:invoice']).toBe(1)
+    expect(f.calls['intents:create']).toBe(1)
+    // A quote for 250 is a separate invoice; the 25 order still reads 25.
+    const q250 = await f.api('POST', '/v1/quotes', { body: faceQuote('250') })
+    expect(q250.json).toMatchObject({ status: 'payable', amount_type: 'custom', face: { amount: '250' }, total: { amount: '250.5' } })
+    expect(q250.json.quote_id).not.toBe(q.json.quote_id)
+    expect(f.order(o.json.order_id).invoice.amount).toBe('25.5')
+    // Delivery is read against the frozen value.
+    const row = f.rowOf(o.json.order_id)
+    payin(row); payoutCompleted(row)
+    await f.webhook(row)
+    f.bitrefill.delivered.add(f.order(o.json.order_id).invoice.invoice_id)
+    step()
+    const read = await f.api('GET', '/v1/orders/' + o.json.order_id)
+    expect(read.json.fulfillment_status).toBe('ready_to_claim')
+  })
+
+  it('supplier invoice line for another value is refused (no quote, nothing payable)', async () => {
+    const f = await openai()
+    f.bitrefill.lineValue = '250'
+    const r = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
+    expect(r.json).toMatchObject({ status: 'indicative', reason: 'supplier_unavailable', quote_id: null, package_id: null, amount_type: 'custom' })
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+  })
+
+  it('order-time recheck refuses when the range shrank or vanished; switch off after quoting refuses', async () => {
+    for (const change of [(f: F) => { f.bitrefill.range['openai-usa'] = { min: 50, max: 250, step: 5 } }, (f: F) => { delete f.bitrefill.range['openai-usa'] },
+      (f: F) => { f.bitrefill.range['openai-usa'] = { min: 15, max: 250, step: 10 } }, (f: F) => { f.env.GIFT_CUSTOM_AMOUNT_ENABLED = 'false' }]) {
+      vi.restoreAllMocks()
+      const f = await openai()
+      const q = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
+      expect(q.json.status).toBe('payable')
+      change(f)
+      const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+      expect(o.status).toBe(503)
+      expect(o.json).toMatchObject({ error: 'PURCHASE_PAUSED', reason: 'product_unavailable' })
+      expect(f.calls['intents:create'] ?? 0).toBe(0)
+    }
+    // The pinned order-time recheck is a fresh supplier read, not the cache.
+    const f = await openai()
+    const q = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
+    const reads = f.calls['bitrefill:product']
+    expect((await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })).status).toBe(201)
+    expect(f.calls['bitrefill:product']).toBe(reads + 1)
+  })
+
+  it('switch off: detail, quotes and errors are exactly as before', async () => {
+    const on = await openai()
+    const offs = []
+    for (const off of [undefined, 'false', 'TRUE']) {
+      vi.restoreAllMocks()
+      const f = await fixture({ ...OPENAI_ENV, GIFT_CUSTOM_AMOUNT_ENABLED: off })
+      f.bitrefill.range['openai-usa'] = RANGE
+      await f.bind()
+      const base = await fixture({ ...OPENAI_ENV })
+      await base.bind()
+      const strip = (t: string) => t.replace(/"observed_at":"[^"]*"/g, '')
+      expect(strip((await f.api('GET', '/v1/catalog/openai-usa')).text)).toBe(strip((await base.api('GET', '/v1/catalog/openai-usa')).text))
+      for (const body of [faceQuote('25'), { ...faceQuote('25'), package_id: 'openai-usa<&>20' }, { product_id: 'openai-usa', source: { chainId: '8453', tokenSymbol: 'USDC' } }])
+        expect((await f.api('POST', '/v1/quotes', { body })).text).toBe((await base.api('POST', '/v1/quotes', { body })).text)
+      expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)
+      offs.push(f)
+    }
+    expect(on.env.GIFT_CUSTOM_AMOUNT_ENABLED).toBe('true')
+  })
+
+  it('zero-decimal currency: integer grid only', async () => {
+    const f = await fixture({ GIFT_CUSTOM_AMOUNT_ENABLED: 'true', GIFT_PUBLIC_ORDERS_ENABLED: 'true', GIFT_PILOT_MAX_FACE_USD: '250',
+      GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa,steam-vietnam',
+      GIFT_BITREFILL_PRODUCTS_JSON: JSON.stringify([['NETFLIX', 'US', 'USD', 'netflix-usa'], ['STEAM', 'US', 'USD', 'steam-usa'], ['STEAM', 'VN', 'VND', 'steam-vietnam']]) })
+    f.bitrefill.range['steam-vietnam'] = { min: 50000, max: 2000000, step: 10000 }
+    await f.bind()
+    const d = await f.api('GET', '/v1/catalog/steam-vietnam')
+    // Non-USD: not clipped by the USD face cap (bounded by the USDC invoice caps after pricing).
+    expect(d.json.range).toEqual({ min: '50000', max: '2000000', step: '10000', currency: 'VND' })
+    expect((await f.api('POST', '/v1/quotes', { body: faceQuote('60000.5', 'steam-vietnam') })).json).toMatchObject({ fields: ['face_amount'], reason: 'format' })
+    expect((await f.api('POST', '/v1/quotes', { body: faceQuote('65000', 'steam-vietnam') })).json).toMatchObject({ reason: 'off_grid' })
+    const ok = await f.api('POST', '/v1/quotes', { body: faceQuote('60000', 'steam-vietnam') })
+    expect(ok.json).toMatchObject({ status: 'payable', amount_type: 'custom', face: { amount: '60000', currency: 'VND' } })
+    // A fractional supplier step on a zero-decimal currency: no range offered.
+    const g = await fixture({ GIFT_CUSTOM_AMOUNT_ENABLED: 'true', GIFT_PUBLIC_ORDERS_ENABLED: 'true', GIFT_PILOT_MAX_FACE_USD: '250',
+      GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa,steam-vietnam',
+      GIFT_BITREFILL_PRODUCTS_JSON: JSON.stringify([['NETFLIX', 'US', 'USD', 'netflix-usa'], ['STEAM', 'US', 'USD', 'steam-usa'], ['STEAM', 'VN', 'VND', 'steam-vietnam']]) })
+    g.bitrefill.range['steam-vietnam'] = { min: 50000, max: 50001, step: 0.5 }
+    await g.bind()
+    expect((await g.api('GET', '/v1/catalog/steam-vietnam')).json).not.toHaveProperty('range')
+  })
+
+  it('non-USD: a custom value whose invoice exceeds the USDC cap is refused before anything is payable', async () => {
+    // INR range up to 10,000: not clipped by the USD face cap, so the cap is
+    // checked on the supplier invoice amount (as for packages today).
+    const g = await fixture({ GIFT_CUSTOM_AMOUNT_ENABLED: 'true', GIFT_PUBLIC_ORDERS_ENABLED: 'true', GIFT_PILOT_MAX_FACE_USD: '250', GIFT_OPEN_CATALOG_ENABLED: 'true' })
+    await g.bind()
+    const shop = { id: 'shop-india', name: 'Shop India', country_code: 'IN', currency: 'INR', recipient_type: 'none', in_stock: true, range: { min: 100, max: 10000, step: 1 } }
+    g.bitrefill.list.IN = [shop]
+    g.bitrefill.dynamic.set('shop-india', { ...shop, packages: [] })
+    await g.api('GET', '/v1/catalog?country=IN')
+    expect((await g.api('GET', '/v1/catalog/shop-india')).json.range).toEqual({ min: '100', max: '10000', step: '1', currency: 'INR' })
+    g.bitrefill.dynamicAmount['shop-india'] = '250.01'
+    expect((await g.api('POST', '/v1/quotes', { body: faceQuote('10000', 'shop-india') })).json).toMatchObject({ status: 'indicative', reason: 'limit_exceeded', quote_id: null, amount_type: 'custom' })
+    g.bitrefill.dynamicAmount['shop-india'] = '120.4'
+    // The same value reuses its frozen invoice (still over the cap); another value gets its own.
+    expect((await g.api('POST', '/v1/quotes', { body: faceQuote('10000', 'shop-india') })).json).toMatchObject({ status: 'indicative', reason: 'limit_exceeded' })
+    expect((await g.api('POST', '/v1/quotes', { body: faceQuote('9999', 'shop-india') })).json).toMatchObject({ status: 'payable', total: { amount: '120.4' } })
+    expect(g.calls['intents:create'] ?? 0).toBe(0)
+  })
+
+  it('open catalog: a range-only product is admitted and quoted only while the switch is on', async () => {
+    const shop = { id: 'shop-usa', name: 'Shop USA', country_code: 'US', currency: 'USD', recipient_type: 'none', in_stock: true, range: { min: 10, max: 500, step: 0.01 } }
+    const f = await fixture({ GIFT_CUSTOM_AMOUNT_ENABLED: 'true', GIFT_OPEN_CATALOG_ENABLED: 'true', GIFT_PILOT_MAX_FACE_USD: '250', GIFT_PUBLIC_ORDERS_ENABLED: 'true' })
+    f.bitrefill.list.US = [shop]
+    f.bitrefill.dynamic.set('shop-usa', { ...shop, packages: [] })
+    await f.bind()
+    expect((await f.api('GET', '/v1/catalog?country=US')).json.items.map((x: any) => x.product_id)).toContain('shop-usa')
+    const d = await f.api('GET', '/v1/catalog/shop-usa')
+    expect(d.json).toMatchObject({ inventory_status: 'available', packages: [], range: { min: '10', max: '250', step: '0.01', currency: 'USD' } })
+    expect(d.json.purchase_schema.properties.package_id.enum).toEqual([])
+    f.bitrefill.dynamicAmount['shop-usa'] = '33.33'
+    const q = await f.api('POST', '/v1/quotes', { body: faceQuote('33.33', 'shop-usa') })
+    expect(q.json).toMatchObject({ status: 'payable', amount_type: 'custom', face: { amount: '33.33' }, total: { amount: '33.33' } })
+    const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    expect(o.status).toBe(201)
+    expect(o.json).toMatchObject({ product_id: 'shop-usa', amount_type: 'custom', face: { amount: '33.33' } })
+    // Off: hidden from the list, unknown to detail and quote.
+    f.env.GIFT_CUSTOM_AMOUNT_ENABLED = 'false'
+    expect((await f.api('GET', '/v1/catalog?country=US')).json.items.map((x: any) => x.product_id)).not.toContain('shop-usa')
+    expect((await f.api('GET', '/v1/catalog/shop-usa')).status).toBe(404)
+    // Switch off with an open catalog list refreshed: not admitted at all.
+    const g = await fixture({ GIFT_OPEN_CATALOG_ENABLED: 'true', GIFT_PILOT_MAX_FACE_USD: '250', GIFT_PUBLIC_ORDERS_ENABLED: 'true' })
+    g.bitrefill.list.US = [shop]
+    await g.bind()
+    expect((await g.api('GET', '/v1/catalog?country=US')).json.items.map((x: any) => x.product_id)).not.toContain('shop-usa')
   })
 })

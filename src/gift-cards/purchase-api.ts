@@ -51,6 +51,7 @@ import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
   admitOpenProduct, markCountryTried, openCatalogDenylist, openCatalogEnabled, readCountryCache, readCountryCatalog, readExcludedIds,
   writeCountryCache, type OpenItem, type RefreshDiag } from './open-catalog'
+import { canonicalFace, checkFaceAmount, clipRange, customAmountEnabled, type FaceRange } from './custom-amount'
 
 const OPENROUTER_APP_ID = 'merchant_openrouter'
 const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
@@ -84,6 +85,8 @@ type Attempt = {
   id: string; owner: string; wallet: string; product_id: string; package_id: string; face: string; face_currency: string
   selection: BitrefillProductSelection; state: 'attempting' | 'created' | 'failed' | 'unknown' | 'released'
   invoice?: PilotInvoice; order_id?: string; created: number
+  /** Custom face amount (no package; package_id is ''). Absent on package attempts and on every record before 2026-12-15. */
+  custom?: true
 }
 type Quote = {
   quote_id: string; owner: string; attempt: string; product_id: string; package_id: string
@@ -91,12 +94,14 @@ type Quote = {
   pay_by: number; expires_at: number; funder: string
   /** Open catalog products only: what the buyer was shown (rechecked at order time). */
   open?: { country: string; currency: string; name: string }
+  /** Custom face amount: face.amount is the card value, package_id is ''. */
+  custom?: true
 }
 export type PaymentInstructions = { rozoPaymentId: string; chainId: string; tokenSymbol: string; tokenAddress: string; amount: string; receiverAddress: string; memo?: string; receiverAddressContract?: string; receiverMemoContract?: string; decimals?: number }
 export type FunderOrder = {
   settlement: 'funder'; order_id: string; owner: string; wallet: string; created: number; changed: number; state: string
   claim_mode: 'passkey' | 'guest'; claim_keys: []; guest_ack_hash?: string; quote_id: string
-  product: { product_id: string; brand: string; country: string; face_currency: string; face_amount: string; package_id: string }
+  product: { product_id: string; brand: string; country: string; face_currency: string; face_amount: string; package_id: string; custom?: true }
   selection: BitrefillProductSelection; invoice: PilotInvoice; pricing: Pricing; source: Source; funder: string
   intents_order_id: string; createAttempted: true; createAttemptedAt: number
   rozo_payment_id?: string; payment?: PaymentInstructions; pay_by?: number
@@ -346,6 +351,35 @@ export class PurchaseLedger {
   /** Live product detail, cached CATALOG_TTL_MS, bounded per UTC day. null = unknown. */
   private detailFlights = new Map<string, Promise<{ detail: ProductDetail; observed: number } | null>>()
   private async detail(p: ApprovedProduct, cachedOnly = false): Promise<{ detail: ProductDetail; observed: number } | null> {
+    const r = await this.rawDetail(p, cachedOnly)
+    return r && { detail: this.view(r.detail), observed: r.observed }
+  }
+  /**
+   * The detail as this deployment sells it. Stored details carry the
+   * supplier range; with custom amounts off it is removed and a range-only
+   * product reads as sold out (exactly the result before custom amounts).
+   */
+  private view(d: ProductDetail): ProductDetail {
+    if (customAmountEnabled(this.env)) return d
+    if (d.range === undefined) return d
+    return { status: d.packages.length ? 'available' : 'sold_out', packages: d.packages }
+  }
+  /**
+   * The range a buyer may order from (custom amounts on only): the supplier
+   * range clipped to the USD face cap for USD cards. Non-USD cards are bounded
+   * by the USDC invoice caps after pricing, as packages are today.
+   */
+  private offeredRange(p: ApprovedProduct, d: ProductDetail): FaceRange | null {
+    if (!customAmountEnabled(this.env) || p.brand === 'GRABFOOD' || !d.range) return null
+    if (p.face_currency !== 'USD') return clipRange(d.range, p.face_currency)
+    const cap = pilotConfig(this.env)?.maxFaceAtomic
+    return cap === undefined ? null : clipRange(d.range, p.face_currency, cap)
+  }
+  /** A custom face amount still valid on a fresh detail: on the offered grid, or equal to an in-stock package. */
+  private customStillValid(p: ApprovedProduct, d: ProductDetail, face: string): boolean {
+    return checkFaceAmount(face, this.offeredRange(p, d), p.face_currency).ok || d.packages.some(x => x.face_amount === face)
+  }
+  private async rawDetail(p: ApprovedProduct, cachedOnly = false): Promise<{ detail: ProductDetail; observed: number } | null> {
     const key = 'pcat-detail:' + p.brand + ':' + p.billing_country + ':' + p.product_id
     const cached = await this.store.get<{ detail: ProductDetail | null; observed: number }>(key)
     if (cachedOnly || (cached && cached.observed + CATALOG_TTL_MS > now())) return cached?.detail ? { detail: cached.detail, observed: cached.observed } : null
@@ -357,6 +391,12 @@ export class PurchaseLedger {
     this.detailFlights.set(key, run)
     try { return await run } finally { if (this.detailFlights.get(key) === run) this.detailFlights.delete(key) }
   }
+  /** Order-time recheck of a pinned product for a custom amount: a fresh read within the pinned daily budget, never the cache. */
+  private async freshPinnedDetail(p: ApprovedProduct): Promise<ProductDetail | null> {
+    const key = 'pcat-detail:' + p.brand + ':' + p.billing_country + ':' + p.product_id
+    const r = await this.readDetail(p, key, undefined)
+    return r ? this.view(r.detail) : null
+  }
   private async readDetail(p: ApprovedProduct, key: string, cached: { detail: ProductDetail | null; observed: number } | undefined) {
     // Open catalog products have their own daily budget, so anonymous browsing
     // of dynamic products can never starve the pinned products' budget.
@@ -365,7 +405,7 @@ export class PurchaseLedger {
     let detail: ProductDetail | null = null
     try {
       const json = await readBitrefillProductJson(this.env.BITREFILL_API_KEY ?? '', p.product_id)
-      detail = parseProductPackages(json, p)
+      detail = parseProductPackages(json, p, true)
       if (p.brand === 'OPEN' && !this.openBrowseAdmitted(json, p)) detail = null
     } catch { detail = null }
     const observed = now()
@@ -384,7 +424,7 @@ export class PurchaseLedger {
   /** Browse detail: the admission rule minus stock (sold out is shown as sold_out, anything else as unknown). */
   private openBrowseAdmitted(json: unknown, p: ApprovedProduct): boolean {
     const data = json && typeof json === 'object' ? (json as { data?: unknown }).data : undefined
-    const a = admitOpenProduct(data, { country: p.billing_country, viaGiftFilter: true, excludedIds: new Set(), denylist: openCatalogDenylist(this.env), expectId: p.product_id, expectCurrency: p.face_currency })
+    const a = admitOpenProduct(data, { country: p.billing_country, viaGiftFilter: true, excludedIds: new Set(), denylist: openCatalogDenylist(this.env), expectId: p.product_id, expectCurrency: p.face_currency, allowRange: customAmountEnabled(this.env) })
     return a.ok || a.reason === 'not_in_stock' || a.reason === 'no_fixed_package'
   }
   /**
@@ -403,11 +443,12 @@ export class PurchaseLedger {
     if (!excluded || !await budget()) return null
     try {
       const json = await readBitrefillProductJson(key, p.product_id)
-      const a = admitOpenProduct((json as { data?: unknown }).data, { country: p.billing_country, viaGiftFilter: true, excludedIds: excluded, denylist: openCatalogDenylist(this.env), expectId: p.product_id, expectCurrency: p.face_currency })
+      const a = admitOpenProduct((json as { data?: unknown }).data, { country: p.billing_country, viaGiftFilter: true, excludedIds: excluded, denylist: openCatalogDenylist(this.env), expectId: p.product_id, expectCurrency: p.face_currency, allowRange: customAmountEnabled(this.env) })
       if (!a.ok) return null
-      const d = parseProductPackages(json, p)
+      const d = parseProductPackages(json, p, true)
       await this.store.put('pcat-detail:OPEN:' + p.billing_country + ':' + p.product_id, { detail: d, observed: now() })
-      return d.status === 'available' ? d : null
+      const v = this.view(d)
+      return v.status === 'available' ? v : null
     } catch { return null }
   }
   /** Sellable items of one country: the cache, refreshed lazily within the page budget (stale served on failure). */
@@ -419,7 +460,9 @@ export class PurchaseLedger {
     const fresh = cached && cached.meta.observed + OPEN_CATALOG_TTL_MS > t
     const backoff = cached && cached.meta.tried + OPEN_CATALOG_RETRY_MS > t
     const deny = openCatalogDenylist(this.env)
-    const serve = (items: OpenItem[]) => items.filter(i => !deny.has(i.id))
+    // Range-only products exist only while custom amounts are on.
+    const custom = customAmountEnabled(this.env)
+    const serve = (items: OpenItem[]) => items.filter(i => !deny.has(i.id) && (custom || !i.range_only))
     if (fresh) return serve(cached?.items ?? [])
     // Wait for a refresh already in flight before applying the retry backoff:
     // the first load writes `tried` up front, which must not make concurrent
@@ -430,7 +473,7 @@ export class PurchaseLedger {
     const run = (async () => {
       await markCountryTried(this.store, country, t)
       const diag: RefreshDiag = {}
-      const items = await readCountryCatalog(this.env.BITREFILL_API_KEY ?? '', country, deny, () => this.spend('ocat-rate:', OPEN_CATALOG_DAILY_PAGES), fetch, diag)
+      const items = await readCountryCatalog(this.env.BITREFILL_API_KEY ?? '', country, deny, () => this.spend('ocat-rate:', OPEN_CATALOG_DAILY_PAGES), fetch, diag, custom)
       // Counts, HTTP statuses and field names only: no key, no buyer data.
       console.log('[gift-open-catalog] refresh ' + JSON.stringify({ country, ok: !!items, ...diag }))
       if (!items) return cached?.items ?? []
@@ -542,6 +585,36 @@ export class PurchaseLedger {
     const max = pilotConfig(this.env)?.maxFaceAtomic
     const purchasable = packages.filter(x => p.face_currency !== 'USD' || max === undefined || parseUsdcAtomic(x.face_amount) <= max)
     const sources = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string })
+    const source = {
+      type: 'object', required: ['chainId', 'tokenSymbol'], additionalProperties: false,
+      properties: { chainId: { type: 'string', enum: Object.keys(sources) }, tokenSymbol: { type: 'string' }, intent: { const: 'stellar_payin_contracts', description: 'Only for Stellar USDC contract payments.' } },
+      'x-allowed-pairs': Object.entries(sources).flatMap(([chainId, ts]) => ts.map(tokenSymbol => ({ chainId, tokenSymbol }))),
+    }
+    // Custom amounts on and a supplier range left after our caps: the buyer
+    // may send face_amount instead of package_id. Otherwise exactly as before.
+    const range = d ? this.offeredRange(p, d.detail) : null
+    if (range) {
+      return pjson({
+        ...this.item(p, { status: d!.detail.status, observed: d!.observed }),
+        packages: purchasable,
+        range: { ...range, currency: p.face_currency },
+        purchase_schema: {
+          type: 'object', required: ['product_id', 'source'], additionalProperties: false,
+          oneOf: [{ required: ['package_id'] }, { required: ['face_amount'] }],
+          properties: {
+            product_id: { const: p.product_id },
+            package_id: { type: 'string', enum: purchasable.map(x => x.package_id) },
+            face_amount: {
+              type: 'string', pattern: '^(?:0|[1-9]\\d{0,8})(?:\\.\\d{1,2})?$',
+              description: 'Card value in ' + p.face_currency + ' as a decimal string, from ' + range.min + ' to ' + range.max + ' in steps of ' + range.step +
+                ' counted from ' + range.min + ' (min + n * step). Send either package_id or face_amount, not both. The USDC price is known only from the quote.',
+              'x-minimum': range.min, 'x-maximum': range.max, 'x-step': range.step, 'x-step-origin': range.min,
+            },
+            source,
+          },
+        },
+      })
+    }
     return pjson({
       ...this.item(p, d ? { status: d.detail.status, observed: d.observed } : { status: 'unknown', observed: null }),
       // Only packages a buyer can actually order (face cap applied), so
@@ -552,11 +625,7 @@ export class PurchaseLedger {
         properties: {
           product_id: { const: p.product_id },
           package_id: { type: 'string', enum: purchasable.map(x => x.package_id) },
-          source: {
-            type: 'object', required: ['chainId', 'tokenSymbol'], additionalProperties: false,
-            properties: { chainId: { type: 'string', enum: Object.keys(sources) }, tokenSymbol: { type: 'string' }, intent: { const: 'stellar_payin_contracts', description: 'Only for Stellar USDC contract payments.' } },
-            'x-allowed-pairs': Object.entries(sources).flatMap(([chainId, ts]) => ts.map(tokenSymbol => ({ chainId, tokenSymbol }))),
-          },
+          source,
         },
       },
     })
@@ -581,7 +650,7 @@ export class PurchaseLedger {
 
   private quoteView(q: Quote, status: 'payable' | 'indicative', extra: Record<string, unknown> = {}) {
     return {
-      quote_id: q.quote_id, status, product_id: q.product_id, package_id: q.package_id,
+      quote_id: q.quote_id, status, product_id: q.product_id, package_id: q.custom ? null : q.package_id, ...q.custom && { amount_type: 'custom' },
       face: q.face, supplier: { amount: q.pricing.supplier, currency: 'USDC' },
       service_fee: { amount: q.pricing.fee, currency: 'USDC', bps: q.pricing.fee_bps },
       total: { amount: q.pricing.total, currency: 'USDC' }, source: q.source,
@@ -589,9 +658,9 @@ export class PurchaseLedger {
       expires_at: iso(q.expires_at), ...extra,
     }
   }
-  private indicative(product: { product_id: string; face_currency: string }, packageId: string, face: string | null, source: Source, reason: string) {
+  private indicative(product: { product_id: string; face_currency: string }, packageId: string, face: string | null, source: Source, reason: string, custom = false) {
     return pjson({
-      quote_id: null, status: 'indicative', reason, product_id: product.product_id, package_id: packageId,
+      quote_id: null, status: 'indicative', reason, product_id: product.product_id, package_id: custom ? null : packageId, ...custom && { amount_type: 'custom' },
       face: { amount: face, currency: product.face_currency }, supplier: { amount: null, currency: 'USDC' },
       service_fee: { amount: null, currency: 'USDC', bps: BITREFILL_FEE_BPS }, total: { amount: null, currency: 'USDC' }, source,
       network_fee_note: 'Indicative only: no supplier invoice is frozen. Request a new quote to get a payable price.', expires_at: null,
@@ -599,47 +668,76 @@ export class PurchaseLedger {
   }
 
   private async quote(ctx: Ctx, b: Record<string, unknown>): Promise<Response> {
-    const missing = ['product_id', 'package_id', 'source'].filter(k => absent(b[k]))
-    if (missing.length) return perr(422, 'INPUT_REQUIRED', { fields: missing })
-    const extra = Object.keys(b).filter(k => !['product_id', 'package_id', 'source'].includes(k))
-    if (extra.length || typeof b.product_id !== 'string' || typeof b.package_id !== 'string' || b.package_id.length > 256)
+    // Custom amounts on: exactly one of package_id and face_amount. Off: the
+    // request rules are exactly as before (face_amount is an unknown field).
+    const custom = customAmountEnabled(this.env)
+    const byFace = custom && absent(b.package_id) && !absent(b.face_amount)
+    if (custom && !absent(b.package_id) && !absent(b.face_amount))
+      return perr(422, 'INPUT_REQUIRED', { fields: ['package_id', 'face_amount'], reason: 'send_exactly_one' })
+    const choice = byFace ? 'face_amount' : 'package_id'
+    const missing = ['product_id', choice, 'source'].filter(k => absent(b[k]))
+    if (missing.length) return perr(422, 'INPUT_REQUIRED', { fields: custom && missing.includes('package_id') ? [...missing, 'face_amount'] : missing, ...custom && missing.includes('package_id') && { reason: 'send_exactly_one' } })
+    const extra = Object.keys(b).filter(k => !['product_id', choice, 'source'].includes(k))
+    if (extra.length || typeof b.product_id !== 'string' || (!byFace && (typeof b.package_id !== 'string' || b.package_id.length > 256)))
       return perr(422, 'INPUT_REQUIRED', { fields: extra.length ? extra : typeof b.product_id !== 'string' ? ['product_id'] : ['package_id'] })
+    // Format only here (currency rules and the grid are checked against the live detail).
+    if (byFace && canonicalFace(b.face_amount, '') === null) return perr(422, 'INPUT_REQUIRED', { fields: ['face_amount'], reason: 'format' })
     const products = catalogProducts(this.env)
     let product = products.find(p => p.product_id === b.product_id)
     if (!product) { const o = await this.openListed(b.product_id); if (o) product = openProductOf(o) }
     if (!product) return perr(422, 'INPUT_REQUIRED', { fields: ['product_id'], allowed: { product_id: products.map(p => p.product_id) } })
     const src = await this.checkSource(b.source)
     if (!src.ok) return perr(422, 'UNSUPPORTED_SOURCE', { fields: ['source'], allowed: allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }) })
-    const source = src.source, packageId = b.package_id
+    const source = src.source, packageId = byFace ? '' : b.package_id as string
+    const requestedFace = byFace ? canonicalFace(b.face_amount, '') : null
     // Funder-only precheck BEFORE any eligibility call, slot, invoice or
     // Intents call. Answered from cached catalog data only (no outbound call).
-    const cachedFace = (await this.detail(product, true))?.detail.packages.find(x => x.package_id === packageId)?.face_amount ?? null
+    const cachedFace = byFace ? requestedFace : (await this.detail(product, true))?.detail.packages.find(x => x.package_id === packageId)?.face_amount ?? null
     // Before the supplier invoice, local face values have no USDC units.
     const pre = funderPrecheck(this.env, 1n)
-    if (!pre.ok) return this.indicative(product, packageId, cachedFace, source, 'purchase_paused')
-    if (!this.purchasable(product)) return this.indicative(product, packageId, cachedFace, source, 'browse_only')
+    if (!pre.ok) return this.indicative(product, packageId, cachedFace, source, 'purchase_paused', byFace)
+    if (!this.purchasable(product)) return this.indicative(product, packageId, cachedFace, source, 'browse_only', byFace)
     const buyer = await this.eligibleBuyer(ctx)
     if (!buyer) return perr(404, 'NOT_FOUND')
     if (await publicOrderLimitReached(this.store, this.env, ctx.owner, now()))
-      return this.indicative(product, packageId, cachedFace, source, 'order_limit_reached')
+      return this.indicative(product, packageId, cachedFace, source, 'order_limit_reached', byFace)
     // Open catalog: always a fresh recheck, never the cached list or detail.
     const d = product.brand === 'OPEN' ? await this.openRecheck(product).then(detail => detail && { detail, observed: now() }) : await this.detail(product)
-    if (!d) return this.indicative(product, packageId, cachedFace, source, 'inventory_unknown')
-    const pkg = d.detail.packages.find(x => x.package_id === packageId)
+    if (!d) return this.indicative(product, packageId, cachedFace, source, 'inventory_unknown', byFace)
     const cfg = pilotConfig(this.env)!
     const inCap = (face: string) => product.face_currency !== 'USD' || parseUsdcAtomic(face) <= cfg.maxFaceAtomic
-    if (!pkg || !inCap(pkg.face_amount)) {
-      return perr(422, 'INPUT_REQUIRED', { fields: ['package_id'], allowed: { package_id: d.detail.packages.filter(x => inCap(x.face_amount)).map(x => x.package_id) } })
+    let pick: { package_id: string; face_amount: string; custom?: true }
+    if (byFace) {
+      // A face amount equal to an orderable package buys that package (same
+      // card value); anything else must lie on the offered range grid.
+      const range = this.offeredRange(product, d.detail)
+      const face = canonicalFace(b.face_amount, product.face_currency)
+      const pkgSame = face === null ? undefined : d.detail.packages.find(x => x.face_amount === face && inCap(x.face_amount))
+      const check = checkFaceAmount(b.face_amount, range, product.face_currency)
+      if (pkgSame) pick = pkgSame
+      else if (check.ok && inCap(check.face)) pick = { package_id: '', face_amount: check.face, custom: true }
+      else return perr(422, 'INPUT_REQUIRED', { fields: ['face_amount'], reason: check.ok ? 'above_max' : check.reason,
+        allowed: { ...range && { range: { ...range, currency: product.face_currency } }, face_amount: d.detail.packages.filter(x => inCap(x.face_amount)).map(x => x.face_amount) } })
+    } else {
+      const pkg = d.detail.packages.find(x => x.package_id === packageId)
+      if (!pkg || !inCap(pkg.face_amount)) {
+        return perr(422, 'INPUT_REQUIRED', { fields: ['package_id'], allowed: { package_id: d.detail.packages.filter(x => inCap(x.face_amount)).map(x => x.package_id) } })
+      }
+      pick = pkg
     }
-    const attempt = await this.openInvoice(ctx.owner, buyer.wallet, product, pkg)
+    const isCustom = pick.custom === true, pickId = pick.package_id
+    const attempt = await this.openInvoice(ctx.owner, buyer.wallet, product, pick)
     if (attempt === 'rate') return perr(429, 'RATE_LIMITED', {}, { 'Retry-After': '3600' })
-    if (attempt === 'limit') return this.indicative(product, packageId, pkg.face_amount, source, 'order_limit_reached')
-    if (!attempt || !attempt.invoice) return this.indicative(product, packageId, pkg.face_amount, source, 'supplier_unavailable')
+    if (attempt === 'limit') return this.indicative(product, pickId, pick.face_amount, source, 'order_limit_reached', isCustom)
+    if (!attempt || !attempt.invoice) return this.indicative(product, pickId, pick.face_amount, source, 'supplier_unavailable', isCustom)
+    // The frozen attempt must be exactly what was asked for (never another value).
+    if (attempt.face !== pick.face_amount || attempt.selection.faceValue !== pick.face_amount || !!attempt.custom !== isCustom || attempt.package_id !== pickId)
+      return this.indicative(product, pickId, pick.face_amount, source, 'supplier_unavailable', isCustom)
     const inv = attempt.invoice, invAtomic = parseUsdcAtomic(inv.amount)
     if (invAtomic > BITREFILL_MAX_USDC_ATOMIC || (product.face_currency !== 'USD' && invAtomic > cfg.maxFaceAtomic))
-      return this.indicative(product, packageId, pkg.face_amount, source, 'limit_exceeded')
+      return this.indicative(product, pickId, pick.face_amount, source, 'limit_exceeded', isCustom)
     const pricedFunder = funderPrecheck(this.env, invAtomic)
-    if (!pricedFunder.ok) return this.indicative(product, packageId, pkg.face_amount, source, 'purchase_paused')
+    if (!pricedFunder.ok) return this.indicative(product, pickId, pick.face_amount, source, 'purchase_paused', isCustom)
     const fee = computeServiceFeeAtomic(invAtomic, BITREFILL_FEE_BPS)
     const pricing: Pricing = { supplier: formatUsdcAtomic(invAtomic), fee: formatUsdcAtomic(fee), fee_bps: BITREFILL_FEE_BPS, total: formatUsdcAtomic(invAtomic + fee) }
     const payBy = Date.parse(inv.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS
@@ -652,10 +750,11 @@ export class PurchaseLedger {
       // before 2026-12-15 is replaced, not handed out again).
       if (old && old.expires_at > now() && old.pricing.fee_bps === BITREFILL_FEE_BPS) return old
       const q: Quote = {
-        quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: pkg.package_id,
-        face: { amount: pkg.face_amount, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
+        quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: attempt.package_id,
+        face: { amount: attempt.face, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
         pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, payBy - PURCHASE_MIN_PAY_WINDOW_MS)), funder: pricedFunder.funder,
         ...product.brand === 'OPEN' && { open: { country: product.billing_country, currency: product.face_currency, name: brandLabel(product) } },
+        ...attempt.custom && { custom: true as const },
       }
       await tx.put({ ['pq:' + q.quote_id]: q, [dedupe]: q.quote_id })
       return q
@@ -670,8 +769,9 @@ export class PurchaseLedger {
    * Each open invoice holds one pilot slot until it is ordered (the slot then
    * belongs to the order) or it can no longer be ordered (released).
    */
-  private async openInvoice(owner: string, wallet: string, p: ApprovedProduct, pkg: { package_id: string; face_amount: string }): Promise<Attempt | null | 'rate' | 'limit'> {
-    const key = owner + '|' + p.product_id + '|' + pkg.package_id
+  private async openInvoice(owner: string, wallet: string, p: ApprovedProduct, pkg: { package_id: string; face_amount: string; custom?: true }): Promise<Attempt | null | 'rate' | 'limit'> {
+    // Custom amounts key on the canonical face value ('=' never starts a package id).
+    const key = owner + '|' + p.product_id + '|' + (pkg.custom ? '=' + pkg.face_amount : pkg.package_id)
     const reuse = async () => {
       const id = await this.store.get<string>('pinv-active:' + key)
       const a = id ? await this.store.get<Attempt>('pinv:' + id) : undefined
@@ -702,8 +802,11 @@ export class PurchaseLedger {
           open--
         }
         if (open >= PURCHASE_MAX_OPEN_INVOICES_PER_BUYER || (!publicGiftOrders(this.env) && await this.host.slotFull(s))) return 'limit' as const
-        const a: Attempt = { id: crypto.randomUUID(), owner, wallet, product_id: p.product_id, package_id: pkg.package_id, face: pkg.face_amount, face_currency: p.face_currency,
-          selection: { productId: p.product_id, faceValue: pkg.face_amount, faceCurrency: p.face_currency, packageId: pkg.package_id }, state: 'attempting', created: t }
+        // Custom amount: no package id, so the supplier invoice is created for
+        // exactly this value and its line is verified against it.
+        const a: Attempt = { id: crypto.randomUUID(), owner, wallet, product_id: p.product_id, package_id: pkg.custom ? '' : pkg.package_id, face: pkg.face_amount, face_currency: p.face_currency,
+          selection: pkg.custom ? { productId: p.product_id, faceValue: pkg.face_amount, faceCurrency: p.face_currency } : { productId: p.product_id, faceValue: pkg.face_amount, faceCurrency: p.face_currency, packageId: pkg.package_id },
+          state: 'attempting', created: t, ...pkg.custom && { custom: true as const } }
         await tx.put({ ['pinv:' + a.id]: a, ['pinv-active:' + key]: a.id, ['pinv-owner:' + owner]: [...mine, a.id].slice(-20), [hour]: { w, n: hn + 1 }, [day]: dn + 1,
           ...!publicGiftOrders(this.env) && { 'pilot-slots': [...(await tx.get<string[]>('pilot-slots') ?? []), 'pq:' + a.id] }, 'pinv-open': [...(await tx.get<string[]>('pinv-open') ?? []), a.id] })
         if ((await tx.getAlarm()) === null) await tx.setAlarm(t + 60_000)
@@ -798,12 +901,23 @@ export class PurchaseLedger {
     if (!buyer) return perr(404, 'NOT_FOUND')
     const product = pinnedProduct ?? openProduct
     if (!product) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
+    // A custom amount quote is ordered only while custom amounts are on, and
+    // only for exactly the attempt it froze (value, no package).
+    if (q.custom && (!customAmountEnabled(this.env) || !attempt.custom || attempt.package_id !== '' || attempt.selection.packageId !== undefined ||
+      attempt.face !== q.face.amount || attempt.selection.faceValue !== q.face.amount)) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
+    if (!q.custom && attempt.custom) return requote('quote_not_payable')
     if (openProduct) {
       // Order-time recheck (fresh detail + exclusion list): the product must
       // still be admitted with the shown country and currency, and the quoted
-      // package must still be an in-stock fixed package at the quoted face.
+      // package must still be an in-stock fixed package at the quoted face
+      // (custom amount: still on the offered range grid).
       const fresh = await this.openRecheck(openProduct)
-      if (!fresh || !fresh.packages.some(x => x.package_id === q.package_id && x.face_amount === q.face.amount)) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
+      if (!fresh || !(q.custom ? this.customStillValid(openProduct, fresh, q.face.amount) : fresh.packages.some(x => x.package_id === q.package_id && x.face_amount === q.face.amount)))
+        return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
+    } else if (q.custom) {
+      // Pinned product, custom amount: a fresh detail read (never the cache).
+      const fresh = await this.freshPinnedDetail(product)
+      if (!fresh || fresh.status !== 'available' || !this.customStillValid(product, fresh, q.face.amount)) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
     }
     const t = now()
     const outcome = await this.store.transaction(async tx => {
@@ -830,7 +944,7 @@ export class PurchaseLedger {
       const o: FunderOrder = {
         settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet: buyer.wallet, created: t, changed: t, state: 'opening',
         claim_mode: ctx.kind === 'guest' ? 'guest' : 'passkey', claim_keys: [], quote_id: q.quote_id,
-        product: { product_id: product.product_id, brand: brandLabel(product), country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id },
+        product: { product_id: product.product_id, brand: brandLabel(product), country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id, ...q.custom && { custom: true as const } },
         selection: a.selection, invoice: a.invoice, pricing: q.pricing, source: q.source, funder: q.funder,
         intents_order_id: 'bitrefill_' + a.invoice.invoice_id, createAttempted: true, createAttemptedAt: t,
         payout: { status: 'none' }, supplier_settlement: 'none',
@@ -1153,7 +1267,8 @@ export class PurchaseLedger {
           : payment_status === 'expired' ? { type: 'requote' }
             : fulfillment_status === 'completed' ? { type: 'none' } : { type: 'wait', poll_after_seconds: 15 }
     return {
-      order_id: o.order_id, product_id: o.product.product_id, brand: o.product.brand, country: o.product.country, package_id: o.product.package_id,
+      order_id: o.order_id, product_id: o.product.product_id, brand: o.product.brand, country: o.product.country, package_id: o.product.custom ? null : o.product.package_id,
+      ...o.product.custom && { amount_type: 'custom' },
       face: { amount: o.product.face_amount, currency: o.product.face_currency },
       total: { amount: o.pricing.total, currency: 'USDC' }, service_fee: { amount: o.pricing.fee, currency: 'USDC', bps: o.pricing.fee_bps },
       payment_status, ...o.funding_verified && o.paid_amount && { paid: { amount: o.paid_amount, currency: o.payment?.tokenSymbol ?? 'USDC' } },
