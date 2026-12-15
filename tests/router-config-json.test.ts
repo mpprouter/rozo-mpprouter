@@ -38,6 +38,8 @@ const MOVED: Record<string, string> = {
   GIFT_PUBLIC_ORDERS_ENABLED: 'true',
   GIFT_PURCHASE_PRODUCTS: 'grabfood-thailand,netflix-united-arab-emirates,netflix-australia,netflix-brazil,netflix-switzerland,netflix-colombia,netflix-eu,netflix-france,netflix-united-kingdom,netflix-mexico,netflix-poland,netflix-saudi-arabia,netflix-usa,netflix-south-africa,steam-united-arab-emirates,steam-brazil,steam-chile,steam-colombia,steam-hong-kong,steam-indonesia,steam-india,steam-kuwait,steam-mexico,steam-malaysia,steam-peru,steam-philippines,steam-poland,steam-singapore,steam-thailand,steam-taiwan,steam-usa,steam-uruguay,steam-vietnam,steam-south-africa,openai-usa',
   BITREFILL_FUNDER_SEND_ENABLED: 'true',
+  // Added 2026-12-15: open gift card catalog (founder).
+  GIFT_OPEN_CATALOG_ENABLED: 'true',
   // Added 2026-12-09: XMR Beta mode switch, off until the launch is approved.
   XMR_BETA_MODE: 'on',
   PLAYGROUND_ENABLED: 'true',
@@ -52,7 +54,7 @@ const MOVED: Record<string, string> = {
 
 // Money caps and the fee in these groups stay individual [vars] on purpose.
 const KEPT_INDIVIDUAL: Record<string, string> = {
-  GIFT_PILOT_MAX_FACE_USD: '120',
+  GIFT_PILOT_MAX_FACE_USD: '250',
   GIFT_PILOT_MAX_ORDERS: '10',
   GIFT_PILOT_FEE_BPS: '0',
   PLAYGROUND_GLOBAL_CAP_USD: '200',

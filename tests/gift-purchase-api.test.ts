@@ -108,7 +108,9 @@ function makeKv() {
 async function fixture(over: Record<string, unknown> = {}) {
   const calls: Record<string, number> = {}
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
-  const bitrefill = { invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string> }
+  const bitrefill = { invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string>,
+    // Open catalog: list pages by country (gift card filter / exclusion filter), dynamic product details, supplier USDC amounts.
+    list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string> }
   const intents = { sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
@@ -122,16 +124,29 @@ async function fixture(over: Record<string, unknown> = {}) {
     const raw = init?.body ? String(init.body) : ''
     const body = raw && raw.startsWith('{') ? JSON.parse(raw) : undefined
     if (url.origin === 'https://api.bitrefill.com') {
+      if (url.pathname === '/v2/products') {
+        const c = url.searchParams.get('country')!, cats = url.searchParams.get('category')!.split(','), start = Number(url.searchParams.get('start')), limit = Number(url.searchParams.get('limit'))
+        const exclusion = cats.includes('payment-cards')
+        count(exclusion ? 'bitrefill:list-excluded' : 'bitrefill:list')
+        expect(method).toBe('GET')
+        expect(init?.redirect).toBe('error')
+        if (bitrefill.listFails) return new Response(null, { status: 502 })
+        const rows = (exclusion ? bitrefill.excluded[c] : bitrefill.list[c]) ?? []
+        return Response.json({ meta: { start, limit }, data: rows.slice(start, start + limit) })
+      }
+      const dyn = bitrefill.dynamic.get(url.pathname.replace('/v2/products/', ''))
+      if (dyn && url.pathname.startsWith('/v2/products/')) { count('bitrefill:product'); count('bitrefill:dynamic-detail'); return Response.json({ data: structuredClone(dyn) }) }
       const b = mockProducts.find(x => url.pathname === '/v2/products/' + x.product)
       if (b) { count('bitrefill:product'); return Response.json({ data: { id: b.product, name: b.name, country_code: bitrefill.detailCountry[b.product] ?? (b === VIETNAM ? 'VN' : 'US'), currency: b === VIETNAM ? 'VND' : 'USD', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: b.packages.map(([package_id, value]) => ({ package_id, value })) } }) }
       if (url.pathname === '/v2/products/search') { count('bitrefill:search'); return bitrefill.searchFails ? new Response(null, { status: 502 }) : Response.json({ data: SEARCH }) }
       if (url.pathname === '/v2/invoices' && method === 'POST') {
         count('bitrefill:invoice')
-        const p = body.products[0], b2 = mockProducts.find(x => x.product === p.product_id)!
+        const p = body.products[0], d = bitrefill.dynamic.get(p.product_id)
+        const b2 = d ? { product: d.id, packages: d.packages.map((x: any) => [x.id ?? x.package_id, x.value]) as [string, number][] } : mockProducts.find(x => x.product === p.product_id)!
         const value = String(b2.packages.find(([id]) => id === p.package_id)![1])
         const id = crypto.randomUUID()
-        const supplierAmount = b2 === VIETNAM ? '4.25' : value + '.5'
-        const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: b2 === VIETNAM ? 'VND' : 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: supplierAmount, amount_base: Number(supplierAmount) * 1e6, decimals: 6, expires_at: new Date(Date.now() + 3600000).toISOString(), status: 'unpaid', address: SINK } }
+        const supplierAmount = d ? bitrefill.dynamicAmount[d.id] ?? value + '.5' : b2 === VIETNAM ? '4.25' : value + '.5'
+        const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: d ? d.currency : b2 === VIETNAM ? 'VND' : 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: supplierAmount, amount_base: Number(supplierAmount) * 1e6, decimals: 6, expires_at: new Date(Date.now() + 3600000).toISOString(), status: 'unpaid', address: SINK } }
         bitrefill.invoices.set(id, inv)
         return Response.json({ data: inv })
       }
@@ -1330,5 +1345,179 @@ describe('guest pilot ownership', () => {
     expect((await f.api('POST', reveal, { cred: alice, body: {} })).status).toBe(404)
     expect(f.order(o.order_id).delivery).toBeUndefined()
     expect(logs.join('\n')).not.toContain(FAKE_CODE)
+  })
+})
+
+describe('open gift card catalog (GIFT_OPEN_CATALOG_ENABLED)', () => {
+  const amazon = (over: Record<string, unknown> = {}) => ({ id: 'amazon-usa', name: 'Amazon.com USA', country_code: 'US', currency: 'USD', recipient_type: 'none', in_stock: true,
+    packages: [25, 100, 250, 250.01, 500].map(v => ({ id: 'amazon-usa<&>' + v, value: v })), range: { min: 5, max: 2000, step: 0.01 }, ...over })
+  const visa = { id: 'vanilla-visa-usa', name: 'Vanilla Visa USA', country_code: 'US', currency: 'USD', recipient_type: 'none', in_stock: true, packages: [{ id: 'v<&>50', value: 50 }] }
+  const hidden = { id: 'prepaid-hidden-usa', name: 'Shop Card USA', country_code: 'US', currency: 'USD', recipient_type: 'none', in_stock: true, packages: [{ id: 'h<&>50', value: 50 }] }
+  const phone = { id: 'att-usa', name: 'AT&T Refill', country_code: 'US', currency: 'USD', recipient_type: 'phone_number', in_stock: true, packages: [{ id: 'a<&>10', value: 10 }] }
+  const steamAgain = { id: 'steam-usa', name: 'Different Name USA', country_code: 'US', currency: 'USD', recipient_type: 'none', in_stock: true, packages: [{ id: 'steam-usa<&>20', value: 20 }] }
+  const zalando = { id: 'zalando-germany', name: 'Zalando Germany', country_code: 'DE', currency: 'EUR', recipient_type: 'none', in_stock: true, packages: [{ id: 'zalando-germany<&>200', value: 200 }] }
+  async function open(over: Record<string, unknown> = {}) {
+    const f = await fixture({ GIFT_OPEN_CATALOG_ENABLED: 'true', GIFT_PILOT_MAX_FACE_USD: '250', GIFT_PUBLIC_ORDERS_ENABLED: 'true', ...over })
+    f.bitrefill.list.US = [amazon(), visa, hidden, phone, steamAgain]
+    f.bitrefill.excluded.US = [hidden]
+    f.bitrefill.list.DE = [zalando]
+    f.bitrefill.dynamic.set('amazon-usa', amazon())
+    f.bitrefill.dynamic.set('zalando-germany', zalando)
+    await f.bind()
+    return f
+  }
+  const AMAZON: Brand = { product: 'amazon-usa', name: 'Amazon.com USA', packages: [], pick: 'amazon-usa<&>100', face: '100' }
+
+  it('switch off: the catalog is byte for byte today (no list call, new parameters ignored)', async () => {
+    const base = await fixture()
+    await base.bind()
+    const before = (await base.api('GET', '/v1/catalog?country=US')).text
+    expect(JSON.parse(before).items).toHaveLength(2)
+    for (const off of [undefined, 'false', 'TRUE', '1']) {
+      vi.restoreAllMocks()
+      const f = await fixture({ GIFT_OPEN_CATALOG_ENABLED: off })
+      await f.bind()
+      f.bitrefill.list.US = [amazon()]
+      expect((await f.api('GET', '/v1/catalog?country=US')).text.replace(/"observed_at":"[^"]*"/g, '')).toBe(before.replace(/"observed_at":"[^"]*"/g, ''))
+      const ignored = (await f.api('GET', '/v1/catalog?country=US&q=amazon&limit=1&cursor=5')).json
+      expect(Object.keys(ignored)).toEqual(['items'])
+      expect(ignored.items.map((x: any) => x.product_id)).toEqual(['netflix-usa', 'steam-usa'])
+      expect((await f.api('GET', '/v1/catalog/amazon-usa')).status).toBe(404)
+      expect((await f.api('POST', '/v1/quotes', { body: quoteBody(AMAZON) })).status).toBe(422)
+      expect(f.calls['bitrefill:list'] ?? 0).toBe(0)
+    }
+  })
+
+  it('lists pinned first, then sellable dynamic cards; exclusions, recipient products and pinned duplicates are refused', async () => {
+    const f = await open()
+    const r = await f.api('GET', '/v1/catalog?country=US')
+    expect(r.status).toBe(200)
+    expect(r.json.items.map((x: any) => x.product_id)).toEqual(['netflix-usa', 'steam-usa', 'amazon-usa'])
+    expect(r.json.items[1].brand).toBe('Steam')
+    expect(r.json.items[2]).toEqual({ product_id: 'amazon-usa', brand: 'Amazon.com USA', category: 'gift_card', country: 'US', face_currency: 'USD', inventory_status: 'available',
+      observed_at: new Date(Date.now()).toISOString(), purchase_status: 'buyable' })
+    expect(r.json).toMatchObject({ total: 3, next_cursor: null })
+    expect(JSON.stringify(r.json).toLowerCase()).not.toContain('bitrefill')
+    // A second read within the TTL is served from cache.
+    const calls = f.calls['bitrefill:list']
+    await f.api('GET', '/v1/catalog?country=US')
+    expect(f.calls['bitrefill:list']).toBe(calls)
+    // q, limit and cursor.
+    expect((await f.api('GET', '/v1/catalog?country=US&q=amaz')).json.items.map((x: any) => x.product_id)).toEqual(['amazon-usa'])
+    const p1 = await f.api('GET', '/v1/catalog?country=US&limit=2')
+    expect(p1.json.items).toHaveLength(2)
+    expect(p1.json.next_cursor).toBe('2')
+    const p2 = await f.api('GET', '/v1/catalog?country=US&limit=2&cursor=2')
+    expect(p2.json.items.map((x: any) => x.product_id)).toEqual(['amazon-usa'])
+    expect(p2.json.next_cursor).toBeNull()
+    // Without a country only pinned products are listed.
+    expect((await f.api('GET', '/v1/catalog')).json.items.every((x: any) => x.product_id !== 'amazon-usa')).toBe(true)
+    for (const bad of ['country=USA', 'limit=0', 'limit=101', 'cursor=-1', 'q=' + 'a'.repeat(65)])
+      expect((await f.api('GET', '/v1/catalog?' + bad)).status, bad).toBe(422)
+  })
+
+  it('pinned products keep working when the supplier list is down', async () => {
+    const f = await open()
+    f.bitrefill.listFails = true
+    const r = await f.api('GET', '/v1/catalog?country=US')
+    expect(r.json.items.map((x: any) => x.product_id)).toEqual(['netflix-usa', 'steam-usa'])
+    await buy(f, BRANDS[0])
+  })
+
+  it('dynamic product: detail lists only fixed packages under the 250 cap; quote and order at fee 0 charge the supplier invoice amount', async () => {
+    const f = await open()
+    await f.api('GET', '/v1/catalog?country=US')
+    const d = await f.api('GET', '/v1/catalog/amazon-usa')
+    expect(d.status).toBe(200)
+    expect(d.json.packages.map((x: any) => x.face_amount)).toEqual(['25', '100', '250'])
+    f.bitrefill.dynamicAmount['amazon-usa'] = '99.1'
+    const { q, o } = await buy(f, AMAZON)
+    expect(q).toMatchObject({ face: { amount: '100', currency: 'USD' }, supplier: { amount: '99.1' }, service_fee: { amount: '0', bps: 0 }, total: { amount: '99.1' } })
+    expect(o).toMatchObject({ product_id: 'amazon-usa', brand: 'Amazon.com USA', country: 'US', total: { amount: '99.1' } })
+    expect(f.rowOf(o.order_id).destination.amount).toBe('99.1')
+    expect(f.order(o.order_id).product.brand).toBe('Amazon.com USA')
+  })
+
+  it('cap 250: 250 is orderable, 250.01 is refused (USD face); non-USD uses the supplier invoice amount', async () => {
+    const f = await open()
+    await f.api('GET', '/v1/catalog?country=US')
+    const ok = await f.api('POST', '/v1/quotes', { body: quoteBody(AMAZON, undefined, 'amazon-usa<&>250') })
+    expect(ok.json).toMatchObject({ status: 'payable', face: { amount: '250' } })
+    const over = await f.api('POST', '/v1/quotes', { body: quoteBody(AMAZON, undefined, 'amazon-usa<&>250.01') })
+    expect(over.status).toBe(422)
+    expect(over.json.allowed.package_id).not.toContain('amazon-usa<&>250.01')
+    await f.api('GET', '/v1/catalog?country=DE')
+    const Z: Brand = { product: 'zalando-germany', name: '', packages: [], pick: 'zalando-germany<&>200', face: '200' }
+    f.bitrefill.dynamicAmount['zalando-germany'] = '250'
+    expect((await f.api('POST', '/v1/quotes', { body: quoteBody(Z) })).json).toMatchObject({ status: 'payable', supplier: { amount: '250' } })
+    const g = await open()
+    await g.api('GET', '/v1/catalog?country=DE')
+    g.bitrefill.dynamicAmount['zalando-germany'] = '250.01'
+    expect((await g.api('POST', '/v1/quotes', { body: quoteBody(Z) })).json).toMatchObject({ status: 'indicative', reason: 'limit_exceeded' })
+  })
+
+  it('public clamp is 250 even when the configured cap is higher', async () => {
+    const f = await open({ GIFT_PILOT_MAX_FACE_USD: '300' })
+    await f.api('GET', '/v1/catalog?country=US')
+    expect((await f.api('GET', '/v1/catalog/amazon-usa')).json.packages.map((x: any) => x.face_amount)).toEqual(['25', '100', '250'])
+  })
+
+  it.each([
+    ['excluded category on the detail', (f: F) => f.bitrefill.dynamic.set('amazon-usa', amazon({ categories: ['payment-cards'] }))],
+    ['now on the exclusion list', (f: F) => { f.bitrefill.excluded.US = [amazon()] }],
+    ['out of stock', (f: F) => f.bitrefill.dynamic.set('amazon-usa', amazon({ in_stock: false }))],
+    ['country changed', (f: F) => f.bitrefill.dynamic.set('amazon-usa', amazon({ country_code: 'CA' }))],
+    ['currency changed', (f: F) => f.bitrefill.dynamic.set('amazon-usa', amazon({ currency: 'CAD' }))],
+    ['needs a recipient', (f: F) => f.bitrefill.dynamic.set('amazon-usa', amazon({ recipient_type: 'email' }))],
+    ['renamed to a prepaid card', (f: F) => f.bitrefill.dynamic.set('amazon-usa', amazon({ name: 'Amazon Prepaid Visa' }))],
+    ['operator denylist', (f: F) => { f.env.GIFT_OPEN_CATALOG_DENYLIST = 'amazon-usa' }],
+  ])('order-time recheck refuses a product that changed since listing: %s', async (_, change) => {
+    const f = await open()
+    await f.api('GET', '/v1/catalog?country=US')
+    // Between quote and order.
+    const q = await f.api('POST', '/v1/quotes', { body: quoteBody(AMAZON) })
+    expect(q.json.status).toBe('payable')
+    const invoices = f.calls['bitrefill:invoice']
+    change(f)
+    const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    expect(o.status).toBe(503)
+    expect(o.json).toMatchObject({ error: 'PURCHASE_PAUSED' })
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+    // A new quote is refused before any supplier invoice.
+    const again = await f.api('POST', '/v1/quotes', { body: quoteBody(AMAZON, undefined, 'amazon-usa<&>25') })
+    expect(again.json.status === 'indicative' || again.status === 422).toBe(true)
+    expect(f.calls['bitrefill:invoice']).toBe(invoices)
+  })
+
+  it('kill switches: switch off after quoting, and GIFT_NEW_ORDERS_PAUSED', async () => {
+    const f = await open()
+    await f.api('GET', '/v1/catalog?country=US')
+    const q = await f.api('POST', '/v1/quotes', { body: quoteBody(AMAZON) })
+    f.env.GIFT_OPEN_CATALOG_ENABLED = 'false'
+    expect((await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })).json).toMatchObject({ error: 'PURCHASE_PAUSED', reason: 'browse_only' })
+    f.env.GIFT_OPEN_CATALOG_ENABLED = 'true'
+    f.env.GIFT_NEW_ORDERS_PAUSED = 'true'
+    expect((await f.api('POST', '/v1/quotes', { body: quoteBody(AMAZON) })).json).toMatchObject({ status: 'indicative', reason: 'purchase_paused' })
+    expect((await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })).status).toBe(503)
+  })
+
+  it('budget exhausted: stale cache is served without supplier calls; invalid countries never reach the supplier or storage', async () => {
+    // Anonymous public catalog (the rozo.ai guest proxy case).
+    const f = await open({ GIFT_CATALOG_PUBLIC: 'true' })
+    const anon = (path: string) => f.api('GET', path, { cred: null })
+    await anon('/v1/catalog?country=US')
+    const calls = f.calls['bitrefill:list']
+    at(clock + 7 * 3_600_000)
+    f.store.data.set('ocat-rate:' + new Date(clock).toISOString().slice(0, 10), 300)
+    const r = await anon('/v1/catalog?country=US')
+    expect(r.json, JSON.stringify(r.json)).toHaveProperty('items')
+    expect(r.json.items.map((x: any) => x.product_id)).toContain('amazon-usa')
+    expect(f.calls['bitrefill:list']).toBe(calls)
+    const before = f.store.data.size
+    for (const c of ['ZZ', 'QQ', 'AA'])
+      expect((await anon('/v1/catalog?country=' + c)).json.items).toEqual([])
+    expect(f.calls['bitrefill:list']).toBe(calls)
+    expect([...f.store.data.keys()].filter(k => /^ocat:(ZZ|QQ|AA)/.test(k))).toEqual([])
+    expect(f.store.data.size).toBe(before)
   })
 })

@@ -11,6 +11,7 @@
  */
 import { REGIONS } from './catalog'
 import { parseUsdcAtomic, formatUsdcAtomic } from '../routes/checkout-web-pricing'
+import { EXCLUDED_NAME, displayName } from './open-catalog'
 
 const ORIGIN='https://api.bitrefill.com'
 const SKU=/^[a-z0-9][a-z0-9_-]{0,127}$/
@@ -18,8 +19,12 @@ const FACE_CURRENCY=/^[A-Z]{3}$/
 const FACE_VALUE=/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/
 const MAX_RESPONSE=256*1024
 export type ApprovedBrand='NETFLIX'|'STEAM'|'GRABFOOD'|'OPENAI'
+/** OPEN: a dynamic open catalog product (open-catalog.ts), never pinned. */
+export type CatalogBrand=ApprovedBrand|'OPEN'
 export interface ApprovedProduct {
-  brand:ApprovedBrand
+  brand:CatalogBrand
+  /** OPEN only: the supplier product name shown to the buyer. */
+  display?:string
   billing_country:string
   face_currency:string
   product_id:string
@@ -99,6 +104,15 @@ const atomic=(v:unknown):bigint=>{
   if(a<=0n)throw Error('provider catalog unavailable')
   return a
 }
+/**
+ * Pinned brands: the brand regex (name optional, as before). OPEN: the name
+ * is required, must be displayable and must not match the exclusion pattern
+ * (identity is the id, country and currency the buyer was shown).
+ */
+function nameAdmitted(name:unknown,approved:ApprovedProduct):boolean{
+  if(approved.brand==='OPEN')return displayName(name)!==null&&!EXCLUDED_NAME.test(name as string)
+  return name===undefined||(typeof name==='string'&&BRAND_RULES[approved.brand].name.test(name))
+}
 export function parseProductInventory(response:unknown,approved:ApprovedProduct):ProductInventory{
   const product=fields(fields(response).data)
   // Official docs call the field country; draft #382 fixtures used country_code.
@@ -108,7 +122,7 @@ export function parseProductInventory(response:unknown,approved:ApprovedProduct)
   if(product.id!==approved.product_id||country!==approved.billing_country||product.currency!==approved.face_currency||
     typeof product.in_stock!=='boolean'||product.recipient_type!=='none'||
     (product.type!==undefined&&product.type!=='gift_card')||
-    (product.name!==undefined&&(typeof product.name!=='string'||!BRAND_RULES[approved.brand].name.test(product.name))))throw Error('provider catalog unavailable')
+    !nameAdmitted(product.name,approved))throw Error('provider catalog unavailable')
   const base:ProductInventory={billing_country:approved.billing_country,face_currency:approved.face_currency,face_amounts:[],status:'sold_out',price_locked:false}
   if(!product.in_stock)return base
   const values=new Set<bigint>()

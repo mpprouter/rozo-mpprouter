@@ -46,6 +46,8 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_PURCHASE_API_ENABLED` | Exactly `"true"`: the `/v1` catalog, quote, order, delegation and claim-alias paths exist. Anything else: those paths answer the Worker's ordinary text 404, as before. Also needs the live pilot config (`pilotConfig`). |
 | `GIFT_PURCHASE_PRODUCTS` | Comma-separated product ids that are `buyable` through this API, e.g. `netflix-usa,steam-usa`. A product must ALSO be an approved catalog product in `GIFT_BITREFILL_PRODUCTS_JSON`; approved but not listed here = `browse_only`. |
 | `GIFT_CATALOG_PUBLIC` | Exactly `"true"`: `GET /v1/catalog*` is anonymous and returns only the public fields. Otherwise it needs a buyer credential (401). |
+| `GIFT_OPEN_CATALOG_ENABLED` | Exactly `"true"`: the open gift card catalog (below) is on. Anything else: only pinned products, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
+| `GIFT_OPEN_CATALOG_DENYLIST` | Comma-separated product ids never listed or sold from the open catalog. Empty by default. Pinned products are not affected. |
 
 Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `brand: "STEAM"` with US/USD; Steam is NOT in the production list),
@@ -55,7 +57,8 @@ Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 / `FUNDER_T3_BACKEND`, the Passkey claim names.
 
 `purchase_status` is `buyable` only when the product is listed in
-`GIFT_PURCHASE_PRODUCTS`, the API is enabled, new orders are not paused and
+`GIFT_PURCHASE_PRODUCTS` (or is an open catalog product with the open catalog
+on and not denylisted), the API is enabled, new orders are not paused and
 the funder precheck passes.
 
 ## Public chat purchases
@@ -68,11 +71,61 @@ claims in the original browser. Clearing the browser session loses that
 credential. A payment wallet or order number alone cannot claim the card.
 
 The public mode caps each USD face value (or the supplier USDC invoice for a
-non-USD face value) at 120 USD. At most ten new orders per buyer and 100 across
+non-USD face value) at 250 USD (120 until 2026-12-15). At most ten new orders per buyer and 100 across
 the site are admitted per UTC calendar day. The shared Durable Object commits
 these counts with the order, including legacy pilot creates. Replaying an
 existing order consumes no additional quota. The switch retains the separate
 supplier-invoice abuse limits and the Bitrefill settlement capacity reservation.
+
+## Open gift card catalog
+
+Founder 2026-12-15: sell every supplier gift card that needs no recipient
+information, fixed face values only, single card cap 250 USD, excluding
+prepaid payment cards and bitcoin or crypto products. The buyer still chooses
+only the country and a fixed package. Settlement and the signer are unchanged.
+Code: `src/gift-cards/open-catalog.ts`.
+
+- Source: the supplier's documented read-only list endpoint
+  `GET /v2/products?country=CC&category=...&start=N&limit=50`, per country,
+  on first request. Two filters: a gift card category filter (games, retail,
+  food, travel, streaming and similar) and an exclusion filter
+  (`payment-cards`, `bitcoin`, `multi-brand`). Gift card filter: at most 10
+  pages (500 products) per country. Exclusion filter: if it does not end
+  within 4 pages the country is refused entirely (fail closed).
+- Cache: Durable Object storage, `ocat:<CC>` plus chunks of 100 trimmed items
+  (id, name, country, currency, in stock), 6 hours fresh, stale served on
+  supplier error, a failed refresh is retried after 15 minutes. Only ISO
+  3166-1 alpha-2 codes (plus `XI`) are ever fetched or stored.
+- Budgets per UTC day, separate from the pinned products' 500 detail reads:
+  300 list pages (browsing), 300 detail reads (browsing), 300 calls for
+  order-time rechecks. When exhausted, stale data is served and new purchases
+  of open catalog products are refused (indicative quote), pinned products
+  are unaffected.
+- Admission (`admitOpenProduct`, default deny, one reason per refusal): valid
+  product id; country equals the requested country; 3 letter currency;
+  displayable name not matching the exclusion pattern (Visa, Mastercard,
+  prepaid, virtual card, bitcoin, crypto, lightning, USDT, USDC, Binance,
+  Coinbase, PayPal, paysafecard and similar money-like vouchers, and the
+  supplier's own name); `type` (if present) is a gift card; `recipient_type`
+  exactly `none`; `categories` (if present) do not intersect the excluded or
+  non gift card slugs; returned by the gift card filter and not by the
+  exclusion filter; not on the denylist; in stock with at least one in-stock
+  fixed package. Custom amount ranges are never offered.
+- Order-time recheck: quote and order creation re-read the product detail and
+  a fresh exclusion list for its country, re-run the admission rule with the
+  id, country and currency the buyer was shown, and require the quoted
+  package to still be an in-stock fixed package. Never served from cache.
+- Pinned products (`GIFT_BITREFILL_PRODUCTS_JSON`) keep their own rules and
+  win when an id is both pinned and listed.
+- Brand label: the supplier product name, trimmed, as listed (no invented
+  names). Every item reports `category: "gift_card"`.
+- Countries: there is no country index endpoint (it would cost one supplier
+  list per country). Clients use their own ISO country list; a country with
+  no sellable card returns only its pinned products (often none).
+
+Rollback: set `GIFT_OPEN_CATALOG_ENABLED` to `"false"` in `ROUTER_CONFIG_JSON`
+and deploy. Open catalog quotes then become `browse_only` and unordered quotes
+are refused at order time; orders already created settle and claim as before.
 
 ## Funder-only precheck
 
@@ -156,7 +209,7 @@ decimal strings with a currency.
 
 | Method and path | Credential |
 | --- | --- |
-| `GET /v1/catalog?query=&country=&category=` | anonymous if public, else JWS or delegation (`catalog`) |
+| `GET /v1/catalog?q=&country=&category=&limit=&cursor=` | anonymous if public, else JWS or delegation (`catalog`). `query` is an alias of `q`. With the open catalog on the response adds `total` and `next_cursor` (null on the last page); `limit` 1 to 100, default 50 |
 | `GET /v1/catalog/{product_id}` | same |
 | `POST /v1/quotes` | JWS or delegation (`quote`) |
 | `POST /v1/orders` (`Idempotency-Key` required) | JWS or delegation (`order:create`) |
