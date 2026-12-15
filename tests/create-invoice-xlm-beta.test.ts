@@ -588,3 +588,69 @@ describe('existing-order view of a dropped XLM order', () => {
     ])).toBe(fresh)
   })
 })
+
+describe('dropped XLM order as rozo-intents-api serialises it', () => {
+  /** Caller view of an XLM order bounced by the reservation cleanup: errorCode scrubbed
+   * to payout_failed, generic bounceCode internal_error, refundStatus none, no address or memo. */
+  function droppedRow(over: Record<string, unknown> = {}, src: Record<string, unknown> = {}) {
+    return {
+      id: 'pay-xlm-dropped', appId: 'merchant_openrouter', orderId: SESSION_ID,
+      status: 'payment_bounced',
+      errorCode: 'payout_failed',
+      errorMessage: 'This payment could not be completed. Contact support with your payment ID.',
+      bounceCode: 'internal_error',
+      refundStatus: 'none',
+      type: 'exactOut',
+      createdAt: '2026-12-15T09:00:00.000Z', updatedAt: '2026-12-15T09:00:01.000Z',
+      expiresAt: FUTURE,
+      display: { title: 'OpenRouter', currency: 'USD' },
+      source: {
+        chainId: '1500', tokenSymbol: 'XLM', tokenAddress: 'native', amount: '90.1234567',
+        receiverAddress: '', receiverMemo: null, fee: '0.1',
+        senderAddress: null, txHash: null, amountReceived: null, confirmedAt: null,
+        ...src,
+      },
+      destination: { chainId: '8453', tokenSymbol: 'USDC', amount: '10.6', receiverAddress: '0x0000000000000000000000000000000000000001', txHash: null, confirmedAt: null },
+      metadata: {},
+      ...over,
+    }
+  }
+
+  it('generic bounceCode on a never-published XLM row is not funding evidence', async () => {
+    const { xlmNeverPublished, rowFundingEvidence } = await import('../src/routes/relink-guard')
+    expect(rowFundingEvidence(droppedRow())).toBe('bounceCode')
+    expect(xlmNeverPublished(droppedRow())).toBe(true)
+  })
+
+  it('any other bounce code, or received / tx / sender / refund evidence, still counts', async () => {
+    const { xlmNeverPublished } = await import('../src/routes/relink-guard')
+    expect(xlmNeverPublished(droppedRow({ bounceCode: 'underpaid' }))).toBe(false)
+    expect(xlmNeverPublished(droppedRow({ bounceCode: 'manual_review' }))).toBe(false)
+    expect(xlmNeverPublished(droppedRow({}, { amountReceived: '1' }))).toBe(false)
+    expect(xlmNeverPublished(droppedRow({}, { txHash: 'ab'.repeat(32) }))).toBe(false)
+    expect(xlmNeverPublished(droppedRow({}, { senderAddress: HUB }))).toBe(false)
+    expect(xlmNeverPublished(droppedRow({ refundStatus: 'pending' }))).toBe(false)
+    expect(xlmNeverPublished(droppedRow({}, { receiverMemo: MEMO }))).toBe(false)
+    // The generic code is only ignored on a bounced row.
+    expect(xlmNeverPublished(droppedRow({ status: 'payment_unpaid' }))).toBe(false)
+  })
+
+  it('a bill whose XLM attempt was dropped this way gets a fresh order, not ORDER_ALREADY_ACTIVE', async () => {
+    await seed(droppedRow())
+    createdSource = { chainId: '1500', tokenSymbol: 'USDC', amount: '10.6', receiverAddress: HUB, receiverMemo: '12345678' }
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: USDC })
+    expect(status).toBe(200)
+    expect(createCalls).toBe(1)
+    expect(createdIntent.orderId).not.toBe(SESSION_ID)
+    expect(json.replacesExpiredPaymentIds).toEqual(['pay-xlm-dropped'])
+    expect(checkoutCalls).toBe(0)
+  })
+
+  it('a bounced XLM row with a real bounce code still blocks the bill', async () => {
+    await seed(droppedRow({ bounceCode: 'underpaid' }))
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: USDC })
+    expect(status).toBe(409)
+    expect(json.error.code).toBe('ORDER_ALREADY_ACTIVE')
+    expect(createCalls).toBe(0)
+  })
+})
