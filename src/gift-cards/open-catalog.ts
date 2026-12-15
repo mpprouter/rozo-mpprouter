@@ -53,12 +53,15 @@ export const MAX_NAME = 80
  * utility-bill, utility-bills, Utility, Electricity, dth, TV, voip,
  * LongDistance, phone, bundles (top-ups, bills and telecom need recipient
  * data or are not gift cards), payment-cards, bitcoin, multi-brand (excluded
- * below), and other, DigitalProduct (meaning unknown).
+ * below), and other, DigitalProduct (meaning unknown). Also not included:
+ * automobiles, music, pizza, giftcard, voucher. The documentation lists them,
+ * but the live API answers HTTP 400 "Invalid category values" for the whole
+ * request when any of them is present (observed 2026-12-15).
  */
 export const GIFT_CARD_FILTER_CATEGORIES = [
   'games', 'ecommerce', 'retail', 'travel', 'food', 'apparel', 'entertainment', 'restaurants', 'health-beauty', 'gifts',
-  'experiences', 'home', 'electronics', 'groceries', 'streaming', 'automobiles', 'food-delivery', 'music', 'pets', 'flights',
-  'pharmacy', 'cruises', 'pizza', 'giftcard', 'voucher',
+  'experiences', 'home', 'electronics', 'groceries', 'streaming', 'food-delivery', 'pets', 'flights',
+  'pharmacy', 'cruises',
 ] as const
 /** Documented REST slugs queried as the exclusion filter (prepaid payment cards, bitcoin, multi-brand prepaid cards). */
 export const EXCLUSION_FILTER_CATEGORIES = ['payment-cards', 'bitcoin', 'multi-brand'] as const
