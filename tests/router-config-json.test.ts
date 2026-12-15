@@ -40,6 +40,8 @@ const MOVED: Record<string, string> = {
   BITREFILL_FUNDER_SEND_ENABLED: 'true',
   // Added 2026-12-15: open gift card catalog (founder).
   GIFT_OPEN_CATALOG_ENABLED: 'true',
+  // Added 2026-12-15: custom face amounts on supplier ranges (founder).
+  GIFT_CUSTOM_AMOUNT_ENABLED: 'true',
   // Added 2026-12-09: XMR Beta mode switch, off until the launch is approved.
   XMR_BETA_MODE: 'on',
   PLAYGROUND_ENABLED: 'true',

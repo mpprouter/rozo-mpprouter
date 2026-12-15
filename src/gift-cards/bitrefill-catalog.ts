@@ -12,6 +12,7 @@
 import { REGIONS } from './catalog'
 import { parseUsdcAtomic, formatUsdcAtomic } from '../routes/checkout-web-pricing'
 import { EXCLUDED_NAME, displayName } from './open-catalog'
+import { parseSupplierRange, type FaceRange as CustomRange } from './custom-amount'
 
 const ORIGIN='https://api.bitrefill.com'
 const SKU=/^[a-z0-9][a-z0-9_-]{0,127}$/
@@ -155,14 +156,18 @@ export interface ProductPackage {package_id:string,face_amount:string}
 export interface ProductDetail {
   status:'available'|'sold_out'
   packages:ProductPackage[]
+  /** withRange only: the supplier's validated range (unclipped), when in stock. */
+  range?:CustomRange
 }
 /**
  * Live product detail for the purchase API: the same identity checks as
  * parseProductInventory (id, country, currency, gift_card, recipient none,
  * brand name), plus the exact package_id of every in-stock fixed package.
- * Ranges are not offered (no package_id to freeze).
+ * withRange (custom amounts, custom-amount.ts): also the supplier's range,
+ * and a range-only product counts as available. Never for GrabFood (pinned
+ * to its single package). Without withRange the result is as before.
  */
-export function parseProductPackages(response:unknown,approved:ApprovedProduct):ProductDetail{
+export function parseProductPackages(response:unknown,approved:ApprovedProduct,withRange=false):ProductDetail{
   const inventory=parseProductInventory(response,approved)
   if(inventory.status!=='available')return {status:'sold_out',packages:[]}
   const product=fields(fields(response).data)
@@ -177,6 +182,8 @@ export function parseProductPackages(response:unknown,approved:ApprovedProduct):
     if(!out.has(packageId))out.set(packageId,{package_id:packageId,face_amount:face})
   }
   const packages=[...out.values()].sort((a,b)=>{const x=parseUsdcAtomic(a.face_amount),y=parseUsdcAtomic(b.face_amount);return x<y?-1:x>y?1:0})
+  const range=withRange&&approved.brand!=='GRABFOOD'?parseSupplierRange(product.range):null
+  if(range)return {status:'available',packages,range}
   return {status:packages.length?'available':'sold_out',packages}
 }
 /** Read-only GET of one product's JSON (bounded, no redirect, fixed errors). */

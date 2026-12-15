@@ -48,6 +48,7 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_CATALOG_PUBLIC` | Exactly `"true"`: `GET /v1/catalog*` is anonymous and returns only the public fields. Otherwise it needs a buyer credential (401). |
 | `GIFT_OPEN_CATALOG_ENABLED` | Exactly `"true"`: the open gift card catalog (below) is on. Anything else: only pinned products, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 | `GIFT_OPEN_CATALOG_DENYLIST` | Comma-separated product ids never listed or sold from the open catalog. Empty by default. Pinned products are not affected. |
+| `GIFT_CUSTOM_AMOUNT_ENABLED` | Exactly `"true"`: custom face amounts on supplier ranges (below). Anything else: fixed packages only, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 
 Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `brand: "STEAM"` with US/USD; Steam is NOT in the production list),
@@ -110,7 +111,8 @@ Code: `src/gift-cards/open-catalog.ts`.
   exactly `none`; `categories` (if present) do not intersect the excluded or
   non gift card slugs; returned by the gift card filter and not by the
   exclusion filter; not on the denylist; in stock with at least one in-stock
-  fixed package. Custom amount ranges are never offered.
+  fixed package (or, with `GIFT_CUSTOM_AMOUNT_ENABLED` on, a valid supplier
+  range; see "Custom face amounts").
 - Order-time recheck: quote and order creation re-read the product detail and
   a fresh exclusion list for its country, re-run the admission rule with the
   id, country and currency the buyer was shown, and require the quoted
@@ -126,6 +128,62 @@ Code: `src/gift-cards/open-catalog.ts`.
 Rollback: set `GIFT_OPEN_CATALOG_ENABLED` to `"false"` in `ROUTER_CONFIG_JSON`
 and deploy. Open catalog quotes then become `browse_only` and unordered quotes
 are refused at order time; orders already created settle and claim as before.
+
+## Custom face amounts
+
+Founder 2026-12-15: "the backend should not be limited to fixed values;
+whatever the supplier supports, we support." Switch:
+`GIFT_CUSTOM_AMOUNT_ENABLED` (exactly `"true"`). Code:
+`src/gift-cards/custom-amount.ts`.
+
+- Source: the product detail's `range { min, max, step }` (the supplier's
+  `price_rate` is ignored; the quote is the only price). Valid only when all
+  three are positive decimals with at most 2 decimals, `max >= min` and
+  `max` is on the grid from `min`. Zero-decimal currencies (JPY, KRW, VND,
+  CLP and the other ISO 4217 currencies without minor units) also need an
+  integer `min` and `step`. Never offered for GrabFood.
+- Catalog detail adds `range: { min, max, step, currency }`, already clipped:
+  for USD cards `max` is lowered onto the grid at or below the USD face cap
+  (250); if that falls below `min` no range is offered. Non-USD cards are not
+  clipped (their USDC price is known only from the supplier invoice); the
+  USDC invoice caps are checked at quote time exactly as for packages.
+  `packages` is unchanged. `purchase_schema` then requires `product_id` and
+  `source` plus exactly one of `package_id` (enum) and `face_amount`
+  (`oneOf`); `face_amount` carries `x-minimum`, `x-maximum`, `x-step` and a
+  description of the grid (min + n * step).
+- Quote: `{ product_id, face_amount, source }` with `face_amount` a decimal
+  string. Sending both or neither of `package_id` and `face_amount` is
+  `422 INPUT_REQUIRED` with `fields: ["package_id", "face_amount"]` and
+  `reason: "send_exactly_one"`. Invalid amounts are `422 INPUT_REQUIRED`,
+  `fields: ["face_amount"]`, `reason` one of `format` (not a string, not a
+  plain positive decimal, more than 2 decimals, fractional for a
+  zero-decimal currency), `below_min`, `above_max`, `off_grid`, `no_range`;
+  `allowed` lists the offered `range` and the orderable package face values.
+  Integer math only (6 fractional digits). An amount equal to an orderable
+  package's face value buys that package (same card value, same open
+  invoice as the `package_id` path). Otherwise the supplier invoice is
+  created with `value` and no package, and the invoice line must report the
+  same product, currency and value (else no quote). The quote, order and
+  order view show `package_id: null` and `amount_type: "custom"`.
+- Freezing: the supplier invoice attempt records the face value and the
+  custom marker; one open invoice per buyer, product and canonical face
+  value (`25` and `25.00` share it). The order pays exactly the frozen
+  invoice amount in USDC (fee 0), never the face value.
+- Order time: a custom quote is refused (`503 PURCHASE_PAUSED`,
+  `product_unavailable`) when the switch is off, when the frozen attempt
+  differs from the quote, or when a fresh product detail read (never the
+  cache; open catalog products also rerun admission and the exclusion list)
+  no longer offers the value on the range grid or as an in-stock package.
+- Open catalog: a product without an in-stock fixed package is admitted when
+  it has a valid range (`range_only`). With the switch off such products are
+  hidden from lists, detail and quotes even if a cached list still has them.
+- Bounds unchanged: the per-buyer limits (2 open supplier invoices, 10
+  invoices per hour), the 100 invoices per UTC day ledger-wide, the daily
+  order limits, the 250 face cap and the 1,050 USDC invoice cap.
+
+Rollback: set `GIFT_CUSTOM_AMOUNT_ENABLED` to `"false"` in
+`ROUTER_CONFIG_JSON` and deploy. Unordered custom quotes are then refused at
+order time; orders already created settle and claim as before.
 
 ## Funder-only precheck
 

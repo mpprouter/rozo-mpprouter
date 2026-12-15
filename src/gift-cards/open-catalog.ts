@@ -1,6 +1,7 @@
 /**
  * Open gift card catalog (founder 2026-12-15): every supplier gift card that
- * needs no recipient information, fixed face values only, excluding prepaid
+ * needs no recipient information, fixed face values (plus supplier ranges when
+ * custom amounts are on, custom-amount.ts), excluding prepaid
  * payment cards and bitcoin or other crypto products. Buyer inputs stay the
  * country and the fixed package.
  *
@@ -25,6 +26,7 @@
  * body, fixed error string). The API key is never logged or returned.
  */
 import { parseUsdcAtomic } from '../routes/checkout-web-pricing'
+import { parseSupplierRange } from './custom-amount'
 
 const ORIGIN = 'https://api.bitrefill.com'
 export const SKU = /^[a-z0-9][a-z0-9_-]{0,127}$/
@@ -102,7 +104,11 @@ export function openCatalogDenylist(env: OpenEnv): Set<string> {
 }
 
 /** Trimmed, cached form of an admitted product (only the fields we serve). */
-export interface OpenItem { id: string; name: string; country: string; currency: string; in_stock: boolean }
+export interface OpenItem {
+  id: string; name: string; country: string; currency: string; in_stock: boolean
+  /** Admitted only through its range (custom amounts on); hidden whenever that switch is off. */
+  range_only?: true
+}
 
 export type AdmissionContext = {
   /** Country the buyer selected (the list was fetched for it). */
@@ -116,6 +122,8 @@ export type AdmissionContext = {
   expectCurrency?: string
   /** Order-time recheck: the product id the buyer asked for. */
   expectId?: string
+  /** Custom amounts on (GIFT_CUSTOM_AMOUNT_ENABLED): a valid supplier range admits a product without a fixed package. */
+  allowRange?: boolean
 }
 export type Admission = { ok: true; item: OpenItem } | { ok: false; reason: string }
 
@@ -172,7 +180,10 @@ export function admitOpenProduct(raw: unknown, c: AdmissionContext): Admission {
   if (!c.viaGiftFilter) return { ok: false, reason: 'categories_unknown' }
   if (c.excludedIds.has(p.id)) return { ok: false, reason: 'excluded_category' }
   if (p.in_stock !== true) return { ok: false, reason: 'not_in_stock' }
-  if (!fixedPackageInStock(p.packages)) return { ok: false, reason: 'no_fixed_package' }
+  if (!fixedPackageInStock(p.packages)) {
+    if (c.allowRange && parseSupplierRange(p.range)) return { ok: true, item: { id: p.id, name, country, currency: p.currency, in_stock: true, range_only: true } }
+    return { ok: false, reason: 'no_fixed_package' }
+  }
   return { ok: true, item: { id: p.id, name, country, currency: p.currency, in_stock: true } }
 }
 
@@ -245,7 +256,7 @@ export async function readExcludedIds(apiKey: string, country: string, budget: B
  * Fresh sellable list for one country. null = refresh failed (caller keeps
  * serving the stale cache). An empty array is a valid (negative) result.
  */
-export async function readCountryCatalog(apiKey: string, country: string, denylist: ReadonlySet<string>, budget: Budget, fetcher: typeof fetch = fetch, diag?: RefreshDiag): Promise<OpenItem[] | null> {
+export async function readCountryCatalog(apiKey: string, country: string, denylist: ReadonlySet<string>, budget: Budget, fetcher: typeof fetch = fetch, diag?: RefreshDiag, allowRange = false): Promise<OpenItem[] | null> {
   const excluded = await readExcludedIds(apiKey, country, budget, fetcher, diag)
   if (!excluded) return null
   const out = new Map<string, OpenItem>()
@@ -257,7 +268,7 @@ export async function readCountryCatalog(apiKey: string, country: string, denyli
     try { data = await readProductListPage(apiKey, country, GIFT_CARD_FILTER_CATEGORIES, page * PAGE_LIMIT, fetcher, diag) } catch { if (diag) diag.stage ??= 'include_fetch_failed'; return null }
     if (diag) { diag.pages = page + 1; diag.raw = (diag.raw ?? 0) + data.length }
     for (const raw of data) {
-      const a = admitOpenProduct(raw, { country, viaGiftFilter: true, excludedIds: excluded, denylist })
+      const a = admitOpenProduct(raw, { country, viaGiftFilter: true, excludedIds: excluded, denylist, allowRange })
       if (a.ok && !out.has(a.item.id)) out.set(a.item.id, a.item)
       if (diag && !a.ok) {
         (diag.reasons ??= {})[a.reason] = (diag.reasons[a.reason] ?? 0) + 1
