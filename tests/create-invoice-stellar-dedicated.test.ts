@@ -30,10 +30,12 @@ function makeEnv(extra: Record<string, string> = {}): Env {
 }
 
 let creates: any[] = []
+let createSignals: boolean[] = []
 let createAnswers: Array<() => Response> = []
 
 function installFetchMock() {
   creates = []
+  createSignals = []
   createAnswers = []
   vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
     const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -45,6 +47,7 @@ function installFetchMock() {
     }
     if (u.includes('/payment-api') && init?.method === 'POST') {
       creates.push(JSON.parse(String(init?.body ?? '{}')))
+      createSignals.push(!!init?.signal)
       const next = createAnswers.shift()
       if (next) return next()
       return new Response(JSON.stringify({ id: 'rozo-pay-1', paymentLink: 'https://pay.rozo.ai/x', expiresAt: '2999-01-01T00:00:00.000Z' }), { status: 200 })
@@ -128,6 +131,19 @@ describe('create-invoice', () => {
     expect(creates[0].source.stellarPayinMode).toBe('dedicated_address')
     expect(creates[1].source.stellarPayinMode).toBeUndefined()
     expect({ ...creates[1], source: { ...creates[1].source } }).toEqual(withoutDedicated(creates[0]))
+  })
+
+  it.each([
+    ['stellarDedicatedAddressCapacity', 503],
+    ['payinModeConflict', 409],
+  ])('while holding the checkout lock (XMR_BETA_MODE on): same fallback (%s), fence re-checked, retry carries its signal', async (code, status) => {
+    createAnswers.push(refusal(code, status))
+    const r = await create({ ...base, stellarPayinMode: 'dedicated_address' }, { ...ON, XMR_BETA_MODE: 'on' })
+    expect(r.status).toBe(200)
+    expect(creates).toHaveLength(2)
+    expect(createSignals).toEqual([true, true])
+    expect(creates[0].source.stellarPayinMode).toBe('dedicated_address')
+    expect(creates[1].source.stellarPayinMode).toBeUndefined()
   })
 
   it('any other refusal is returned as it is, no retry', async () => {
