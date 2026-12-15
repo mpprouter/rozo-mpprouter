@@ -119,7 +119,7 @@ const iso = (t: number) => new Date(t).toISOString()
 const HEADERS = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'" }
 export const pjson = (b: unknown, status = 200, extra: Record<string, string> = {}) => Response.json(b, { status, headers: { ...HEADERS, ...extra } })
 export const perr = (status: number, error: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) => pjson({ error, ...extra }, status, headers)
-const BRAND_LABEL: Record<string, string> = { NETFLIX: 'Netflix', STEAM: 'Steam', GRABFOOD: 'GrabFood' }
+const BRAND_LABEL: Record<string, string> = { OPENAI: 'OpenAI (US only)', NETFLIX: 'Netflix', STEAM: 'Steam', GRABFOOD: 'GrabFood' }
 const allowlisted = (env: GiftEnv, wallet: string) => !!wallet && env.GIFT_PILOT_WALLETS?.split(',').map(x => x.trim()).includes(wallet) === true
 /**
  * Exact decimal at 18 fractional digits (BigInt, never floats). Source amounts

@@ -1020,6 +1020,13 @@ describe('managed marker on the Intents order (re-review)', () => {
 
 describe('regional Bitrefill whitelist pilot', () => {
   const grab = ['GRABFOOD', 'TH', 'THB', 'grabfood-thailand']
+  it('limits OpenAI to the US SKU in USD and requires explicit configuration', () => {
+    const accept = (row: string[]) => approvedCatalogProducts(JSON.stringify([row]))
+    expect(accept(['OPENAI','US','USD','openai-usa'])?.[0].brand).toBe('OPENAI')
+    expect(accept(['OPENAI','GB','USD','openai-usa'])).toBeNull()
+    expect(accept(['OPENAI','US','EUR','openai-usa'])).toBeNull()
+    expect(accept(['OPENAI','US','USD','other-usa'])).toBeNull()
+  })
   const choices = [grab, ['STEAM', 'VN', 'VND', 'steam-vietnam'], ['NETFLIX', 'EU', 'EUR', 'netflix-eu']]
   it('accepts the provider region tuples and rejects unsupported regions, currencies and Grab products', () => {
     expect(approvedCatalogProducts(JSON.stringify(choices))?.length).toBe(3)
