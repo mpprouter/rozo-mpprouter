@@ -44,17 +44,21 @@ export const purchaseOpenApiPaths = {
   '/v1/catalog': {
     get: {
       operationId: 'listGiftCatalog', tags: ['Gift purchase'], summary: 'Search approved gift card products',
-      description: 'Only approved products appear. Anonymous when the catalog is public; otherwise a buyer credential is required.',
+      description: 'Only approved products appear: pinned products, and with the open catalog on, every gift card of the requested country that needs no recipient details and has fixed face values (prepaid payment cards and crypto products excluded). Open catalog products are listed only when `country` is given. Pinned products come first. Anonymous when the catalog is public; otherwise a buyer credential is required.',
       security: [{}, { buyerBearer: [] }],
       parameters: [
+        { name: 'q', in: 'query', description: 'Brand name search (alias: query).', schema: { type: 'string', maxLength: 64 } },
         { name: 'query', in: 'query', schema: { type: 'string', maxLength: 64 } },
-        { name: 'country', in: 'query', schema: { type: 'string', pattern: '^[A-Z]{2}$' } },
+        { name: 'country', in: 'query', description: 'ISO 3166-1 alpha-2. Required to list open catalog products.', schema: { type: 'string', pattern: '^[A-Z]{2}$' } },
         { name: 'category', in: 'query', schema: { type: 'string', enum: ['gift_card'] } },
+        { name: 'limit', in: 'query', description: 'Open catalog on: page size, default 50.', schema: { type: 'integer', minimum: 1, maximum: 100 } },
+        { name: 'cursor', in: 'query', description: 'Open catalog on: next_cursor from the previous page.', schema: { type: 'string', pattern: '^[0-9]{1,5}$' } },
       ],
       responses: {
-        '200': { description: 'Catalog items', content: json({ type: 'object', required: ['items'], properties: { items: { type: 'array', items: ref('CatalogItem') } } }, undefined, {
+        '200': { description: 'Catalog items', content: json({ type: 'object', required: ['items'], properties: { items: { type: 'array', items: ref('CatalogItem') }, total: { type: 'integer', description: 'Open catalog on only.' }, next_cursor: { type: ['string', 'null'], description: 'Open catalog on only. null on the last page.' } } }, undefined, {
           netflix: { value: { items: [catalogItem] } },
           steam: { value: { items: [{ ...catalogItem, product_id: 'steam-usa', brand: 'Steam' }] } },
+          open: { value: { items: [{ ...catalogItem, product_id: 'amazon-usa', brand: 'Amazon.com USA' }], total: 3, next_cursor: null } },
         }) },
         '401': E401, '404': E404, '422': E422,
       },

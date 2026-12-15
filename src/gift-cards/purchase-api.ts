@@ -47,6 +47,11 @@ import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../r
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
 import { STABLE_SOURCES, parseNativeSources, supportedSources, isBtcOnchain, isOpenRouterOnlyNativeSource } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
+import {
+  COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
+  admitOpenProduct, markCountryTried, openCatalogDenylist, openCatalogEnabled, readCountryCache, readCountryCatalog, readExcludedIds,
+  writeCountryCache, type OpenItem,
+} from './open-catalog'
 
 const OPENROUTER_APP_ID = 'merchant_openrouter'
 const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
@@ -85,6 +90,8 @@ type Quote = {
   quote_id: string; owner: string; attempt: string; product_id: string; package_id: string
   face: { amount: string; currency: string }; source: Source; pricing: Pricing; invoice_id: string; invoice_amount: string
   pay_by: number; expires_at: number; funder: string
+  /** Open catalog products only: what the buyer was shown (rechecked at order time). */
+  open?: { country: string; currency: string; name: string }
 }
 export type PaymentInstructions = { rozoPaymentId: string; chainId: string; tokenSymbol: string; tokenAddress: string; amount: string; receiverAddress: string; memo?: string; receiverAddressContract?: string; receiverMemoContract?: string; decimals?: number }
 export type FunderOrder = {
@@ -120,6 +127,10 @@ const HEADERS = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-r
 export const pjson = (b: unknown, status = 200, extra: Record<string, string> = {}) => Response.json(b, { status, headers: { ...HEADERS, ...extra } })
 export const perr = (status: number, error: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) => pjson({ error, ...extra }, status, headers)
 const BRAND_LABEL: Record<string, string> = { OPENAI: 'OpenAI (US only)', NETFLIX: 'Netflix', STEAM: 'Steam', GRABFOOD: 'GrabFood' }
+const brandLabel = (p: ApprovedProduct) => p.brand === 'OPEN' ? (p.display ?? p.product_id) : (BRAND_LABEL[p.brand] ?? p.brand)
+const openProductOf = (i: OpenItem): ApprovedProduct => ({ brand: 'OPEN', billing_country: i.country, face_currency: i.currency, product_id: i.id, display: i.name })
+/** Open catalog page size (GET /v1/catalog limit). */
+const OPEN_PAGE_DEFAULT = 50, OPEN_PAGE_MAX = 100
 const allowlisted = (env: GiftEnv, wallet: string) => !!wallet && env.GIFT_PILOT_WALLETS?.split(',').map(x => x.trim()).includes(wallet) === true
 /**
  * Exact decimal at 18 fractional digits (BigInt, never floats). Source amounts
@@ -322,7 +333,11 @@ export class PurchaseLedger {
 
   // ── Catalog ────────────────────────────────────────────────────────────────
   private buyable(p: ApprovedProduct): boolean {
-    return purchaseProductIds(this.env).has(p.product_id) && funderPrecheck(this.env, 1n).ok
+    return this.purchasable(p) && funderPrecheck(this.env, 1n).ok
+  }
+  /** Pinned: GIFT_PURCHASE_PRODUCTS. Open catalog: the switch (pinned rules win for pinned ids). */
+  private purchasable(p: ApprovedProduct): boolean {
+    return p.brand === 'OPEN' ? openCatalogEnabled(this.env) && !openCatalogDenylist(this.env).has(p.product_id) : purchaseProductIds(this.env).has(p.product_id)
   }
   private async catalogAllowed(ctx: Ctx): Promise<Response | null> {
     if (ctx.kind === 'anon') return catalogPublic(this.env) ? null : perr(401, 'UNAUTHENTICATED')
@@ -335,6 +350,7 @@ export class PurchaseLedger {
     const key = 'pcat-detail:' + p.brand + ':' + p.billing_country + ':' + p.product_id
     const cached = await this.store.get<{ detail: ProductDetail | null; observed: number }>(key)
     if (cachedOnly || (cached && cached.observed + CATALOG_TTL_MS > now())) return cached?.detail ? { detail: cached.detail, observed: cached.observed } : null
+    if (p.brand === 'OPEN' && !openCatalogEnabled(this.env)) return null
     // Concurrent identical lookups share one upstream call.
     const flying = this.detailFlights.get(key)
     if (flying) return flying
@@ -343,23 +359,102 @@ export class PurchaseLedger {
     try { return await run } finally { if (this.detailFlights.get(key) === run) this.detailFlights.delete(key) }
   }
   private async readDetail(p: ApprovedProduct, key: string, cached: { detail: ProductDetail | null; observed: number } | undefined) {
-    const admitted = await this.store.transaction(async tx => {
-      const k = 'pcat-rate:' + iso(now()).slice(0, 10), n = await tx.get<number>(k) ?? 0
-      if (n >= CATALOG_DAILY_LIMIT) return false
-      await tx.put(k, n + 1)
-      return true
-    })
+    // Open catalog products have their own daily budget, so anonymous browsing
+    // of dynamic products can never starve the pinned products' budget.
+    const admitted = p.brand === 'OPEN' ? await this.spend('ocat-detail-rate:', OPEN_DETAIL_DAILY_LIMIT) : await this.spend('pcat-rate:', CATALOG_DAILY_LIMIT)
     if (!admitted) return cached?.detail ? { detail: cached.detail, observed: cached.observed } : null
     let detail: ProductDetail | null = null
-    try { detail = parseProductPackages(await readBitrefillProductJson(this.env.BITREFILL_API_KEY ?? '', p.product_id), p) } catch { detail = null }
+    try {
+      const json = await readBitrefillProductJson(this.env.BITREFILL_API_KEY ?? '', p.product_id)
+      detail = parseProductPackages(json, p)
+      if (p.brand === 'OPEN' && !this.openBrowseAdmitted(json, p)) detail = null
+    } catch { detail = null }
     const observed = now()
     await this.store.put(key, { detail, observed })
     return detail ? { detail, observed } : null
   }
+  /** One unit of a per UTC day supplier budget. */
+  private spend(prefix: string, limit: number): Promise<boolean> {
+    return this.store.transaction(async tx => {
+      const k = prefix + iso(now()).slice(0, 10), n = await tx.get<number>(k) ?? 0
+      if (n >= limit) return false
+      await tx.put(k, n + 1)
+      return true
+    })
+  }
+  /** Browse detail: the admission rule minus stock (sold out is shown as sold_out, anything else as unknown). */
+  private openBrowseAdmitted(json: unknown, p: ApprovedProduct): boolean {
+    const data = json && typeof json === 'object' ? (json as { data?: unknown }).data : undefined
+    const a = admitOpenProduct(data, { country: p.billing_country, viaGiftFilter: true, excludedIds: new Set(), denylist: openCatalogDenylist(this.env), expectId: p.product_id, expectCurrency: p.face_currency })
+    return a.ok || a.reason === 'not_in_stock' || a.reason === 'no_fixed_package'
+  }
+  /**
+   * Order-time recheck of an open catalog product, never from cache: a fresh
+   * detail read and a fresh exclusion list for its country, the full
+   * admission rule (id, country and currency as shown to the buyer), then the
+   * same package parsing as pinned products. null = refuse.
+   */
+  private async openRecheck(p: ApprovedProduct): Promise<ProductDetail | null> {
+    if (!openCatalogEnabled(this.env) || p.brand !== 'OPEN') return null
+    const listed = await this.openListed(p.product_id)
+    if (!listed || listed.country !== p.billing_country || listed.currency !== p.face_currency) return null
+    const key = this.env.BITREFILL_API_KEY ?? ''
+    const budget = () => this.spend('ocat-recheck-rate:', OPEN_RECHECK_DAILY_LIMIT)
+    const excluded = await readExcludedIds(key, p.billing_country, budget)
+    if (!excluded || !await budget()) return null
+    try {
+      const json = await readBitrefillProductJson(key, p.product_id)
+      const a = admitOpenProduct((json as { data?: unknown }).data, { country: p.billing_country, viaGiftFilter: true, excludedIds: excluded, denylist: openCatalogDenylist(this.env), expectId: p.product_id, expectCurrency: p.face_currency })
+      if (!a.ok) return null
+      const d = parseProductPackages(json, p)
+      await this.store.put('pcat-detail:OPEN:' + p.billing_country + ':' + p.product_id, { detail: d, observed: now() })
+      return d.status === 'available' ? d : null
+    } catch { return null }
+  }
+  /** Sellable items of one country: the cache, refreshed lazily within the page budget (stale served on failure). */
+  private countryFlights = new Map<string, Promise<OpenItem[]>>()
+  private async openCountry(country: string): Promise<OpenItem[]> {
+    if (!openCatalogEnabled(this.env) || !COUNTRIES.has(country)) return []
+    const cached = await readCountryCache(this.store, country)
+    const t = now()
+    const fresh = cached && cached.meta.observed + OPEN_CATALOG_TTL_MS > t
+    const backoff = cached && cached.meta.tried + OPEN_CATALOG_RETRY_MS > t
+    const deny = openCatalogDenylist(this.env)
+    const serve = (items: OpenItem[]) => items.filter(i => !deny.has(i.id))
+    if (fresh) return serve(cached?.items ?? [])
+    // Wait for a refresh already in flight before applying the retry backoff:
+    // the first load writes `tried` up front, which must not make concurrent
+    // readers see an empty list while the supplier call is still running.
+    const flying = this.countryFlights.get(country)
+    if (flying) return serve(await flying)
+    if (backoff) return serve(cached?.items ?? [])
+    const run = (async () => {
+      await markCountryTried(this.store, country, t)
+      const items = await readCountryCatalog(this.env.BITREFILL_API_KEY ?? '', country, deny, () => this.spend('ocat-rate:', OPEN_CATALOG_DAILY_PAGES))
+      if (!items) return cached?.items ?? []
+      await writeCountryCache(this.store, country, items, now())
+      // id -> country index (a hint only: every use re-reads the country list).
+      const index: Record<string, string> = {}
+      for (const i of items) index['ocat-id:' + i.id] = country
+      const keys = Object.keys(index)
+      for (let k = 0; k < keys.length; k += 100) await this.store.put(Object.fromEntries(keys.slice(k, k + 100).map(x => [x, index[x]])))
+      return items
+    })()
+    this.countryFlights.set(country, run)
+    try { return serve(await run) } finally { if (this.countryFlights.get(country) === run) this.countryFlights.delete(country) }
+  }
+  /** An open catalog product as currently listed (cache), or null. Pinned ids are never open products. */
+  private async openListed(productId: string): Promise<OpenItem | null> {
+    if (!openCatalogEnabled(this.env) || openCatalogDenylist(this.env).has(productId)) return null
+    if (catalogProducts(this.env).some(p => p.product_id === productId)) return null
+    const country = await this.store.get<string>('ocat-id:' + productId)
+    if (!country) return null
+    return (await this.openCountry(country)).find(i => i.id === productId) ?? null
+  }
   private item(p: ApprovedProduct, inv: { status: string; observed: number | null }) {
     // Public field whitelist (also used when authenticated).
     return {
-      product_id: p.product_id, brand: BRAND_LABEL[p.brand] ?? p.brand, category: 'gift_card', country: p.billing_country, face_currency: p.face_currency,
+      product_id: p.product_id, brand: brandLabel(p), category: 'gift_card', country: p.billing_country, face_currency: p.face_currency,
       inventory_status: inv.status, observed_at: inv.observed ? iso(inv.observed) : null,
       purchase_status: this.buyable(p) ? 'buyable' : 'browse_only',
     }
@@ -367,6 +462,7 @@ export class PurchaseLedger {
   private async catalog(ctx: Ctx, q: URLSearchParams): Promise<Response> {
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
+    if (openCatalogEnabled(this.env)) return this.openCatalogList(q)
     const query = (q.get('query') ?? '').trim(), country = (q.get('country') ?? '').trim().toUpperCase(), category = (q.get('category') ?? '').trim()
     const badQuery = query.length > 64 || !/^[\p{L}\p{N} ._-]*$/u.test(query)
     if (badQuery || (country && !/^[A-Z]{2}$/.test(country))) return perr(422, 'INPUT_REQUIRED', { fields: [badQuery ? 'query' : 'country'] })
@@ -393,10 +489,51 @@ export class PurchaseLedger {
     }
     return pjson({ items })
   }
+  /**
+   * GET /v1/catalog with the open catalog on: pinned products (as before,
+   * live inventory) followed by the country's open catalog products
+   * (inventory from the cached list, no per item supplier call). `country`
+   * is required for open catalog products; without it only pinned products
+   * are listed. q (or query) filters brand names; limit and cursor paginate.
+   */
+  private async openCatalogList(q: URLSearchParams): Promise<Response> {
+    const query = (q.get('q') ?? q.get('query') ?? '').trim(), country = (q.get('country') ?? '').trim().toUpperCase(), category = (q.get('category') ?? '').trim()
+    const limitRaw = q.get('limit'), cursorRaw = q.get('cursor')
+    const badQuery = query.length > 64 || !/^[\p{L}\p{N} ._'&-]*$/u.test(query)
+    const badCountry = !!country && !/^[A-Z]{2}$/.test(country)
+    const badLimit = limitRaw !== null && (!/^[1-9]\d{0,2}$/.test(limitRaw) || Number(limitRaw) > OPEN_PAGE_MAX)
+    const badCursor = cursorRaw !== null && !/^(?:0|[1-9]\d{0,4})$/.test(cursorRaw)
+    if (badQuery || badCountry || badLimit || badCursor)
+      return perr(422, 'INPUT_REQUIRED', { fields: [badQuery ? 'q' : badCountry ? 'country' : badLimit ? 'limit' : 'cursor'] })
+    const limit = limitRaw === null ? OPEN_PAGE_DEFAULT : Number(limitRaw), start = cursorRaw === null ? 0 : Number(cursorRaw)
+    const ql = query.toLowerCase()
+    let pinned = catalogProducts(this.env).filter(p => !country || p.billing_country === country)
+    if (ql) pinned = pinned.filter(p => p.product_id.includes(ql) || p.brand.toLowerCase().includes(ql) || brandLabel(p).toLowerCase().includes(ql))
+    const pinnedIds = new Set(catalogProducts(this.env).map(p => p.product_id))
+    let open: OpenItem[] = country ? (await this.openCountry(country)).filter(i => !pinnedIds.has(i.id)) : []
+    if (ql) open = open.filter(i => i.name.toLowerCase().includes(ql) || i.id.includes(ql))
+    if (category && category !== 'gift_card') { pinned = []; open = [] }
+    const total = pinned.length + open.length
+    const pagePinned = pinned.slice(start, start + limit)
+    const openStart = Math.max(0, start - pinned.length), pageOpen = open.slice(openStart, openStart + limit - pagePinned.length)
+    const items = []
+    for (let offset = 0; offset < pagePinned.length; offset += 5) {
+      const batch = pagePinned.slice(offset, offset + 5)
+      items.push(...await Promise.all(batch.map(async product => {
+        const detail = await this.detail(product)
+        return this.item(product, detail ? { status: detail.detail.status, observed: detail.observed } : { status: 'unknown', observed: null })
+      })))
+    }
+    const listed = country ? await readCountryCache(this.store, country) : null
+    for (const i of pageOpen) items.push(this.item(openProductOf(i), { status: i.in_stock ? 'available' : 'sold_out', observed: listed?.meta.observed || null }))
+    const next = start + items.length
+    return pjson({ items, total, next_cursor: next < total ? String(next) : null })
+  }
   private async catalogDetail(ctx: Ctx, productId: string): Promise<Response> {
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
-    const p = catalogProducts(this.env).find(x => x.product_id === productId)
+    let p = catalogProducts(this.env).find(x => x.product_id === productId)
+    if (!p) { const o = await this.openListed(productId); if (o) p = openProductOf(o) }
     if (!p) return perr(404, 'NOT_FOUND')
     const d = await this.detail(p)
     const packages = d?.detail.packages ?? []
@@ -466,7 +603,8 @@ export class PurchaseLedger {
     if (extra.length || typeof b.product_id !== 'string' || typeof b.package_id !== 'string' || b.package_id.length > 256)
       return perr(422, 'INPUT_REQUIRED', { fields: extra.length ? extra : typeof b.product_id !== 'string' ? ['product_id'] : ['package_id'] })
     const products = catalogProducts(this.env)
-    const product = products.find(p => p.product_id === b.product_id)
+    let product = products.find(p => p.product_id === b.product_id)
+    if (!product) { const o = await this.openListed(b.product_id); if (o) product = openProductOf(o) }
     if (!product) return perr(422, 'INPUT_REQUIRED', { fields: ['product_id'], allowed: { product_id: products.map(p => p.product_id) } })
     const src = await this.checkSource(b.source)
     if (!src.ok) return perr(422, 'UNSUPPORTED_SOURCE', { fields: ['source'], allowed: allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }) })
@@ -477,12 +615,13 @@ export class PurchaseLedger {
     // Before the supplier invoice, local face values have no USDC units.
     const pre = funderPrecheck(this.env, 1n)
     if (!pre.ok) return this.indicative(product, packageId, cachedFace, source, 'purchase_paused')
-    if (!purchaseProductIds(this.env).has(product.product_id)) return this.indicative(product, packageId, cachedFace, source, 'browse_only')
+    if (!this.purchasable(product)) return this.indicative(product, packageId, cachedFace, source, 'browse_only')
     const buyer = await this.eligibleBuyer(ctx)
     if (!buyer) return perr(404, 'NOT_FOUND')
     if (await publicOrderLimitReached(this.store, this.env, ctx.owner, now()))
       return this.indicative(product, packageId, cachedFace, source, 'order_limit_reached')
-    const d = await this.detail(product)
+    // Open catalog: always a fresh recheck, never the cached list or detail.
+    const d = product.brand === 'OPEN' ? await this.openRecheck(product).then(detail => detail && { detail, observed: now() }) : await this.detail(product)
     if (!d) return this.indicative(product, packageId, cachedFace, source, 'inventory_unknown')
     const pkg = d.detail.packages.find(x => x.package_id === packageId)
     const cfg = pilotConfig(this.env)!
@@ -514,6 +653,7 @@ export class PurchaseLedger {
         quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: pkg.package_id,
         face: { amount: pkg.face_amount, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
         pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, payBy - PURCHASE_MIN_PAY_WINDOW_MS)), funder: pricedFunder.funder,
+        ...product.brand === 'OPEN' && { open: { country: product.billing_country, currency: product.face_currency, name: brandLabel(product) } },
       }
       await tx.put({ ['pq:' + q.quote_id]: q, [dedupe]: q.quote_id })
       return q
@@ -638,7 +778,9 @@ export class PurchaseLedger {
     // Funder-only precheck before eligibility, slot, capacity or Intents.
     const pre = funderPrecheck(this.env, parseUsdcAtomic(q.invoice_amount))
     if (!pre.ok) return perr(503, 'PURCHASE_PAUSED', { reason: pre.reason })
-    if (!purchaseProductIds(this.env).has(q.product_id)) return perr(503, 'PURCHASE_PAUSED', { reason: 'browse_only' })
+    const pinnedProduct = catalogProducts(this.env).find(p => p.product_id === q.product_id)
+    const openProduct: ApprovedProduct | undefined = !pinnedProduct && q.open ? { brand: 'OPEN', billing_country: q.open.country, face_currency: q.open.currency, product_id: q.product_id, display: q.open.name } : undefined
+    if (openProduct ? !this.purchasable(openProduct) : !purchaseProductIds(this.env).has(q.product_id)) return perr(503, 'PURCHASE_PAUSED', { reason: 'browse_only' })
     const attempt = await this.store.get<Attempt>('pinv:' + q.attempt)
     const requote = (reason: string) => perr(409, 'REQUOTE_REQUIRED', { reason })
     if (q.expires_at <= now()) return requote('quote_expired')
@@ -652,8 +794,15 @@ export class PurchaseLedger {
     if (q.face.currency === 'USD' ? parseUsdcAtomic(q.face.amount) > cfg.maxFaceAtomic : parseUsdcAtomic(q.invoice_amount) > cfg.maxFaceAtomic) return requote('limit_exceeded')
     const buyer = await this.eligibleBuyer(ctx)
     if (!buyer) return perr(404, 'NOT_FOUND')
-    const product = catalogProducts(this.env).find(p => p.product_id === q.product_id)
+    const product = pinnedProduct ?? openProduct
     if (!product) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
+    if (openProduct) {
+      // Order-time recheck (fresh detail + exclusion list): the product must
+      // still be admitted with the shown country and currency, and the quoted
+      // package must still be an in-stock fixed package at the quoted face.
+      const fresh = await this.openRecheck(openProduct)
+      if (!fresh || !fresh.packages.some(x => x.package_id === q.package_id && x.face_amount === q.face.amount)) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
+    }
     const t = now()
     const outcome = await this.store.transaction(async tx => {
       const s = tx as unknown as DurableObjectStorage
@@ -679,7 +828,7 @@ export class PurchaseLedger {
       const o: FunderOrder = {
         settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet: buyer.wallet, created: t, changed: t, state: 'opening',
         claim_mode: ctx.kind === 'guest' ? 'guest' : 'passkey', claim_keys: [], quote_id: q.quote_id,
-        product: { product_id: product.product_id, brand: BRAND_LABEL[product.brand] ?? product.brand, country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id },
+        product: { product_id: product.product_id, brand: brandLabel(product), country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id },
         selection: a.selection, invoice: a.invoice, pricing: q.pricing, source: q.source, funder: q.funder,
         intents_order_id: 'bitrefill_' + a.invoice.invoice_id, createAttempted: true, createAttemptedAt: t,
         payout: { status: 'none' }, supplier_settlement: 'none',

@@ -35,6 +35,8 @@ export interface PilotConfig {
 
 /** GIFT_PILOT_MAX_ORDERS may not exceed this (one alarm batch covers all). */
 export const PILOT_MAX_ORDERS_CEILING = 20
+/** Public orders: single card cap (USD face, or supplier USDC invoice for other currencies). Founder 2026-12-15: 120 -> 250. */
+export const PUBLIC_MAX_FACE_ATOMIC = 250_000_000n
 const positiveDecimal = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/
 const hex64 = /^[a-f0-9]{64}$/
 const edKey = /^[A-Za-z0-9_-]{43}$/
@@ -74,7 +76,7 @@ export function pilotConfig(env: GiftEnv): PilotConfig | null {
     const authority = createGiftAuthorityClient(e.GIFT_PILOT_AUTHORITY_ORIGIN, e.GIFT_PILOT_AUTHORITY_KEY,
       binding ? (url, init) => binding.fetch(url, init) : (url, init) => fetch(url, init))
     const configuredFace = parseUsdcAtomic(e.GIFT_PILOT_MAX_FACE_USD)
-    const maxFaceAtomic = publicGiftOrders(e) && configuredFace > 120_000_000n ? 120_000_000n : configuredFace
+    const maxFaceAtomic = publicGiftOrders(e) && configuredFace > PUBLIC_MAX_FACE_ATOMIC ? PUBLIC_MAX_FACE_ATOMIC : configuredFace
     return { maxFaceAtomic, maxOrders: Number(e.GIFT_PILOT_MAX_ORDERS), paymentOrigin, authority }
   } catch { return null }
 }
