@@ -173,6 +173,15 @@ export function admitOpenProduct(raw: unknown, c: AdmissionContext): Admission {
   return { ok: true, item: { id: p.id, name, country, currency: p.currency, in_stock: true } }
 }
 
+/** At most the first chunk (capped at 300 characters, printable ASCII) of an error body; the rest is cancelled unread. */
+async function boundedErrorText(response: Response): Promise<string> {
+  const reader = response.body?.getReader()
+  if (!reader) return ''
+  try {
+    const { value } = await reader.read()
+    return new TextDecoder().decode((value ?? new Uint8Array()).subarray(0, 300)).replace(/[^\x20-\x7e]/g, ' ')
+  } catch { return '' } finally { await reader.cancel().catch(() => {}) }
+}
 /** One documented list page. Fixed error string on anything unexpected. */
 export async function readProductListPage(apiKey: string, country: string, categories: readonly string[], start: number, fetcher: typeof fetch = fetch, diag?: RefreshDiag): Promise<unknown[]> {
   try {
@@ -185,7 +194,7 @@ export async function readProductListPage(apiKey: string, country: string, categ
     if (diag) (diag.http ??= []).push(response.status)
     if (!response.ok) {
       // Supplier error text (bounded, printable ASCII only) for diagnostics; never returned to a buyer.
-      if (diag && (diag.errors ??= []).length < 3) diag.errors.push((await response.text().catch(() => '')).slice(0, 300).replace(/[^\x20-\x7e]/g, ' '))
+      if (diag && (diag.errors ??= []).length < 3) diag.errors.push(await boundedErrorText(response))
       else await response.body?.cancel().catch(() => {})
       throw Error('x')
     }
