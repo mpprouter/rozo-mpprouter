@@ -174,7 +174,7 @@ export function admitOpenProduct(raw: unknown, c: AdmissionContext): Admission {
 }
 
 /** One documented list page. Fixed error string on anything unexpected. */
-export async function readProductListPage(apiKey: string, country: string, categories: readonly string[], start: number, fetcher: typeof fetch = fetch): Promise<unknown[]> {
+export async function readProductListPage(apiKey: string, country: string, categories: readonly string[], start: number, fetcher: typeof fetch = fetch, diag?: RefreshDiag): Promise<unknown[]> {
   try {
     if (!apiKey || /[\r\n]/.test(apiKey) || !COUNTRIES.has(country) || !Number.isSafeInteger(start) || start < 0) throw Error('x')
     const qs = new URLSearchParams({ country, category: categories.join(','), start: String(start), limit: String(PAGE_LIMIT) })
@@ -182,11 +182,12 @@ export async function readProductListPage(apiKey: string, country: string, categ
       method: 'GET', headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' }, redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     })
+    if (diag) (diag.http ??= []).push(response.status)
     if (!response.ok) { await response.body?.cancel().catch(() => {}); throw Error('x') }
     const text = await response.text()
-    if (text.length > MAX_PAGE_BYTES) throw Error('x')
+    if (text.length > MAX_PAGE_BYTES) { if (diag) diag.stage = 'page_too_large:' + text.length; throw Error('x') }
     const json = JSON.parse(text)
-    if (!isObj(json) || !Array.isArray(json.data) || json.data.length > PAGE_LIMIT) throw Error('x')
+    if (!isObj(json) || !Array.isArray(json.data) || json.data.length > PAGE_LIMIT) { if (diag) diag.stage = 'bad_shape:' + (isObj(json) ? Object.keys(json).slice(0, 6).join('|') + ':' + (Array.isArray(json.data) ? json.data.length : typeof json.data) : typeof json); throw Error('x') }
     return json.data
   } catch {
     throw Error('provider catalog unavailable')
@@ -194,41 +195,51 @@ export async function readProductListPage(apiKey: string, country: string, categ
 }
 
 export type Budget = () => Promise<boolean>
+/** Read-only diagnostics of one refresh (counts and HTTP statuses only; never the key or product data). */
+export type RefreshDiag = { stage?: string; http?: number[]; excluded?: number; pages?: number; raw?: number; admitted?: number; reasons?: Record<string, number>; sample?: string[] }
 /**
  * Exclusion ids for one country (all pages). null = unknown (failed, budget
  * exhausted or longer than MAX_EXCLUDE_PAGES): callers must refuse.
  */
-export async function readExcludedIds(apiKey: string, country: string, budget: Budget, fetcher: typeof fetch = fetch): Promise<Set<string> | null> {
+export async function readExcludedIds(apiKey: string, country: string, budget: Budget, fetcher: typeof fetch = fetch, diag?: RefreshDiag): Promise<Set<string> | null> {
   const ids = new Set<string>()
   for (let page = 0; page < MAX_EXCLUDE_PAGES; page++) {
-    if (!await budget()) return null
+    if (!await budget()) { if (diag) diag.stage ??= 'exclude_budget'; return null }
     let data: unknown[]
-    try { data = await readProductListPage(apiKey, country, EXCLUSION_FILTER_CATEGORIES, page * PAGE_LIMIT, fetcher) } catch { return null }
+    try { data = await readProductListPage(apiKey, country, EXCLUSION_FILTER_CATEGORIES, page * PAGE_LIMIT, fetcher, diag) } catch { if (diag) diag.stage ??= 'exclude_fetch_failed'; return null }
     for (const x of data) { if (isObj(x) && typeof x.id === 'string') ids.add(x.id) }
-    if (data.length < PAGE_LIMIT) return ids
+    if (data.length < PAGE_LIMIT) { if (diag) diag.excluded = ids.size; return ids }
   }
+  if (diag) diag.stage ??= 'exclude_too_long'
   return null
 }
 /**
  * Fresh sellable list for one country. null = refresh failed (caller keeps
  * serving the stale cache). An empty array is a valid (negative) result.
  */
-export async function readCountryCatalog(apiKey: string, country: string, denylist: ReadonlySet<string>, budget: Budget, fetcher: typeof fetch = fetch): Promise<OpenItem[] | null> {
-  const excluded = await readExcludedIds(apiKey, country, budget, fetcher)
+export async function readCountryCatalog(apiKey: string, country: string, denylist: ReadonlySet<string>, budget: Budget, fetcher: typeof fetch = fetch, diag?: RefreshDiag): Promise<OpenItem[] | null> {
+  const excluded = await readExcludedIds(apiKey, country, budget, fetcher, diag)
   if (!excluded) return null
   const out = new Map<string, OpenItem>()
   for (let page = 0; page < MAX_INCLUDE_PAGES; page++) {
     // A refresh that fails part way is not a refresh: return null so the
     // caller keeps the previous complete list instead of a truncated one.
-    if (!await budget()) return null
+    if (!await budget()) { if (diag) diag.stage ??= 'include_budget'; return null }
     let data: unknown[]
-    try { data = await readProductListPage(apiKey, country, GIFT_CARD_FILTER_CATEGORIES, page * PAGE_LIMIT, fetcher) } catch { return null }
+    try { data = await readProductListPage(apiKey, country, GIFT_CARD_FILTER_CATEGORIES, page * PAGE_LIMIT, fetcher, diag) } catch { if (diag) diag.stage ??= 'include_fetch_failed'; return null }
+    if (diag) { diag.pages = page + 1; diag.raw = (diag.raw ?? 0) + data.length }
     for (const raw of data) {
       const a = admitOpenProduct(raw, { country, viaGiftFilter: true, excludedIds: excluded, denylist })
       if (a.ok && !out.has(a.item.id)) out.set(a.item.id, a.item)
+      if (diag && !a.ok) {
+        (diag.reasons ??= {})[a.reason] = (diag.reasons[a.reason] ?? 0) + 1
+        // Field names only (no values) of the first refused products, to learn the live response shape.
+        if ((diag.sample ??= []).length < 2 && isObj(raw)) diag.sample.push(a.reason + ':' + Object.keys(raw).slice(0, 24).join('|'))
+      }
     }
     if (data.length < PAGE_LIMIT) break
   }
+  if (diag) diag.admitted = out.size
   return [...out.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
 }
 

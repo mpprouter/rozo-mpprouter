@@ -50,8 +50,7 @@ import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
   admitOpenProduct, markCountryTried, openCatalogDenylist, openCatalogEnabled, readCountryCache, readCountryCatalog, readExcludedIds,
-  writeCountryCache, type OpenItem,
-} from './open-catalog'
+  writeCountryCache, type OpenItem, type RefreshDiag } from './open-catalog'
 
 const OPENROUTER_APP_ID = 'merchant_openrouter'
 const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
@@ -430,7 +429,10 @@ export class PurchaseLedger {
     if (backoff) return serve(cached?.items ?? [])
     const run = (async () => {
       await markCountryTried(this.store, country, t)
-      const items = await readCountryCatalog(this.env.BITREFILL_API_KEY ?? '', country, deny, () => this.spend('ocat-rate:', OPEN_CATALOG_DAILY_PAGES))
+      const diag: RefreshDiag = {}
+      const items = await readCountryCatalog(this.env.BITREFILL_API_KEY ?? '', country, deny, () => this.spend('ocat-rate:', OPEN_CATALOG_DAILY_PAGES), fetch, diag)
+      // Counts, HTTP statuses and field names only: no key, no buyer data.
+      console.log('[gift-open-catalog] refresh ' + JSON.stringify({ country, ok: !!items, ...diag }))
       if (!items) return cached?.items ?? []
       await writeCountryCache(this.store, country, items, now())
       // id -> country index (a hint only: every use re-reads the country list).
