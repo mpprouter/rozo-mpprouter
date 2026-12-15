@@ -48,7 +48,8 @@ const SECRET = 'test-link-secret'
 const SESSION_ID = 'paymentSession_xlm_test'
 const PROD_NATIVE = 'ETH@8453,ETH@1,BNB@56,SOL@900,ETH@42161,POL@137'
 const PROD_BETA = 'ZEC@9133,BTC@9000,LTC@9001,DOGE@9003,BCH@9004'
-const HUB = 'GB4CLVAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA6EB4'
+// Randomly generated test key (valid StrKey checksum), not a company address.
+const HUB = 'GAONTG6GYJ743LTPD5ZF5X2THAQQRVQ36RGN7H3LHD5RDRGGJN3DH7CK'
 const MEMO = 'rz0123456789ABCDEFGHJKMN'
 const XLM = { chainId: '1500', tokenSymbol: 'XLM' }
 
@@ -79,6 +80,10 @@ let quoteAmount = '10.5'
 let merchantName = 'OpenRouter, Inc'
 /** Source block the intents create answer carries. */
 let createdSource: Record<string, unknown> = {}
+/** Rows by orderId (slot) for GET /payments/order/<app>/<orderId>; by id for GET /payments/<id>. */
+let ordersBySlot: Record<string, any> = {}
+let checkoutCalls = 0
+let txMatchCalls = 0
 
 const inMinutes = (m: number) => new Date(Date.now() + m * 60_000).toISOString()
 
@@ -88,6 +93,9 @@ beforeEach(() => {
   quoteAmount = '10.5'
   merchantName = 'OpenRouter, Inc'
   createdSource = { chainId: '1500', tokenSymbol: 'XLM', amount: '90.1234567', receiverAddress: HUB, receiverMemo: MEMO }
+  ordersBySlot = {}
+  checkoutCalls = 0
+  txMatchCalls = 0
   vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
     const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     if (u.includes('payments.coinbase.com/next-api/')) {
@@ -113,8 +121,25 @@ beforeEach(() => {
         linkId: SESSION_ID,
       }), { status: 200 })
     }
+    if (u.includes('tx-match')) {
+      txMatchCalls++
+      return new Response('{}', { status: 500 })
+    }
     if (u.includes('/payments/order/')) {
-      return new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+      const slot = decodeURIComponent(u.split('/').pop() ?? '')
+      const row = ordersBySlot[slot]
+      return row
+        ? new Response(JSON.stringify(row), { status: 200 })
+        : new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
+    }
+    if (u.includes('/checkout') && init?.method === 'POST') {
+      checkoutCalls++
+      return new Response('{"error":{"code":"unsupported","message":"no"}}', { status: 400 })
+    }
+    if (u.includes('/payment-api') && init?.method !== 'POST') {
+      const id = decodeURIComponent(u.split('/').pop() ?? '')
+      const row = Object.values(ordersBySlot).find((r: any) => r?.id === id)
+      if (row) return new Response(JSON.stringify(row), { status: 200 })
     }
     if (u.includes('/payment-api') && init?.method === 'POST') {
       createCalls++
@@ -418,5 +443,148 @@ describe('create-invoice with XLM', () => {
     expect(status).toBe(200)
     expect(createdIntent.intent).toBe('stellar_payin_contracts')
     expect(json.source.receiverMemo).toBeUndefined()
+  })
+})
+
+// ── Existing orders for the same bill (one bill = one payable order) ────────
+
+const FUTURE = '2999-01-01T00:00:00.000Z'
+const PAST = '2000-01-01T00:00:00.000Z'
+const USDC = { chainId: '1500', tokenSymbol: 'USDC' }
+function xlmRow(over: Record<string, unknown> = {}, src: Record<string, unknown> = {}) {
+  return {
+    id: 'pay-xlm-old', status: 'payment_unpaid', expiresAt: FUTURE, quoteExpiresAt: FUTURE,
+    source: { chainId: '1500', tokenSymbol: 'XLM', amount: '90.1234567', receiverAddress: HUB, receiverMemo: MEMO, ...src },
+    destination: { chainId: '8453', tokenSymbol: 'USDC', amount: '10.6' },
+    metadata: {},
+    ...over,
+  }
+}
+const UNPUBLISHED = { receiverAddress: null, receiverMemo: null }
+
+/** Pricing metadata and destination exactly as a fresh create writes them, so a stored row reads as same-pricing. */
+let pricedRowFields: { metadata: any; destination: any; symbol: string; sourceAmount?: string } | null = null
+async function pricedFields(source: { chainId: string; tokenSymbol: string } = XLM) {
+  if (pricedRowFields && pricedRowFields.symbol === source.tokenSymbol) return pricedRowFields
+  const saved = ordersBySlot
+  const savedSource = createdSource
+  ordersBySlot = {}
+  createdSource = { ...createdSource, tokenSymbol: source.tokenSymbol }
+  await post(handleCreateInvoice, { payment_id: SESSION_ID, source }, { query: '?beta=xlm' })
+  createdSource = savedSource
+  pricedRowFields = { metadata: createdIntent.metadata, destination: createdIntent.destination, symbol: source.tokenSymbol, sourceAmount: createdIntent.source?.amount }
+  ordersBySlot = saved
+  createCalls = 0
+  createdIntent = null
+  return pricedRowFields
+}
+async function seed(row: any) {
+  const f = await pricedFields({ chainId: '1500', tokenSymbol: String(row?.source?.tokenSymbol ?? 'XLM') })
+  // exactIn (stablecoin) rows carry the priced amount on the source side.
+  const source = f.sourceAmount ? { ...row.source, amount: f.sourceAmount } : row.source
+  ordersBySlot[SESSION_ID] = { ...row, source, metadata: f.metadata, destination: f.destination }
+}
+
+describe('a failed XLM attempt never strands the bill', () => {
+  it('xlmNeverPublished: only XLM rows with no address, no memo, no dedicated block and no funding evidence', async () => {
+    const { xlmNeverPublished } = await import('../src/routes/relink-guard')
+    expect(xlmNeverPublished(xlmRow({ status: 'payment_bounced' }, UNPUBLISHED))).toBe(true)
+    expect(xlmNeverPublished(xlmRow({ status: 'payment_expired' }, UNPUBLISHED))).toBe(true)
+    expect(xlmNeverPublished(xlmRow({}, UNPUBLISHED))).toBe(true)
+    expect(xlmNeverPublished(xlmRow({ status: 'payment_bounced' }))).toBe(false) // memo was published
+    expect(xlmNeverPublished(xlmRow({ status: 'payment_bounced' }, { receiverAddress: null }))).toBe(false)
+    expect(xlmNeverPublished(xlmRow({ status: 'payment_bounced' }, { ...UNPUBLISHED, txHash: 'abc' }))).toBe(false)
+    expect(xlmNeverPublished(xlmRow({ status: 'payment_bounced' }, { ...UNPUBLISHED, stellarPayin: { mode: 'dedicated_address', status: 'pending' } }))).toBe(false)
+    expect(xlmNeverPublished(xlmRow({ status: 'payment_completed' }, UNPUBLISHED))).toBe(false)
+    expect(xlmNeverPublished({ ...xlmRow({ status: 'payment_bounced' }, UNPUBLISHED), source: { chainId: '1500', tokenSymbol: 'USDC', receiverAddress: null, receiverMemo: null } })).toBe(false)
+  })
+
+  it('case 1a: bounced XLM order without address or memo, user picks USDC: fresh USDC order in the next slot', async () => {
+    await seed(xlmRow({ status: 'payment_bounced' }, UNPUBLISHED))
+    createdSource = { chainId: '1500', tokenSymbol: 'USDC', amount: '10.6', receiverAddress: HUB, receiverMemo: '12345678' }
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: USDC })
+    expect(status).toBe(200)
+    expect(createCalls).toBe(1)
+    expect(createdIntent.orderId).not.toBe(SESSION_ID)
+    expect(createdIntent.source.tokenSymbol).toBe('USDC')
+    expect(json.replacesExpiredPaymentIds).toEqual(['pay-xlm-old'])
+    expect(checkoutCalls).toBe(0)
+    expect(txMatchCalls).toBe(0)
+  })
+
+  it('case 1b: unpaid XLM order past expiresAt without address or memo, user retries XLM: fresh order', async () => {
+    await seed(xlmRow({ expiresAt: PAST, quoteExpiresAt: PAST }, UNPUBLISHED))
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: XLM }, { query: '?beta=xlm' })
+    expect(status).toBe(200)
+    expect(createCalls).toBe(1)
+    expect(json.source.receiverMemo).toBe(MEMO)
+  })
+
+  it('case 1c: live unpaid XLM order still without address or memo (create may be in flight): 502 retry, no switch, no second order', async () => {
+    await seed(xlmRow({}, UNPUBLISHED))
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: USDC })
+    expect(status).toBe(502)
+    expect(json.code).toBe('XLM_PAY_INSTRUCTIONS_MISSING')
+    expect(createCalls).toBe(0)
+    expect(checkoutCalls).toBe(0)
+  })
+
+  it('a bounced XLM order whose memo was published still blocks the bill (money may have moved)', async () => {
+    await seed(xlmRow({ status: 'payment_bounced' }))
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: USDC })
+    expect(status).toBe(409)
+    expect(json.error.code).toBe('ORDER_ALREADY_ACTIVE')
+    expect(createCalls).toBe(0)
+  })
+
+  it('case 2: live unpaid Stellar USDC order, user picks XLM: the USDC order comes back unchanged (sourceMismatch), no /checkout, no new order', async () => {
+    await seed(xlmRow({ id: 'pay-usdc-old' }, { tokenSymbol: 'USDC', amount: '10.6', receiverMemo: '12345678' }))
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: XLM }, { query: '?beta=xlm' })
+    expect(status).toBe(200)
+    expect(json.reused).toBe(true)
+    expect(json.sourceMismatch).toBe(true)
+    expect(json.rozoPaymentId).toBe('pay-usdc-old')
+    expect(json.source).toMatchObject({ chainId: '1500', tokenSymbol: 'USDC' })
+    expect(json.source.paymentUri).toBeUndefined()
+    expect(checkoutCalls).toBe(0)
+    expect(createCalls).toBe(0)
+  })
+
+  it('case 3: live payable XLM order, user picks USDC: the XLM order comes back unchanged (sourceMismatch), no /checkout, no new order', async () => {
+    await seed(xlmRow())
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: USDC })
+    expect(status).toBe(200)
+    expect(json.reused).toBe(true)
+    expect(json.sourceMismatch).toBe(true)
+    expect(json.rozoPaymentId).toBe('pay-xlm-old')
+    expect(json.source).toMatchObject({ chainId: '1500', tokenSymbol: 'XLM', receiverMemo: MEMO, memoRequired: true })
+    expect(checkoutCalls).toBe(0)
+    expect(createCalls).toBe(0)
+  })
+
+  it('same source on a live payable XLM order is reused as is', async () => {
+    await seed(xlmRow())
+    const { status, json } = await post(handleCreateInvoice, { payment_id: SESSION_ID, source: XLM }, { query: '?beta=xlm' })
+    expect(status).toBe(200)
+    expect(json.reused).toBe(true)
+    expect(json.sourceMismatch).toBeUndefined()
+    expect(json.source.receiverMemo).toBe(MEMO)
+    expect(checkoutCalls).toBe(0)
+  })
+})
+
+describe('existing-order view of a dropped XLM order', () => {
+  it('a bounced XLM order without address or memo is not live and not money in flight', async () => {
+    const { isLive, pickCurrentOrder } = await import('../src/routes/existing-order')
+    const dropped = xlmRow({ status: 'payment_bounced' }, UNPUBLISHED)
+    expect(isLive(dropped)).toBe(false)
+    expect(isLive(xlmRow({}, UNPUBLISHED))).toBe(true) // unpaid: create may still be publishing
+    const published = xlmRow({ status: 'payment_bounced' })
+    expect(pickCurrentOrder([{ id: 'a', slot: 'base', row: published, live: true }])).toBe(published)
+    const fresh = xlmRow({ id: 'pay-new' }, { tokenSymbol: 'USDC', receiverMemo: '12345678' })
+    expect(pickCurrentOrder([
+      { id: 'a', slot: 'base', row: dropped, live: false },
+      { id: 'b', slot: 'retry', row: fresh, live: true },
+    ])).toBe(fresh)
   })
 })

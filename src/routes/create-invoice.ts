@@ -59,6 +59,7 @@ import {
   type RelinkCheck,
   custodyQuoteExpiredUnfunded,
   rowFundingEvidence,
+  xlmNeverPublished,
 } from './relink-guard'
 import { verifyQuoteReceipt, type QuoteReceiptPayload } from './quote-receipt'
 import { isOpenRouterQuote, openClawQuoteAttribution } from './openclaw-attribution'
@@ -376,8 +377,8 @@ export function xlmPayableBlock(
   if (!isStellarXlm(rowSource.chainId, rowSource.tokenSymbol)) return null
   if (xlmPayInstructions(row)) return null
   const message =
-    'The XLM order came back without complete payment instructions (address, amount and memo). ' +
-    'Do not pay it. Retry shortly or pay with USDC.'
+    'The XLM order for this payment link has no complete payment instructions (address, amount and memo). ' +
+    'Do not pay it. Retry shortly.'
   return json(502, {
     ok: false,
     code: 'XLM_PAY_INSTRUCTIONS_MISSING',
@@ -2879,7 +2880,9 @@ async function handleCreateInvoiceTimed(
       })
     }
     const revivedIdx = nowStatuses.findIndex(
-      (st, i) => st !== 'payment_expired' && !custodyQuoteExpiredUnfunded(nowRows[i]),
+      // An XLM order still without address and memo cannot be paid; one that
+      // got them meanwhile counts as revived (never two payable orders).
+      (st, i) => st !== 'payment_expired' && !custodyQuoteExpiredUnfunded(nowRows[i]) && !xlmNeverPublished(nowRows[i]),
     )
     if (revivedIdx < 0) return null
     const revived = replacedRows[revivedIdx]
@@ -2954,7 +2957,10 @@ async function handleCreateInvoiceTimed(
         e.row &&
         e.status !== null &&
         e.status !== REUSABLE_PAYMENT_STATUS &&
-        e.status !== 'payment_expired',
+        e.status !== 'payment_expired' &&
+        // A bounced XLM order that never got an address or memo (its
+        // reservation was refused) moved no money and blocks nothing.
+        !xlmNeverPublished(e.row),
     )
     if (inFlight) {
       return json(409, {
@@ -3196,6 +3202,12 @@ async function handleCreateInvoiceTimed(
       // Lightning included): the custody address may already have been shown
       // or paid, and upstream /checkout has no BTC custody rotation.
       const btcOnchainInvolved = btcOnchain || isBtcOnchain(rowSource.chainId, rowSource.tokenSymbol)
+      // Native XLM is never rotated in place, into or out of it: upstream
+      // /checkout refuses rotation INTO XLM, and rotating OUT would retire a
+      // hub + memo leg whose late payments only monitor-stellar's XLM path
+      // knows how to price. The existing order is reported unchanged
+      // (sourceMismatch), as for on-chain BTC and ZEC.
+      const xlmInvolved = isStellarXlm(source.chainId, source.tokenSymbol) || isStellarXlm(rowSource.chainId, rowSource.tokenSymbol)
       // Native order past its price lock, unfunded (nativeRequoteEligible):
       // the stale quote is never handed back while upstream can price a new
       // one. Same source = re-quote in place (/checkout with the same coin);
@@ -3209,7 +3221,7 @@ async function handleCreateInvoiceTimed(
       const requoteLive = (r: any): boolean =>
         expiredRequote ? stableOrderLive(r, source) : nativeLockLive(r, source)
       if ((sourceDiffers(rowSource, source) || requote) && existing?.id) {
-        if (btcOnchainInvolved) {
+        if (btcOnchainInvolved || xlmInvolved) {
           rotationFailure = 'native_not_rotatable'
         } else if (zecReceiveDiffers(rowSource, source)) {
           // Same coin, other pay-in mode: never switched in place (the

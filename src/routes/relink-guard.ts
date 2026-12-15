@@ -174,6 +174,33 @@ export function btcQuoteExpiredUnfunded(row: any): boolean {
   return rowFundingEvidence(row) === null
 }
 
+/**
+ * A native XLM order (chain 1500) whose payment instructions were never
+ * published: no receiver address, no memo, no memo-free dedicated address
+ * block, and no funding evidence on the row. rozo-intents-api inserts an XLM
+ * order without address and memo and publishes them only after its capacity
+ * reservation succeeds; a refused reservation deletes the row or, if the
+ * delete fails, bounces it. Nothing can be matched to such an order
+ * (monitor-stellar matches native XLM by hub + memo), so once it is no longer
+ * payment_unpaid-and-live it never blocks a new order for the link.
+ * A payment_unpaid, unexpired unpublished row is still treated as live
+ * (create-invoice refuses with XLM_PAY_INSTRUCTIONS_MISSING): it may be an
+ * order whose create is still in flight and about to be published, and
+ * replacing it then could leave two payable orders for one bill.
+ */
+export function xlmNeverPublished(row: any): boolean {
+  if (!row || typeof row !== 'object') return false
+  const src = row.source
+  if (String(src?.chainId ?? '') !== '1500' || String(src?.tokenSymbol ?? '').toUpperCase() !== 'XLM') return false
+  const status = row?.status ?? row?.payment_status ?? null
+  if (status !== 'payment_unpaid' && status !== 'payment_bounced' && status !== 'payment_expired') return false
+  const empty = (v: unknown) => v === undefined || v === null || v === ''
+  if (!empty(src?.receiverAddress) || !empty(src?.receiverMemo)) return false
+  if (src?.stellarPayin != null) return false
+  if (!empty(src?.receiverAddressContract) || !empty(src?.receiverMemoContract)) return false
+  return rowFundingEvidence(row) === null
+}
+
 /** A custody-rail order (ZEC or on-chain BTC) whose quote expired unfunded. */
 export function custodyQuoteExpiredUnfunded(row: any): boolean {
   return zecQuoteExpiredUnfunded(row) || btcQuoteExpiredUnfunded(row)
@@ -237,6 +264,10 @@ export async function checkPreviousOrderUnfunded(
   // the EVM omni scan, which never covers Zcash) is the authority, and it
   // reports nothing received. Late funds there become anomaly funds.
   if (id && custodyQuoteExpiredUnfunded(row)) return { ok: true }
+  // Native XLM order that never got an address or memo: nothing can pay it.
+  // Only reached for a row that is not live (expired, bounced, or unpaid
+  // past expiresAt); a live unpublished row is never a "previous" order.
+  if (id && xlmNeverPublished(row)) return { ok: true }
   const expiry = Date.parse(row?.expiresAt ?? '')
   const unpaidPastExpiry =
     opts.expiredUnpaid === true && status === 'payment_unpaid' && Number.isFinite(expiry) && expiry <= Date.now()

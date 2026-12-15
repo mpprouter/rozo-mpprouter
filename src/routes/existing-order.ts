@@ -14,7 +14,7 @@
 import type { Env } from '../index'
 import { contractVariantIds, retryOrderIds } from '../mpp/contract-variant'
 import { stripeOrderId } from './stripe-fulfillment'
-import { custodyQuoteExpiredUnfunded, rowFundingEvidence } from './relink-guard'
+import { custodyQuoteExpiredUnfunded, rowFundingEvidence, xlmNeverPublished } from './relink-guard'
 
 import { ROZO_INTENTS_BASE, intentsReadBase, isIntentsPaymentNotFound } from './intents-base'
 
@@ -158,7 +158,17 @@ export function isLookupTargetValid(target: ExistingOrderTarget): boolean {
  */
 export function isLive(row: any): boolean {
   const exp = Date.parse(row?.expiresAt ?? '')
-  return Number.isFinite(exp) && exp > Date.now() && !custodyQuoteExpiredUnfunded(row)
+  return Number.isFinite(exp) && exp > Date.now() && !custodyQuoteExpiredUnfunded(row) && !xlmDropped(row)
+}
+
+/**
+ * A native XLM order rozo-intents-api dropped (bounced or expired) before it
+ * ever got an address or memo: not live, whatever its expiresAt says. A
+ * payment_unpaid unpublished XLM order stays live (its create may still be
+ * in flight), see xlmNeverPublished.
+ */
+function xlmDropped(row: any): boolean {
+  return readPaymentStatus(row) !== REUSABLE_PAYMENT_STATUS && xlmNeverPublished(row)
 }
 
 export function classifyOrderState(row: any): ExistingOrderState {
@@ -263,7 +273,8 @@ export function pickCurrentOrder(entries: OrderSlotEntry[]): any | null {
   if (found.length === 0) return null
   const inFlight = found.find((e) => {
     const st = readPaymentStatus(e.row)
-    return st !== null && st !== REUSABLE_PAYMENT_STATUS && st !== 'payment_expired'
+    // A bounced XLM order that never got an address or memo moved no money.
+    return st !== null && st !== REUSABLE_PAYMENT_STATUS && st !== 'payment_expired' && !xlmNeverPublished(e.row)
   })
   if (inFlight) return inFlight.row
   const newest = (pred: (e: OrderSlotEntry) => boolean) =>
