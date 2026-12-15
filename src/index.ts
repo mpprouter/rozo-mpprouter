@@ -497,6 +497,11 @@ export interface Env extends GiftEnv {
   // (missing or unknown = "off"): see xmrBetaMode in routes/xmr-beta-store.ts
   // and the README operating rule. Low-risk config, lives in ROUTER_CONFIG_JSON.
   XMR_BETA_MODE?: string
+  // Memo-free Stellar USDC on create-invoice (routes/stellar-dedicated-create.ts).
+  // "on" (exactly) lets a caller ask for a dedicated deposit address with the
+  // top-level body field stellarPayinMode: "dedicated_address"; anything else
+  // ignores that field. Low-risk config, lives in ROUTER_CONFIG_JSON.
+  STELLAR_DEDICATED_CREATE_INVOICE?: string
   // ChangeNOW partner API key (Worker secret of exactly this name). Absent =
   // ChangeNOW is simply unavailable and Wagyu alone is quoted.
   CHANGENOWAPI_KEY?: string
