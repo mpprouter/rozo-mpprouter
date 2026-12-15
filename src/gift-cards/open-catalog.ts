@@ -218,9 +218,11 @@ export async function readCountryCatalog(apiKey: string, country: string, denyli
   if (!excluded) return null
   const out = new Map<string, OpenItem>()
   for (let page = 0; page < MAX_INCLUDE_PAGES; page++) {
-    if (!await budget()) return page === 0 ? null : [...out.values()]
+    // A refresh that fails part way is not a refresh: return null so the
+    // caller keeps the previous complete list instead of a truncated one.
+    if (!await budget()) return null
     let data: unknown[]
-    try { data = await readProductListPage(apiKey, country, GIFT_CARD_FILTER_CATEGORIES, page * PAGE_LIMIT, fetcher) } catch { return page === 0 ? null : [...out.values()] }
+    try { data = await readProductListPage(apiKey, country, GIFT_CARD_FILTER_CATEGORIES, page * PAGE_LIMIT, fetcher) } catch { return null }
     for (const raw of data) {
       const a = admitOpenProduct(raw, { country, viaGiftFilter: true, excludedIds: excluded, denylist })
       if (a.ok && !out.has(a.item.id)) out.set(a.item.id, a.item)

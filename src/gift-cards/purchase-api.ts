@@ -421,9 +421,13 @@ export class PurchaseLedger {
     const backoff = cached && cached.meta.tried + OPEN_CATALOG_RETRY_MS > t
     const deny = openCatalogDenylist(this.env)
     const serve = (items: OpenItem[]) => items.filter(i => !deny.has(i.id))
-    if (fresh || backoff) return serve(cached?.items ?? [])
+    if (fresh) return serve(cached?.items ?? [])
+    // Wait for a refresh already in flight before applying the retry backoff:
+    // the first load writes `tried` up front, which must not make concurrent
+    // readers see an empty list while the supplier call is still running.
     const flying = this.countryFlights.get(country)
     if (flying) return serve(await flying)
+    if (backoff) return serve(cached?.items ?? [])
     const run = (async () => {
       await markCountryTried(this.store, country, t)
       const items = await readCountryCatalog(this.env.BITREFILL_API_KEY ?? '', country, deny, () => this.spend('ocat-rate:', OPEN_CATALOG_DAILY_PAGES))
