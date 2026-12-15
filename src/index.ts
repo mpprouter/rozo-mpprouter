@@ -464,7 +464,8 @@ export interface Env extends GiftEnv {
   // Missing while BITREFILL_ENABLED=true => 503 BITREFILL_NOT_CONFIGURED.
   ROZO_BITREFILL_API_KEY?: string
   // Bitrefill funder model (founder 2026-11-11): "true" = new Bitrefill orders
-  // go under merchant_openrouter priced invoice + 1%, and the webhook asks
+  // go under merchant_openrouter priced invoice + BITREFILL_FEE_BPS (0 since
+  // 2026-12-15, 1% before), and the webhook asks
   // pay-invoice (provider "bitrefill") to pay the invoice from the funder.
   // Anything else = today's direct wallet_bitrefillpay model, no funder send.
   BITREFILL_FUNDER_SEND_ENABLED?: string

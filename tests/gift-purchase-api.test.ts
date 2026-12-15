@@ -17,7 +17,7 @@ import { hash } from '../src/gift-cards/auth'
 import { purchaseRoute, PURCHASE_API_ROUTES } from '../src/gift-cards/purchase-route'
 import { claimKeyId, derToP1363 } from '../src/gift-cards/passkey-claim'
 import { approvedCatalogProducts, approvedProducts, parseProductPackages } from '../src/gift-cards/bitrefill-catalog'
-import { computeBitrefillBinding } from '../src/routes/bitrefill-binding'
+import { bitrefillMetadataBlock, computeBitrefillBinding } from '../src/routes/bitrefill-binding'
 import { handleRozoWebhook } from '../src/routes/webhook'
 import { sweepBitrefillFulfillments } from '../src/routes/bitrefill-settle'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
@@ -54,7 +54,9 @@ const BRANDS = [
 ]
 type Brand = typeof BRANDS[number]
 const VIETNAM: Brand = { product: 'steam-vietnam', name: 'Steam Vietnam', packages: [['steam-vietnam<&>100000', 100000]], pick: 'steam-vietnam<&>100000', face: '100000' }
-const mockProducts = [...BRANDS, VIETNAM]
+// Live Bitrefill shape (2026-12-15): name "OpenAI ChatGPT USA", fixed 20..240 USD packages.
+const OPENAI_USA: Brand = { product: 'openai-usa', name: 'OpenAI ChatGPT USA', packages: Array.from({ length: 12 }, (_, i) => ['openai-usa<&>' + (i + 1) * 20, (i + 1) * 20] as [string, number]), pick: 'openai-usa<&>20', face: '20' }
+const mockProducts = [...BRANDS, VIETNAM, OPENAI_USA]
 // Upstream search fixture (other regions and brands). The API must never call
 // it: search is answered from the approved list (tests assert zero calls).
 const SEARCH = [
@@ -395,10 +397,11 @@ describe.each(BRANDS)('purchase lifecycle: $product', (b) => {
     f.landing.signers.set(b64(pk.id), { key: pk.keys.publicKey, wallet: WALLET })
     const { q, o } = await buy(f, b)
     const face = Number(b.face), supplier = (face + 0.5).toString()
-    expect(q).toMatchObject({ status: 'payable', face: { amount: b.face, currency: 'USD' }, supplier: { amount: supplier, currency: 'USDC' }, service_fee: { bps: 100, currency: 'USDC' }, source: { chainId: '8453', tokenSymbol: 'USDC' } })
-    // Existing Bitrefill funder fee (BITREFILL_FEE_BPS = 100) on the invoice amount.
-    const inv = parseUsdcAtomic(supplier), fee = computeServiceFeeAtomic(inv, 100)
-    expect(q.service_fee.amount).toBe(formatUsdcAtomic(fee))
+    expect(q).toMatchObject({ status: 'payable', face: { amount: b.face, currency: 'USD' }, supplier: { amount: supplier, currency: 'USDC' }, service_fee: { bps: 0, currency: 'USDC' }, source: { chainId: '8453', tokenSymbol: 'USDC' } })
+    // Bitrefill funder fee is 0 since 2026-12-15 (BITREFILL_FEE_BPS = 0).
+    const inv = parseUsdcAtomic(supplier), fee = computeServiceFeeAtomic(inv, 0)
+    expect(fee).toBe(0n)
+    expect(q.service_fee.amount).toBe('0')
     expect(q.total.amount).toBe(formatUsdcAtomic(inv + fee))
     expect(f.calls['bitrefill:invoice']).toBe(1)
     const row = f.rowOf(o.order_id)
@@ -1018,6 +1021,99 @@ describe('managed marker on the Intents order (re-review)', () => {
   })
 })
 
+describe('Bitrefill fee 0 since 2026-12-15, legacy 1% orders keep working', () => {
+  const b = BRANDS[0]
+  /** Rewrite a just-created order and its Intents row as if both were frozen at feeBps before the deploy. */
+  async function freezeAs(f: F, orderId: string, feeBps: number) {
+    const o = f.order(orderId), row = f.rowOf(orderId)
+    const inv = parseUsdcAtomic(o.invoice.amount)
+    const fee = computeServiceFeeAtomic(inv, feeBps)
+    const total = formatUsdcAtomic(inv + fee)
+    f.store.data.set('o:' + orderId, { ...o, pricing: { supplier: o.pricing.supplier, fee: formatUsdcAtomic(fee), fee_bps: feeBps, total } })
+    row.metadata.bitrefill = await bitrefillMetadataBlock(ADMIN, {
+      invoiceId: o.invoice.invoice_id, address: o.invoice.address, amountAtomic: inv, expiresAt: row.metadata.bitrefill.expiresAt,
+      feeBps, serviceFeeAtomic: fee, callerPaysAtomic: inv + fee,
+    })
+    row.destination.amount = total
+    return { inv, fee, total }
+  }
+
+  it('a new quote and order carry fee 0: total equals the supplier invoice', async () => {
+    const f = await fixture()
+    await f.bind()
+    const { q, o } = await buy(f, b)
+    expect(q.service_fee).toEqual({ amount: '0', currency: 'USDC', bps: 0 })
+    expect(q.total.amount).toBe(q.supplier.amount)
+    expect(o.service_fee).toEqual({ amount: '0', currency: 'USDC', bps: 0 })
+    const row = f.rowOf(o.order_id)
+    expect(row.metadata.bitrefill.feeBps).toBe(0)
+    expect(row.destination.amount).toBe(q.supplier.amount)
+  })
+
+  it('a legacy order frozen at 100 bps is still verified, paid out and settled at its frozen price', async () => {
+    const f = await fixture()
+    await f.bind()
+    const { o } = await buy(f, b)
+    const { inv, fee } = await freezeAs(f, o.order_id, 100)
+    expect(fee).toBeGreaterThan(0n)
+    const row = f.rowOf(o.order_id)
+    payin(row); step()
+    let v = (await f.api('GET', '/v1/orders/' + o.order_id)).json
+    expect(v).toMatchObject({ payment_status: 'received', service_fee: { bps: 100, amount: formatUsdcAtomic(fee) } })
+    payoutCompleted(row); step()
+    await f.webhook(row)
+    expect(f.calls.pay).toBe(1)
+    // The funder pays Bitrefill the invoice amount only.
+    expect(f.rpc.amount).toBe(inv)
+  })
+
+  it('a frozen fee outside {0, 100} is refused (fail closed): manual review, no payment', async () => {
+    const f = await fixture()
+    await f.bind()
+    const { o } = await buy(f, b)
+    await freezeAs(f, o.order_id, 50)
+    const row = f.rowOf(o.order_id)
+    payin(row); step()
+    await f.api('GET', '/v1/orders/' + o.order_id)
+    expect(f.order(o.order_id)).toMatchObject({ state: 'manual_review', case_reason: 'PAYIN_EVIDENCE_MISMATCH' })
+    payoutCompleted(row)
+    await f.webhook(row)
+    expect(f.calls.pay ?? 0).toBe(0)
+  })
+
+  it('an order quoted at one fee but frozen at another is refused', async () => {
+    const f = await fixture()
+    await f.bind()
+    const { o } = await buy(f, b)
+    await freezeAs(f, o.order_id, 100)
+    // The order still says 0 bps but the Intents row is frozen at 100.
+    const cur = f.order(o.order_id)
+    f.store.data.set('o:' + o.order_id, { ...cur, pricing: { ...cur.pricing, fee_bps: 0 } })
+    payin(f.rowOf(o.order_id)); step()
+    await f.api('GET', '/v1/orders/' + o.order_id)
+    expect(f.order(o.order_id)).toMatchObject({ state: 'manual_review', case_reason: 'PAYIN_EVIDENCE_MISMATCH' })
+  })
+
+  it('a live 1% quote from before the change is not ordered and not reused: requote, then a fee 0 quote', async () => {
+    const f = await fixture()
+    await f.bind()
+    const q = await f.api('POST', '/v1/quotes', { body: quoteBody(b) })
+    expect(q.json.service_fee.bps).toBe(0)
+    const stored = f.store.data.get('pq:' + q.json.quote_id) as any
+    const inv = parseUsdcAtomic(stored.pricing.supplier), fee = computeServiceFeeAtomic(inv, 100)
+    f.store.data.set('pq:' + q.json.quote_id, { ...stored, pricing: { ...stored.pricing, fee: formatUsdcAtomic(fee), fee_bps: 100, total: formatUsdcAtomic(inv + fee) } })
+    const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    expect(o.status).toBe(409)
+    expect(o.json).toMatchObject({ error: 'REQUOTE_REQUIRED', reason: 'pricing_changed' })
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+    const again = await f.api('POST', '/v1/quotes', { body: quoteBody(b) })
+    expect(again.json.quote_id).not.toBe(q.json.quote_id)
+    expect(again.json.service_fee).toEqual({ amount: '0', currency: 'USDC', bps: 0 })
+    const ok = await f.api('POST', '/v1/orders', { body: orderBody(again.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    expect(ok.status).toBe(201)
+  })
+})
+
 describe('regional Bitrefill whitelist pilot', () => {
   const grab = ['GRABFOOD', 'TH', 'THB', 'grabfood-thailand']
   it('limits OpenAI to the US SKU in USD and requires explicit configuration', () => {
@@ -1026,6 +1122,39 @@ describe('regional Bitrefill whitelist pilot', () => {
     expect(accept(['OPENAI','GB','USD','openai-usa'])).toBeNull()
     expect(accept(['OPENAI','US','EUR','openai-usa'])).toBeNull()
     expect(accept(['OPENAI','US','USD','other-usa'])).toBeNull()
+  })
+  it('accepts the live OpenAI product names and refuses other countries or prefixes', () => {
+    const p = approvedCatalogProducts(JSON.stringify([['OPENAI', 'US', 'USD', 'openai-usa']]))![0]
+    const product = (name: string) => ({ data: { id: 'openai-usa', name, currency: 'USD', country_code: 'US', in_stock: true, recipient_type: 'none', type: 'gift_card',
+      packages: [{ id: 'openai-usa<&>20', value: 20 }] } })
+    for (const ok of ['OpenAI ChatGPT USA', 'OpenAI', 'OpenAI ChatGPT', 'OpenAI ChatGPT US', 'OpenAI Gift Card', 'openai chatgpt usa'])
+      expect(parseProductPackages(product(ok), p).status, ok).toBe('available')
+    for (const bad of ['OpenAI ChatGPT Brazil', 'NotOpenAI', 'OpenAI ChatGPT USA Plus', 'Fake OpenAI ChatGPT USA', 'OpenAI USAX', 'OpenAIUSA'])
+      expect(() => parseProductPackages(product(bad), p), bad).toThrow()
+  })
+  it('OpenAI offers only fixed packages, never the custom amount range', () => {
+    const p = approvedCatalogProducts(JSON.stringify([['OPENAI', 'US', 'USD', 'openai-usa']]))![0]
+    const detail = parseProductPackages({ data: { id: 'openai-usa', name: 'OpenAI ChatGPT USA', currency: 'USD', country_code: 'US', in_stock: true, recipient_type: 'none', type: 'gift_card',
+      packages: OPENAI_USA.packages.map(([id, value]) => ({ id, value })), range: { min: 15, max: 250, step: 0.01 } } }, p)
+    expect(detail.packages.map(x => x.face_amount)).toEqual(['20', '40', '60', '80', '100', '120', '140', '160', '180', '200', '220', '240'])
+    expect(detail.packages.every(x => x.package_id === 'openai-usa<&>' + x.face_amount)).toBe(true)
+  })
+  it('production-like OpenAI config: public buyer sees 20..120 under the 120 face cap, larger packages refused, order at fee 0', async () => {
+    const f = await fixture({ GIFT_PILOT_MAX_FACE_USD: '120', GIFT_PUBLIC_ORDERS_ENABLED: 'true',
+      GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa,openai-usa',
+      GIFT_BITREFILL_PRODUCTS_JSON: JSON.stringify([['NETFLIX', 'US', 'USD', 'netflix-usa'], ['STEAM', 'US', 'USD', 'steam-usa'], ['OPENAI', 'US', 'USD', 'openai-usa']]) })
+    await f.bind()
+    const catalog = await f.api('GET', '/v1/catalog/openai-usa')
+    expect(catalog.status).toBe(200)
+    expect(catalog.json).toMatchObject({ product_id: 'openai-usa', brand: 'OpenAI (US only)', country: 'US', face_currency: 'USD', inventory_status: 'available', purchase_status: 'buyable' })
+    expect(catalog.json.purchase_schema.properties.package_id.enum).toEqual([20, 40, 60, 80, 100, 120].map(v => 'openai-usa<&>' + v))
+    const over = await f.api('POST', '/v1/quotes', { body: quoteBody(OPENAI_USA, undefined, 'openai-usa<&>140') })
+    expect(over.status).toBe(422)
+    expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)
+    const { q, o } = await buy(f, { ...OPENAI_USA, pick: 'openai-usa<&>120', face: '120' })
+    expect(q).toMatchObject({ face: { amount: '120', currency: 'USD' }, supplier: { amount: '120.5' }, service_fee: { amount: '0', bps: 0 }, total: { amount: '120.5' } })
+    expect(o.brand).toBe('OpenAI (US only)')
+    expect(f.rowOf(o.order_id).metadata.bitrefill.feeBps).toBe(0)
   })
   const choices = [grab, ['STEAM', 'VN', 'VND', 'steam-vietnam'], ['NETFLIX', 'EU', 'EUR', 'netflix-eu']]
   it('accepts the provider region tuples and rejects unsupported regions, currencies and Grab products', () => {

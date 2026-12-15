@@ -19,23 +19,23 @@ const orderId = { name: 'order_id', in: 'path', required: true, schema: { type: 
 
 const netflixQuote = {
   quote_id: '6f1c2d3e-0000-4000-8000-000000000001', status: 'payable', product_id: 'netflix-usa', package_id: 'netflix-usa<&>30',
-  face: { amount: '30', currency: 'USD' }, supplier: { amount: '30.5', currency: 'USDC' }, service_fee: { amount: '0.31', currency: 'USDC', bps: 100 },
-  total: { amount: '30.81', currency: 'USDC' }, source: { chainId: '8453', tokenSymbol: 'USDC' },
+  face: { amount: '30', currency: 'USD' }, supplier: { amount: '30.5', currency: 'USDC' }, service_fee: { amount: '0', currency: 'USDC', bps: 0 },
+  total: { amount: '30.5', currency: 'USDC' }, source: { chainId: '8453', tokenSymbol: 'USDC' },
   network_fee_note: 'total is the Base USDC amount the order settles. The source network and bridge fee is added on the source side and shown in next_action.payment.amount after the order is created.',
   expires_at: '2026-12-08T10:15:00.000Z',
 }
-const steamQuote = { ...netflixQuote, quote_id: '6f1c2d3e-0000-4000-8000-000000000002', product_id: 'steam-usa', package_id: 'steam-usa<&>20', face: { amount: '20', currency: 'USD' }, supplier: { amount: '20.5', currency: 'USDC' }, service_fee: { amount: '0.21', currency: 'USDC', bps: 100 }, total: { amount: '20.71', currency: 'USDC' } }
+const steamQuote = { ...netflixQuote, quote_id: '6f1c2d3e-0000-4000-8000-000000000002', product_id: 'steam-usa', package_id: 'steam-usa<&>20', face: { amount: '20', currency: 'USD' }, supplier: { amount: '20.5', currency: 'USDC' }, service_fee: { amount: '0', currency: 'USDC', bps: 0 }, total: { amount: '20.5', currency: 'USDC' } }
 const unpaidOrder = {
   order_id: '0a1b2c3d-0000-4000-8000-000000000001', product_id: 'netflix-usa', brand: 'Netflix', country: 'US', package_id: 'netflix-usa<&>30',
-  face: { amount: '30', currency: 'USD' }, total: { amount: '30.81', currency: 'USDC' }, service_fee: { amount: '0.31', currency: 'USDC', bps: 100 },
+  face: { amount: '30', currency: 'USD' }, total: { amount: '30.5', currency: 'USDC' }, service_fee: { amount: '0', currency: 'USDC', bps: 0 },
   payment_status: 'awaiting_funds', payout: { status: 'none' }, supplier_settlement: { status: 'none' }, fulfillment_status: 'pending',
-  next_action: { type: 'pay', payment: { rozoPaymentId: 'b6e1...c2f0', chainId: '8453', tokenSymbol: 'USDC', tokenAddress: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', amount: '30.86', receiverAddress: '0xcdcdcd...cdcd' }, pay_by: '2026-12-08T10:50:00.000Z' },
+  next_action: { type: 'pay', payment: { rozoPaymentId: 'b6e1...c2f0', chainId: '8453', tokenSymbol: 'USDC', tokenAddress: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', amount: '30.55', receiverAddress: '0xcdcdcd...cdcd' }, pay_by: '2026-12-08T10:50:00.000Z' },
   created_at: '2026-12-08T10:00:00.000Z', updated_at: '2026-12-08T10:00:01.000Z',
 }
 const readyOrder = {
   ...unpaidOrder, order_id: '0a1b2c3d-0000-4000-8000-000000000002', product_id: 'steam-usa', brand: 'Steam', package_id: 'steam-usa<&>20', face: { amount: '20', currency: 'USD' },
-  total: { amount: '20.71', currency: 'USDC' }, service_fee: { amount: '0.21', currency: 'USDC', bps: 100 },
-  payment_status: 'received', paid: { amount: '20.76', currency: 'USDC' }, payout: { status: 'completed', tx_hash: '0x1111...1111' },
+  total: { amount: '20.5', currency: 'USDC' }, service_fee: { amount: '0', currency: 'USDC', bps: 0 },
+  payment_status: 'received', paid: { amount: '20.55', currency: 'USDC' }, payout: { status: 'completed', tx_hash: '0x1111...1111' },
   supplier_settlement: { status: 'paid' }, fulfillment_status: 'ready_to_claim', next_action: { type: 'open_owner_claim_page', url: 'https://gift.rozo.ai/claim-pk/0a1b2c3d-0000-4000-8000-000000000002' },
 }
 const catalogItem = { product_id: 'netflix-usa', brand: 'Netflix', category: 'gift_card', country: 'US', face_currency: 'USD', inventory_status: 'available', observed_at: '2026-12-08T10:00:00.000Z', purchase_status: 'buyable' }

@@ -32,8 +32,8 @@ async function fixture(){
       case 'catalog':stockHook?.();return Response.json({...b,in_stock:inStock,face_amounts:['30','60'],lowest_price:'30'})
       case 'quote':return Response.json({supplier_price:supplierPrice,expires_at:new Date(Date.now()+300000).toISOString(),payment_methods:[{chain_id:'8453',token_symbol:'USDC'},{chain_id:'stellar',token_symbol:'USDC'}]})
       case 'invoice':if(invoiceThrows)throw Error('unknown invoice outcome');invoiceId=invoice.invoice_id;lineId=invoice.line_id;return Response.json(invoice)
-      case 'intents':paymentId='sim-payment';paymentChain=b.method.chain_id;return Response.json({payment_id:paymentId,payment_url:'https://gift-simulator.invalid/pay/sim-payment',expires_at:new Date(Date.now()+200000).toISOString(),chain_id:paymentChain,token_symbol:'USDC',total:'30.3',wallet_instructions:paymentChain==='stellar'?{network:'simulation-stellar',asset_id:'SIM_STELLAR_USDC',beneficiary:'SIMULATED_STELLAR_BENEFICIARY',memo:'sim-'+b.order_id,amount_atoms:'303000000',network_fee:'0.00001',network_fee_asset:'XLM'}:undefined})
-      case 'payin_status':return Response.json({state:paid?'paid':'pending',order_id:b.order_id,payment_id:paymentId,total:'30.3',chain_id:paymentChain,token_symbol:'USDC',final:true,event_id:'sim-pay-event',received_at:new Date(Date.now()+(late?300000:0)).toISOString()})
+      case 'intents':paymentId='sim-payment';paymentChain=b.method.chain_id;return Response.json({payment_id:paymentId,payment_url:'https://gift-simulator.invalid/pay/sim-payment',expires_at:new Date(Date.now()+200000).toISOString(),chain_id:paymentChain,token_symbol:'USDC',total:'30',wallet_instructions:paymentChain==='stellar'?{network:'simulation-stellar',asset_id:'SIM_STELLAR_USDC',beneficiary:'SIMULATED_STELLAR_BENEFICIARY',memo:'sim-'+b.order_id,amount_atoms:'300000000',network_fee:'0.00001',network_fee_asset:'XLM'}:undefined})
+      case 'payin_status':return Response.json({state:paid?'paid':'pending',order_id:b.order_id,payment_id:paymentId,total:'30',chain_id:paymentChain,token_symbol:'USDC',final:true,event_id:'sim-pay-event',received_at:new Date(Date.now()+(late?300000:0)).toISOString()})
       case 'simulate_payment':paid=true;return Response.json({ok:true})
       case 'settle':if(settleUnknown)throw Error('simulated timeout');return Response.json({})
       case 'settlement_status':return Response.json({...invoice,state:delivery?'paid':refundEvidence?'expired_unpaid':'unknown',final:delivery||refundEvidence})
@@ -70,7 +70,7 @@ async function setup(f:Awaited<ReturnType<typeof fixture>>,chain_id='8453',verif
     expect((await request('/wallet/bind',{post:{challenge:c.challenge},wallet:TEST_WALLET})).status).toBe(200)
   }
   const q=await (await request('/quotes',{post:{brand:'NETFLIX',billing_country:'US',face_currency:'USD',face_amount:'30'},idem:crypto.randomUUID()})).json() as any
-  expect(q.total).toBe('30.3')
+  expect(q.total).toBe('30')
   const claim={claim:true,sub:'claim-a-browser-001'}
   const secret=crypto.randomUUID(),csrf=crypto.randomUUID(),challenge=crypto.randomUUID()
   const hashes={claim_hash:await hash(secret),csrf_hash:await hash(csrf),challenge_hash:await hash(challenge)}
@@ -106,7 +106,7 @@ describe('Netflix gift simulation',()=>{
     expect((await b.json() as any).order_id).toBe(order.order_id)
     expect(f.counts.invoice).toBe(1)
     const pending=await (await request('/orders/'+order.order_id)).json() as any
-    expect(pending).toMatchObject({brand:'NETFLIX',billing_country:'US',face_currency:'USD',payment_currency:'USDC',total:'30.3'})
+    expect(pending).toMatchObject({brand:'NETFLIX',billing_country:'US',face_currency:'USD',payment_currency:'USDC',total:'30'})
     expect(pending.paid_amount).toBeUndefined()
     f.markPaid()
     await Promise.all([f.ledger.alarm(),f.ledger.alarm()])
@@ -118,7 +118,7 @@ describe('Netflix gift simulation',()=>{
     expect((await request(path,{sub:'browser-b-original'})).status).toBe(404)
     expect((await request(path+'/reveal',{claim:true,sub:'claim-b-browser-001',post:{claim_secret:secret,csrf,receipt_id}})).status).toBe(404)
     const status=await (await request(path)).json() as any
-    expect(status).toMatchObject({state:'ready',paid_currency:'USDC',paid_amount:'30.3'})
+    expect(status).toMatchObject({state:'ready',paid_currency:'USDC',paid_amount:'30'})
     expect(status.content).toBeUndefined()
     expect((await request('/wallet/disconnect',{post:{}})).status).toBe(200)
     const result=await request(path+'/reveal',{...claim,post:{claim_secret:secret,csrf,receipt_id}})
@@ -151,7 +151,7 @@ it('public simulated payment reveals no ownership, no secret; buyer B can pay',a
   const pay=new URL(result.payment_url)
   const r=await giftRoute(new Request(pay,{headers:{accept:'application/json'}}),f.env)
   const view=await r.json() as any
-  expect(view.total).toBe('30.3')
+  expect(view.total).toBe('30')
   expect(view.simulation).toBe(true)
   expect(view.order_id).toBeUndefined()
   expect(view.claim_url).toBeUndefined()
@@ -175,9 +175,9 @@ it('same order wallet proof is scoped to fresh read/approve; one funding submiss
   expect(Buffer.from(c,'base64url').subarray(0,22).toString()).toBe('rozo-gift-pay-read-v1:')
   expect((await request(path+'/view',{...walletActor,sub:'wallet-browser-wrong',wallet:TEST_WALLET,post:{challenge:c}})).status).toBe(404)
   const snapshot=await (await request(path+'/view',{...walletActor,wallet:TEST_WALLET,post:{challenge:c}})).json() as any
-  expect(snapshot.total).toBe('30.3')
+  expect(snapshot.total).toBe('30')
   expect(snapshot.asset_id).toBe('SIM_STELLAR_USDC')
-  expect(snapshot.amount_atoms).toBe('303000000')
+  expect(snapshot.amount_atoms).toBe('300000000')
   expect((await request(path+'/view',{...walletActor,wallet:TEST_WALLET,post:{challenge:c}})).status).toBe(404)
   const a=await challenge('approve')
   const post={challenge:a,snapshot_id:snapshot.snapshot_id,approved:true}
@@ -260,9 +260,10 @@ it('stock and inclusive exact fee cap are evaluated after wallet authorization',
   const unavailable=await quote('TH','THB')
   expect(unavailable.status).toBe(400)
   expect(f.counts).toEqual({})
-  f.setPrice('198.01')
+  // Fee 0 since 2026-12-15: the inclusive 200.00 cap is on the supplier price.
+  f.setPrice('200')
   expect((await (await quote()).json() as any).total).toBe('200')
-  f.setPrice('198.02')
+  f.setPrice('200.01')
   expect((await (await quote()).json() as any).error).toBe('LIMIT_EXCEEDED')
   f.setOutOfStock()
   expect((await (await quote()).json() as any).error).toBe('STOCK_UNAVAILABLE')

@@ -34,7 +34,9 @@ export interface ApprovedProduct {
 export const BRAND_RULES:Record<ApprovedBrand,{name:RegExp,regions:readonly (readonly [string,string])[]}>={
   NETFLIX:{name:/\bnetflix\b/i,regions:[...REGIONS.filter(([,,p])=>!!p).map(([c,cur])=>[c,cur] as const),['EU','EUR']]},
   STEAM:{name:/\bsteam\b/i,regions:[['AE','AED'],['BR','BRL'],['CL','CLP'],['CO','COP'],['HK','HKD'],['ID','IDR'],['IN','INR'],['KW','KWD'],['MX','MXN'],['MY','MYR'],['PE','PEN'],['PH','PHP'],['PL','PLN'],['SG','SGD'],['TH','THB'],['TW','TWD'],['US','USD'],['UY','UYU'],['VN','VND'],['ZA','ZAR']]},
-  OPENAI:{name:/^OpenAI(?: ChatGPT)?(?: Gift Card)?$/i,regions:[['US','USD']]},
+  // Bitrefill's live name is "OpenAI ChatGPT USA" (2026-12-15); an optional
+  // trailing " USA" / " US" is accepted, still anchored to start with OpenAI.
+  OPENAI:{name:/^OpenAI(?: ChatGPT)?(?: Gift Card)?(?: USA| US)?$/i,regions:[['US','USD']]},
   GRABFOOD:{name:/^GrabFood(?: Thailand)?$/i,regions:[['TH','THB']]},
 }
 export interface FaceRange {min:string,max:string,step:string}

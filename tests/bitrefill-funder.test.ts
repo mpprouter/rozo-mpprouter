@@ -233,7 +233,7 @@ describe('create (funder model)', () => {
     return { status: res.status, json: (await res.json()) as any }
   }
 
-  it('creates one exactOut merchant_openrouter order to the funder priced invoice + 1%', async () => {
+  it('creates one exactOut merchant_openrouter order to the funder priced at the invoice (fee 0 since 2026-12-15)', async () => {
     const { status, json } = await post(body())
     expect(status).toBe(200)
     expect(posts).toBe(1)
@@ -241,9 +241,9 @@ describe('create (funder model)', () => {
     expect(created.orderId).toBe(PL)
     expect(created.type).toBe('exactOut')
     expect(created.destination.receiverAddress).toBe(FUNDER_WALLET)
-    expect(created.destination.amount).toBe('206.04')
+    expect(created.destination.amount).toBe('204')
     expect(created.display.merchantName).toBe('Bitrefill')
-    expect(created.display.title).toBe('Pay Bitrefill $206.04 via Rozo')
+    expect(created.display.title).toBe('Pay Bitrefill $204 via Rozo')
     expect(created.metadata.provider).toBe('bitrefill')
     expect(created.metadata.bitrefill.address).toBe(RECEIVER)
     // The create request used the OpenRouter key, never the legacy one.
@@ -253,16 +253,20 @@ describe('create (funder model)', () => {
     const facts = readBitrefillFacts({ metadata: created.metadata })!
     expect(await computeBitrefillBinding(ADMIN, facts)).toBe(facts.binding)
     expect(facts.amountAtomic).toBe(204_000_000n)
-    expect(facts.callerPaysAtomic).toBe(206_040_000n)
+    expect(facts.feeBps).toBe(0)
+    expect(facts.serviceFeeAtomic).toBe(0n)
+    expect(facts.callerPaysAtomic).toBe(204_000_000n)
+    expect(created.metadata.feeBps).toBe(0)
+    expect(created.metadata.serviceFee).toBe('0')
     expect(json).toMatchObject({
       ok: true,
       provider: 'bitrefill',
       invoiceId: INVOICE,
       original: '204',
-      serviceFee: '2.04',
-      feeBps: 100,
-      callerPays: '206.04',
-      callerPaysAtomicUsdc: '206040000',
+      serviceFee: '0',
+      feeBps: 0,
+      callerPays: '204',
+      callerPaysAtomicUsdc: '204000000',
       destination: { address: RECEIVER, amount: '204' },
     })
   })
@@ -281,10 +285,12 @@ describe('create (funder model)', () => {
     expect('deviceId' in created).toBe(false)
   })
 
-  it('fee rounds up to the cent (204.37 -> 2.05)', async () => {
+  it('fee 0: a non-round invoice is paid exactly (204.37 -> 204.37, no fee)', async () => {
     const { json } = await post(body({ amount: '204.37' }))
-    expect(json.serviceFee).toBe('2.05')
-    expect(json.callerPays).toBe('206.42')
+    expect(json.serviceFee).toBe('0')
+    expect(json.feeBps).toBe(0)
+    expect(json.callerPays).toBe('204.37')
+    expect(created.destination.amount).toBe('204.37')
   })
 
   it('accepts Lightning and an open native coin, refuses ZEC', async () => {
@@ -611,6 +617,30 @@ describe('settle (funder model)', () => {
     expect(calls.pay).toBe(1)
   })
 
+  it('fee 0 order (created since 2026-12-15) settles: pays the invoice amount', async () => {
+    const { env, kv } = makeEnv()
+    const zero = await frozenOrder(
+      { source: { chainId: '8453', tokenSymbol: 'USDC', amount: '204' }, destination: { chainId: '8453', receiverAddress: FUNDER_WALLET, tokenSymbol: 'USDC', amount: '204', txHash: TX } },
+      { feeBps: 0, serviceFeeAtomic: 0n, callerPaysAtomic: 204_000_000n },
+    )
+    const { calls } = stub({ order: zero })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(1)
+    expect(calls.payBodies[0].expected).toEqual({ address: RECEIVER, amount_atomic: '204000000' })
+    expect(rec(kv).status).toBe('paid')
+  })
+
+  it('legacy fee 100 order (created before 2026-12-15) still settles at its frozen price', async () => {
+    const { env, kv } = makeEnv()
+    const legacy = await frozenOrder() // feeBps 100, 204 + 2.04 = 206.04
+    expect(legacy.metadata.bitrefill.feeBps).toBe(100)
+    const { calls } = stub({ order: legacy })
+    await run(await signedEvent(), env)
+    expect(calls.pay).toBe(1)
+    expect(calls.payBodies[0].expected).toEqual({ address: RECEIVER, amount_atomic: '204000000' })
+    expect(rec(kv).status).toBe('paid')
+  })
+
   it('payin completed alone never pays', async () => {
     const { env, kv } = makeEnv()
     const { calls } = stub({ order: await frozenOrder() })
@@ -648,6 +678,10 @@ describe('settle (funder model)', () => {
       ['payout below invoice + fee', await frozenOrder({ destination: { chainId: '8453', receiverAddress: FUNDER_WALLET, tokenSymbol: 'USDC', amount: '206.03', txHash: TX } })],
       ['blocked receiver', await frozenOrder({}, { address: '0x235248a78985cb2166c2d5b43d527ea09fc31739' })],
       ['wrong fee', await frozenOrder({}, { feeBps: 50, serviceFeeAtomic: 1_020_000n, callerPaysAtomic: 205_020_000n })],
+      ['fee 0 with a fee amount', await frozenOrder({}, { feeBps: 0, serviceFeeAtomic: 2_040_000n, callerPaysAtomic: 206_040_000n })],
+      ['fee 100 without a fee amount', await frozenOrder({}, { feeBps: 100, serviceFeeAtomic: 0n, callerPaysAtomic: 204_000_000n })],
+      ['caller pays not invoice + fee', await frozenOrder({}, { feeBps: 0, serviceFeeAtomic: 0n, callerPaysAtomic: 204_010_000n })],
+      ['fee 200', await frozenOrder({}, { feeBps: 200, serviceFeeAtomic: 4_080_000n, callerPaysAtomic: 208_080_000n })],
       ['no Bitrefill marker', { ...(await frozenOrder()), metadata: {} }],
     ]
     for (const [name, order] of cases) {

@@ -176,8 +176,8 @@ export async function handleBitrefillCreateInvoice(
       return fail(503, 'RETRY_LATER', 'Could not check this Bitrefill invoice. Retry shortly; do not pay yet.')
     }
   }
-  // Funder model (founder 2026-11-11): order under merchant_openrouter, 1% fee
-  // in the price, the funder pays Bitrefill. Off = today's direct model below.
+  // Funder model (founder 2026-11-11): order under merchant_openrouter, the
+  // BITREFILL_FEE_BPS fee (0 since 2026-12-15) in the price, the funder pays Bitrefill. Off = today's direct model below.
   if (bitrefillFunderSendEnabled(env)) {
     return handleBitrefillFunderCreate(request, env, parsed, resolveSource, contactEmail, deviceId)
   }
@@ -444,7 +444,7 @@ export async function handleBitrefillDirectCreate(
 //
 // One Rozo Intents order per Bitrefill invoice under merchant_openrouter (the
 // OpenRouter API key; payment-api rewrites the destination to the funder).
-// exactOut: the funder receives exactly callerPays = invoice + 1% in Base
+// exactOut: the funder receives exactly callerPays = invoice + fee in Base
 // USDC, the bridge fee is added on the source side. The facts the funder pays
 // from are frozen into metadata.bitrefill with an HMAC binding
 // (bitrefill-binding.ts); the webhook (bitrefill-settle.ts) asks pay-invoice
