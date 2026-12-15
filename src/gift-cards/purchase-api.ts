@@ -391,16 +391,19 @@ export class PurchaseLedger {
     this.detailFlights.set(key, run)
     try { return await run } finally { if (this.detailFlights.get(key) === run) this.detailFlights.delete(key) }
   }
-  /** Order-time recheck of a pinned product for a custom amount: a fresh read within the pinned daily budget, never the cache. */
+  /** Order-time recheck of a pinned product for a custom amount: a fresh read within its own daily recheck budget, never the cache. */
   private async freshPinnedDetail(p: ApprovedProduct): Promise<ProductDetail | null> {
     const key = 'pcat-detail:' + p.brand + ':' + p.billing_country + ':' + p.product_id
-    const r = await this.readDetail(p, key, undefined)
+    const r = await this.readDetail(p, key, undefined, true)
     return r ? this.view(r.detail) : null
   }
-  private async readDetail(p: ApprovedProduct, key: string, cached: { detail: ProductDetail | null; observed: number } | undefined) {
+  private async readDetail(p: ApprovedProduct, key: string, cached: { detail: ProductDetail | null; observed: number } | undefined, orderRecheck = false) {
     // Open catalog products have their own daily budget, so anonymous browsing
     // of dynamic products can never starve the pinned products' budget.
-    const admitted = p.brand === 'OPEN' ? await this.spend('ocat-detail-rate:', OPEN_DETAIL_DAILY_LIMIT) : await this.spend('pcat-rate:', CATALOG_DAILY_LIMIT)
+    // Order-time rechecks have their own budget too: catalog browsing must
+    // never make a payable custom amount quote unorderable for the day.
+    const admitted = orderRecheck ? await this.spend('pcat-recheck-rate:', OPEN_RECHECK_DAILY_LIMIT)
+      : p.brand === 'OPEN' ? await this.spend('ocat-detail-rate:', OPEN_DETAIL_DAILY_LIMIT) : await this.spend('pcat-rate:', CATALOG_DAILY_LIMIT)
     if (!admitted) return cached?.detail ? { detail: cached.detail, observed: cached.observed } : null
     let detail: ProductDetail | null = null
     try {
