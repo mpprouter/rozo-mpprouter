@@ -1148,6 +1148,7 @@ describe('regional Bitrefill whitelist pilot', () => {
     expect(catalog.status).toBe(200)
     expect(catalog.json).toMatchObject({ product_id: 'openai-usa', brand: 'OpenAI (US only)', country: 'US', face_currency: 'USD', inventory_status: 'available', purchase_status: 'buyable' })
     expect(catalog.json.purchase_schema.properties.package_id.enum).toEqual([20, 40, 60, 80, 100, 120].map(v => 'openai-usa<&>' + v))
+    expect(catalog.json.packages.map((x: { face_amount: string }) => x.face_amount)).toEqual(['20', '40', '60', '80', '100', '120'])
     const over = await f.api('POST', '/v1/quotes', { body: quoteBody(OPENAI_USA, undefined, 'openai-usa<&>140') })
     expect(over.status).toBe(422)
     expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)

@@ -405,7 +405,9 @@ export class PurchaseLedger {
     const sources = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string })
     return pjson({
       ...this.item(p, d ? { status: d.detail.status, observed: d.observed } : { status: 'unknown', observed: null }),
-      packages,
+      // Only packages a buyer can actually order (face cap applied), so
+      // clients never render a face value that the quote step would refuse.
+      packages: purchasable,
       purchase_schema: {
         type: 'object', required: ['product_id', 'package_id', 'source'], additionalProperties: false,
         properties: {
