@@ -9,11 +9,11 @@
  * ignored and the request is exactly what it was before.
  *
  * rozo-intents-api never falls back to the shared address by itself. When it
- * cannot allocate a dedicated address (switch, network, app policy, capacity,
- * a transient error) or the order id already exists in the other mode, the
- * router sends the same create once more without the field: the order is then
- * the classic shared address plus memo. One order is never both: rozo-intents
- * keys the mode on (appId, orderId) and refuses a second mode with 409.
+ * cannot allocate or route a dedicated address before any order row exists
+ * (PRE_ROW_DEDICATED_REFUSALS), the router sends the same create once more
+ * without the field: the order is then the classic shared address plus memo.
+ * One order is never both: rozo-intents keys the mode on (appId, orderId) and
+ * refuses a second mode with 409, which is never retried.
  */
 
 export const STELLAR_PAYIN_MODE_DEDICATED = 'dedicated_address' as const
@@ -39,31 +39,49 @@ export function wantsStellarDedicated(
 }
 
 /**
- * rozo-intents-api refusals after which the router retries without the
- * dedicated field (shared/stellar-dedicated-payin.ts DEDICATED_ERRORS, plus
- * payinModeConflict for an order id that already exists in classic mode).
- * Anything else (validation, rate limit, unknown) is returned as it is.
+ * The rozo-intents-api refusals that happen BEFORE an order row exists and are
+ * caused by the dedicated request: (status, code) pairs, nothing else. After
+ * one of them nothing was written, so the router creates the same order once
+ * more without the field (shared address plus memo). Every refusal that means
+ * an order already exists (orderIdConflict, payinModeConflict) or that is not
+ * about the pay-in mode (validation, rate limit, quota, 5xx without a code) is
+ * returned as it is: one order, one pay-in method. The full upstream create
+ * path, with the reason each pair is here or not, is tabled in
+ * tests/create-invoice-stellar-dedicated.test.ts.
  */
-const FALLBACK_CODES = new Set([
-  'stellarDedicatedAddressDisabled',
-  'stellarDedicatedAddressNetworkMismatch',
-  'stellarDedicatedAddressNotAllowed',
-  'stellarDedicatedAddressCapacity',
-  'stellarDedicatedAddressUnavailable',
-  'stellarPayinModeUnsupported',
-  'payinModeConflict',
-])
+export const PRE_ROW_DEDICATED_REFUSALS: ReadonlyArray<readonly [number, string]> = Object.freeze([
+  [400, 'invalidStellarPayinMode'],
+  [400, 'stellarPayinModeUnsupported'],
+  [403, 'stellarDedicatedAddressNotAllowed'],
+  [503, 'stellarDedicatedAddressDisabled'],
+  [503, 'stellarDedicatedAddressNetworkMismatch'],
+  [503, 'stellarDedicatedAddressCapacity'],
+  [503, 'stellarDedicatedAddressUnavailable'],
+  [409, 'stellarDedicatedAddressDestinationMismatch'],
+  [503, 'stellarRouteUnavailable'],
+] as const)
 
-export function dedicatedFallbackReason(status: number, text: string): string | null {
-  if (status !== 400 && status !== 403 && status !== 409 && status !== 503) return null
+const PRE_ROW = new Set(PRE_ROW_DEDICATED_REFUSALS.map(([st, c]) => `${st}:${c}`))
+
+/**
+ * The upstream error code of a refusal. rozo-intents-api answers
+ * `{ error: { code, message }, requestId }`; a flat `{ code }` is accepted too.
+ */
+export function upstreamErrorCode(text: string): string | null {
   let body: any
   try {
     body = JSON.parse(text)
   } catch {
     return null
   }
-  const code = typeof body?.code === 'string' ? body.code : typeof body?.error === 'string' ? body.error : null
-  return code && FALLBACK_CODES.has(code) ? code : null
+  if (typeof body?.error?.code === 'string') return body.error.code
+  return typeof body?.code === 'string' ? body.code : null
+}
+
+/** The fallback reason, or null when the refusal must be returned as it is. */
+export function dedicatedFallbackReason(status: number, text: string): string | null {
+  const code = upstreamErrorCode(text)
+  return code && PRE_ROW.has(`${status}:${code}`) ? code : null
 }
 
 /** The same intents create body without the dedicated request. */
