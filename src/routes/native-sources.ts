@@ -19,7 +19,7 @@
 // the chain (isBtcOnchain).
 import { decodeSegwitAddress } from './bech32'
 
-export type NativeSymbol = 'ETH' | 'BNB' | 'POL' | 'SOL' | 'ZEC' | 'BTC' | 'LTC' | 'DOGE' | 'BCH'
+export type NativeSymbol = 'ETH' | 'BNB' | 'POL' | 'SOL' | 'ZEC' | 'BTC' | 'LTC' | 'DOGE' | 'BCH' | 'XLM'
 
 /** Stablecoin sources every checkout accepts (moved from create-invoice so the
  * quote route can report the same table without an import cycle). */
@@ -157,6 +157,16 @@ export const FUNDER_COINBASE_ORDER_CAP_USD = 5000
  */
 export const NEAR_PILOT_MAX_USD = 500
 
+/**
+ * Per-order cap on callerPays (fee included) for native Stellar XLM (founder
+ * 2026-11-08 XLM-1 and 2026-12-15 X2 A: 500 USD). The effective cap is the
+ * lower of this and NATIVE_MAX_USD (nativeMaxUsdFor). Keep equal to
+ * rozo-intents-api NATIVE_MAX_ORDER_USD_XLM and the checkout page
+ * (rozo-rescue-landing XLM_MAX_USD). A code constant: the Worker is at its
+ * text-variable limit.
+ */
+export const XLM_MAX_USD = 500
+
 export const SOLANA_STABLE_MINTS = {
   USDC: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
   USDT: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
@@ -252,6 +262,35 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
     publicBeta: true,
     openRouterOnly: true,
   },
+  // Native Stellar XLM (hidden Beta, design 20261108-xlm-beta-openrouter
+  // section 2(b) and 20261215-stellar-xlm-chat-payin section 7.3; founder
+  // 2026-12-15: 500 USD per order, ?beta=xlm only, merchant_openrouter only).
+  // Chain 1500 also carries the Stellar USDC stable source: every branch on
+  // this def must also check the symbol (isNativeSymbol / isStellarXlm).
+  // Opened only through NATIVE_SOURCES_BETA "XLM@1500" + `?beta=xlm`; never
+  // publicBeta, never in the rozotest_ all-native set. Code deploy does NOT
+  // list it in NATIVE_SOURCES_BETA: adding it is the founder's go-live step.
+  // rozo-intents-api pays in on the shared Stellar hub with a strong
+  // per-order MEMO_TEXT (rozo-address-service generateStrongMemo) and stays
+  // the final gate (XLM_PAYIN_ENABLED, per-merchant table, daily cap).
+  // No etaSeconds: not measured yet (design leaves it "fill in after measuring").
+  '1500': {
+    symbol: 'XLM',
+    tokenAddress: 'native',
+    provider: 'rozo',
+    maxUsd: XLM_MAX_USD,
+    refundAddressRequired: false,
+    beta: true,
+  },
+}
+
+/** Stellar network id (classic and native XLM). */
+export const STELLAR_CHAIN_ID = '1500'
+export const XLM_KEY = 'XLM@1500'
+
+/** True only for native XLM on Stellar (chain 1500). Stellar USDC is false. */
+export function isStellarXlm(chainId: unknown, tokenSymbol: unknown): boolean {
+  return String(chainId ?? '') === STELLAR_CHAIN_ID && String(tokenSymbol ?? '').toUpperCase() === 'XLM'
 }
 
 /**
@@ -264,11 +303,16 @@ export function isOpenRouterOnlyNativeSource(chainId: unknown, tokenSymbol: unkn
   return !!def && !!def.openRouterOnly && def.symbol === String(tokenSymbol ?? '').toUpperCase()
 }
 
-/** `allowed` without the OpenRouter-only coins (for a quote whose merchant is not OpenRouter). */
+/**
+ * `allowed` without the OpenRouter-only coins (for a quote whose merchant is
+ * not OpenRouter): the NEAR pilot coins and native XLM (founder 2026-12-15
+ * X2: merchant_openrouter only; every Coinbase order is filed under that
+ * appId, so the router is what tells an OpenRouter invoice apart).
+ */
 export function withoutOpenRouterOnlySources(allowed: ReadonlySet<string>): ReadonlySet<string> {
   const out = new Set(allowed)
   for (const [chainId, d] of Object.entries(NATIVE_SOURCE_DEFS)) {
-    if (d.openRouterOnly) out.delete(nativeKey(chainId, d))
+    if (d.openRouterOnly || isStellarXlm(chainId, d.symbol)) out.delete(nativeKey(chainId, d))
   }
   return out
 }
@@ -580,6 +624,13 @@ export interface NativeSourceMeta {
   beta: boolean
   /** The deposit address is valid for one payment only; never pay it twice. */
   address_single_use: boolean
+  /**
+   * Native XLM only: the order's receiverAddress may be the shared Stellar
+   * hub, identified by the order's own receiverMemo. When the order carries a
+   * memo the payer MUST send it (MEMO_TEXT); a payment without it is not
+   * credited automatically.
+   */
+  memo_per_order?: true
   /** Custody ZEC only: confirmations required below $110 / from $110 / from $3,200 payable. */
   confirmations?: { under110: number; from110: number; from3200: number }
   /** Custody ZEC with `?beta=zec_shielded`: a shielded-balance pay-in may be requested (source.shielded=true). */
@@ -617,7 +668,10 @@ export function sourceMeta(
       beta: !!d.beta,
       // near 1Click deposit addresses are single-quote, single-use; custody
       // addresses are derived per order and watched for that order only.
-      address_single_use: d.provider === 'near' || d.provider === 'rozo',
+      // Native XLM pays the shared Stellar hub: the address is reused, the
+      // per-order memo is what identifies the payment (memo_per_order).
+      address_single_use: !isStellarXlm(chainId, d.symbol) && (d.provider === 'near' || d.provider === 'rozo'),
+      ...(isStellarXlm(chainId, d.symbol) ? { memo_per_order: true as const } : {}),
       ...(d.provider === 'rozo' && d.symbol === 'ZEC' ? { confirmations: { ...ZEC_CUSTODY_CONFIRMATIONS } } : {}),
       ...(d.provider === 'rozo' && d.symbol === 'ZEC' && shieldedRequested ? { shieldedAvailable: true as const } : {}),
       ...(isBtcOnchain(chainId, d.symbol)
@@ -657,6 +711,7 @@ export const NATIVE_MIN_USD: Readonly<Record<string, number>> = {
   '137': 0.1,
   '900': 1, // Solana (founder 2026-07-10)
   '9000': BTC_ONCHAIN_MIN_USD, // On-chain BTC test period (founder 2026-11-18)
+  '1500': 0.1, // Native XLM (rozo-intents-api NATIVE_MIN_USD_DEFAULTS, design 20261108 section 2(b))
 }
 
 /**
