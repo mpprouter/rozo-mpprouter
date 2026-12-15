@@ -28,6 +28,7 @@
  *    (shown as review_required): procurement frozen, funds stay recorded, no
  *    reopen and no top-up.
  */
+import { StrKey } from '@stellar/stellar-sdk'
 import { passkeyClaimConfig } from './passkey-claim'
 import { admitNewGiftOrder, publicGiftOrders, publicOrderLimitReached } from './public-orders'
 import { SOLANA_STABLE_MINTS } from '../routes/native-sources'
@@ -99,6 +100,7 @@ type Quote = {
 }
 export type PaymentInstructions = { rozoPaymentId: string; chainId: string; tokenSymbol: string; tokenAddress: string; amount: string; receiverAddress: string; memo?: string; receiverAddressContract?: string; receiverMemoContract?: string; decimals?: number }
 export type FunderOrder = {
+  dedicatedStellar?: true // Persist the requested mode across recovery. Legacy orders keep their memo.
   settlement: 'funder'; order_id: string; owner: string; wallet: string; created: number; changed: number; state: string
   claim_mode: 'passkey' | 'guest'; claim_keys: []; guest_ack_hash?: string; quote_id: string
   product: { product_id: string; brand: string; country: string; face_currency: string; face_amount: string; package_id: string; custom?: true }
@@ -949,6 +951,7 @@ export class PurchaseLedger {
         claim_mode: ctx.kind === 'guest' ? 'guest' : 'passkey', claim_keys: [], quote_id: q.quote_id,
         product: { product_id: product.product_id, brand: brandLabel(product), country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id, ...q.custom && { custom: true as const } },
         selection: a.selection, invoice: a.invoice, pricing: q.pricing, source: q.source, funder: q.funder,
+        ...(q.source.chainId === '1500' && q.source.tokenSymbol === 'USDC' && !q.source.intent && { dedicatedStellar: true as const }),
         intents_order_id: 'bitrefill_' + a.invoice.invoice_id, createAttempted: true, createAttemptedAt: t,
         payout: { status: 'none' }, supplier_settlement: 'none',
       }
@@ -1006,7 +1009,7 @@ export class PurchaseLedger {
     try {
       const r = await handleBitrefillFunderCreate(new Request('https://gift-purchase.internal/create-invoice', { method: 'POST' }), this.env as never,
         { provider: 'bitrefill', bitrefill: { invoiceId: o.invoice.invoice_id, address: o.invoice.address, amount: o.invoice.amount, expiresAt: o.invoice.expires_at }, source: { ...o.source } },
-        resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), payinIntent: o.source.intent, progress })
+        resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), payinIntent: o.source.intent, dedicatedStellar: o.dedicatedStellar, progress })
       status = r.status
       body = await r.json().catch(() => null)
     } catch { status = 0 }
@@ -1042,7 +1045,10 @@ export class PurchaseLedger {
   private async adoptFromRead(o: FunderOrder) {
     const { lookupOrder } = await import('../routes/bitrefill-invoice')
     const read = await lookupOrder(this.env as never, OPENROUTER_APP_ID, (this.env as { ROZO_INTENTS_API_KEY?: string }).ROZO_INTENTS_API_KEY, o.intents_order_id)
-    if (read.state === 'found') {
+    const payin = read.state === 'found' ? read.row?.source?.stellarPayin : undefined
+    // Reuse opening recovery and its timeout. Never issue another create or show a fallback address.
+    const preparing = o.dedicatedStellar && payin?.mode === 'dedicated_address' && payin.status === 'pending'
+    if (read.state === 'found' && !preparing) {
       const v = this.verifyCreated(read.row, o)
       if (!v.ok) {
         await this.update(o.order_id, ['opening', 'manual_review'], { state: 'manual_review', case_reason: v.reason, reconcile_stage: undefined })
@@ -1083,6 +1089,9 @@ export class PurchaseLedger {
     const paySource = String(src.chainId ?? '') === o.source.chainId && sym === wantSym && (exactDecimal(src.amount) ?? 0n) > 0n && receiver
     if (identity && (!marker || marker.order_id !== o.order_id)) return { ok: false, reason: 'GIFT_MARKER_MISMATCH' }
     if (!identity || !destination || !bound) return { ok: false, reason: 'FUNDER_DESTINATION_MISMATCH' }
+    if (o.dedicatedStellar && (src.stellarPayin?.mode !== 'dedicated_address' || src.stellarPayin.status !== 'ready' ||
+        !absent(src.receiverMemo) || !receiver || !StrKey.isValidEd25519PublicKey(src.receiverAddress)))
+      return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     if (!paySource) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const exp = row?.expiresAt === undefined || row?.expiresAt === null ? undefined : Date.parse(String(row.expiresAt))
     if (exp !== undefined && !Number.isFinite(exp)) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }

@@ -616,7 +616,7 @@ export async function handleBitrefillFunderCreate(
   // Gift ledger only. managed: see ManagedInvoiceAuthorization. progress.posted
   // turns true right before the Intents create POST: a non-success while it
   // is false means no order can exist upstream.
-  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; progress?: { posted: boolean } } = {},
+  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; dedicatedStellar?: true; progress?: { posted: boolean } } = {},
 ): Promise<Response> {
   const apiKey = env.ROZO_INTENTS_API_KEY
   if (!apiKey || !env.PAYINVOICE_ADMIN_SECRET) {
@@ -809,7 +809,11 @@ export async function handleBitrefillFunderCreate(
     },
     source: source.chainId === 'lightning'
       ? { chainId: 'lightning', tokenSymbol: 'BTC' }
-      : { chainId: source.chainId, tokenSymbol: source.tokenSymbol },
+      : {
+          chainId: source.chainId, tokenSymbol: source.tokenSymbol,
+          ...(managedFor(opts.managed, invoiceId) && opts.dedicatedStellar && !opts.payinIntent &&
+            source.chainId === '1500' && source.tokenSymbol === 'USDC' && { stellarPayinMode: 'dedicated_address' }),
+        },
     destination: {
       chainId: BASE_CHAIN_ID,
       receiverAddress: funderReceiver,
