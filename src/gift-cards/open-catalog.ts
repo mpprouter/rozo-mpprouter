@@ -183,11 +183,27 @@ export async function readProductListPage(apiKey: string, country: string, categ
       signal: AbortSignal.timeout(15_000),
     })
     if (diag) (diag.http ??= []).push(response.status)
-    if (!response.ok) { await response.body?.cancel().catch(() => {}); throw Error('x') }
+    if (!response.ok) {
+      // Supplier error text (bounded, printable ASCII only) for diagnostics; never returned to a buyer.
+      if (diag && (diag.errors ??= []).length < 3) diag.errors.push((await response.text().catch(() => '')).slice(0, 300).replace(/[^\x20-\x7e]/g, ' '))
+      else await response.body?.cancel().catch(() => {})
+      throw Error('x')
+    }
     const text = await response.text()
     if (text.length > MAX_PAGE_BYTES) { if (diag) diag.stage = 'page_too_large:' + text.length; throw Error('x') }
     const json = JSON.parse(text)
     if (!isObj(json) || !Array.isArray(json.data) || json.data.length > PAGE_LIMIT) { if (diag) diag.stage = 'bad_shape:' + (isObj(json) ? Object.keys(json).slice(0, 6).join('|') + ':' + (Array.isArray(json.data) ? json.data.length : typeof json.data) : typeof json); throw Error('x') }
+    if (diag && json.data.length) {
+      // Field names of the first product and the category slugs seen on the page (vocabulary only, no buyer data).
+      const first = json.data[0]
+      if (!diag.fields && isObj(first)) diag.fields = Object.keys(first).slice(0, 30).join('|')
+      const seen = new Set(diag.cats ?? [])
+      for (const x of json.data) {
+        if (!isObj(x) || !Array.isArray(x.categories)) continue
+        for (const c of x.categories) { const v = typeof c === 'string' ? c : isObj(c) && typeof c.slug === 'string' ? c.slug : ''; if (v && v.length <= 40 && seen.size < 80) seen.add(v) }
+      }
+      if (seen.size) diag.cats = [...seen]
+    }
     return json.data
   } catch {
     throw Error('provider catalog unavailable')
@@ -196,7 +212,7 @@ export async function readProductListPage(apiKey: string, country: string, categ
 
 export type Budget = () => Promise<boolean>
 /** Read-only diagnostics of one refresh (counts and HTTP statuses only; never the key or product data). */
-export type RefreshDiag = { stage?: string; http?: number[]; excluded?: number; pages?: number; raw?: number; admitted?: number; reasons?: Record<string, number>; sample?: string[] }
+export type RefreshDiag = { stage?: string; http?: number[]; errors?: string[]; fields?: string; cats?: string[]; excluded?: number; pages?: number; raw?: number; admitted?: number; reasons?: Record<string, number>; sample?: string[] }
 /**
  * Exclusion ids for one country (all pages). null = unknown (failed, budget
  * exhausted or longer than MAX_EXCLUDE_PAGES): callers must refuse.
