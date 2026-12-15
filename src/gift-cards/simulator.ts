@@ -3,6 +3,7 @@
  * Worker. The fake invoice destination is a fixed non-funded placeholder. */
 import { REGIONS } from './catalog'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
+import { BITREFILL_ACCEPTED_FEE_BPS } from '../routes/bitrefill-binding'
 const fixture:Record<string,{amounts:string[],price:string}> = {
  US:{amounts:['30','60'],price:'30'}, CO:{amounts:['20000'],price:'6.66'}, BR:{amounts:['50'],price:'9.36'},
  AU:{amounts:['20'],price:'13.26'}, ZA:{amounts:['250'],price:'15.02'}, MX:{amounts:['300'],price:'16.22'},
@@ -48,8 +49,11 @@ export function createGiftSimulator(){
    if(!o)return fail()
    switch(path){
     case 'intents':{
-     const expected=formatUsdcAtomic(parseUsdcAtomic(o.invoice.amount as string)+computeServiceFeeAtomic(parseUsdcAtomic(o.invoice.amount as string),100))
-     if(o.payment||b.total!==expected||!methods.some(m=>m.chain_id===b.method?.chain_id&&m.token_symbol===b.method?.token_symbol))return fail()
+     // Same fee rule as the real flow: invoice + an accepted frozen fee
+     // (0 for new quotes since 2026-12-15, 100 for older ones).
+     const inv=parseUsdcAtomic(o.invoice.amount as string)
+     const expected=[...BITREFILL_ACCEPTED_FEE_BPS].map(bps=>formatUsdcAtomic(inv+computeServiceFeeAtomic(inv,bps)))
+     if(o.payment||typeof b.total!=='string'||!expected.includes(b.total)||!methods.some(m=>m.chain_id===b.method?.chain_id&&m.token_symbol===b.method?.token_symbol))return fail()
      const wallet_instructions=b.method.chain_id==='stellar'?{network:'simulation-stellar',asset_id:'SIM_STELLAR_USDC',beneficiary:'SIMULATED_STELLAR_BENEFICIARY',memo:'sim-'+id,amount_atoms:String(parseUsdcAtomic(b.total)*10n),network_fee:'0.00001',network_fee_asset:'XLM'}:undefined
      const payment={wallet_instructions,payment_id:'sim-payment-'+id,payment_url:'https://gift-simulator.invalid/pay/'+id,expires_at:new Date(Date.now()+200000).toISOString(),chain_id:b.method.chain_id,token_symbol:b.method.token_symbol,total:b.total}
      o.payment=payment

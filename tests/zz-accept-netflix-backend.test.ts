@@ -64,7 +64,7 @@ async function bind(f:F,sub='buyer-a-session-0001'){
 }
 async function newQuote(f:F,sub='buyer-a-session-0001'){
   const q=await J(f.request('/quotes',{sub,post:{brand:'NETFLIX',billing_country:'US',face_currency:'USD',face_amount:'30'},idem:crypto.randomUUID()}))
-  expect(q.total).toBe('30.3')
+  expect(q.total).toBe('30')
   return q
 }
 async function confirm(f:F,q:any,claimSub:string,chain_id='8453',buyer='buyer-a-session-0001'){
@@ -185,7 +185,7 @@ describe('accept 3: late payment after expiry',()=>{
     f.hooks.payin_status=async(_b,fwd)=>{const x=await J(fwd());return Response.json({...x,state:'paid',final:true,received_at:new Date().toISOString()})}
     await f.ledger.alarm()
     const v=await J(f.request('/orders/'+o.order_id))
-    expect(v).toMatchObject({state:'manual_review',case_reason:'LATE_OR_EXPIRED_PAYIN',funding_verified:true,paid_amount:'30.3'})
+    expect(v).toMatchObject({state:'manual_review',case_reason:'LATE_OR_EXPIRED_PAYIN',funding_verified:true,paid_amount:'30'})
     await f.ledger.alarm();await f.ledger.alarm()
     expect(procurement(f)).toEqual({invoice:1,settle:0})
     expect(await f.ledger.beginSimulatedRefundReview(o.order_id)).toBe(false) // invoice still open
@@ -246,7 +246,7 @@ describe('accept 5: refund vs delivery race',()=>{
         const cur=f.order(o.order_id)
         await f.simDirect('simulate_payment',{order_id:o.order_id,payment_id:cur.payment.payment_id})
         // Fixture: persist the committed payin exactly as advance() writes it.
-        f.store.data.set('o:'+o.order_id,{...cur,state:'paid',funding_verified:true,paidReceipt:{amount:'30.3',currency:'USDC'}})
+        f.store.data.set('o:'+o.order_id,{...cur,state:'paid',funding_verified:true,paidReceipt:{amount:'30',currency:'USDC'}})
         // Adversarial evidence: claim the invoice is expired unpaid until it is actually settled.
         f.hooks.settlement_status=async(b,fwd)=>{const x=await J(fwd());return Response.json(x.state==='paid'?x:{...x,state:'expired_unpaid',final:true})}
         f.setJitter(true)

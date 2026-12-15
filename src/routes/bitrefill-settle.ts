@@ -37,10 +37,10 @@ import {
   readBitrefillCapacityRecord,
   sweepBitrefillCapacity,
 } from './bitrefill-capacity'
-import { computeServiceFeeAtomic, parseUsdcAtomic } from './checkout-web-pricing'
+import { parseUsdcAtomic } from './checkout-web-pricing'
 import { BITREFILL_MAX_USDC, BITREFILL_ORDER_PREFIX, bitrefillInvoiceAllowed, isBitrefillOrderId, lookupOrder } from './bitrefill-invoice'
 import {
-  BITREFILL_FEE_BPS,
+  bitrefillFrozenPricingOk,
   bitrefillNonce,
   bitrefillReceiverRefusal,
   computeBitrefillBinding,
@@ -201,12 +201,10 @@ export async function verifyBitrefillOrder(
   if (facts.amountAtomic <= 0n || facts.amountAtomic > BigInt(BITREFILL_MAX_USDC) * 1_000_000n) {
     return { ok: false, terminal: true, reason: 'invoice amount outside (0, cap]' }
   }
-  if (
-    facts.feeBps !== BITREFILL_FEE_BPS ||
-    facts.serviceFeeAtomic !== computeServiceFeeAtomic(facts.amountAtomic, facts.feeBps) ||
-    facts.callerPaysAtomic !== facts.amountAtomic + facts.serviceFeeAtomic
-  ) {
-    return { ok: false, terminal: true, reason: 'frozen pricing is not invoice + 1%' }
+  // Accepted frozen fee 0 (orders since 2026-12-15) or 100 (older orders);
+  // the fee and caller amount are recomputed from the frozen value.
+  if (!bitrefillFrozenPricingOk(facts)) {
+    return { ok: false, terminal: true, reason: 'frozen pricing is not invoice + an accepted fee (0 or 100 bps)' }
   }
   const status = readPaymentStatus(order) ?? ''
   if (!ORDER_PAID_OUT.has(status)) return { ok: false, terminal: false, reason: `order status ${status || 'missing'} is not paid out yet` }

@@ -10,16 +10,44 @@
  *   binding = hex HMAC-SHA256(K, message), K = utf8(hex HMAC-SHA256(
  *             adminSecret, "rozo-bitrefill-binding-v1-key"))
  *   nonce   = keccak256(utf8("rozo:bitrefill:v1:" + invoiceId))
+ *
+ * Fee (2026-12-15): new orders freeze feeBps 0; a verifier accepts a frozen
+ * feeBps of exactly 0 or 100 and recomputes serviceFeeAtomic from it. The
+ * signer must accept {0, 100} before this Router version ships.
  */
 import { keccak256, stringToHex, type Hex } from 'viem'
 import { BASE_FUNDER_ADDRESS, RETIRED_FUNDER_ADDRESS_20261124 } from '../funder-address'
 import { EVM_BLOCKED_ADDRESSES } from '../evm-blocked-addresses'
+import { computeServiceFeeAtomic } from './checkout-web-pricing'
 
 export const BITREFILL_BINDING_VERSION = 'rozo-bitrefill-binding-v1'
 export const BITREFILL_METADATA_VERSION = 1
 export const BITREFILL_NONCE_PREFIX = 'rozo:bitrefill:v1:'
-/** Founder 2026-11-11: 1% service fee, charged in the order price. */
-export const BITREFILL_FEE_BPS = 100
+/**
+ * Service fee frozen into NEW Bitrefill orders. Founder 2026-11-11 set 1%
+ * (100 bps); founder 2026-12-15 ("for this bitrefill. we dont charge 1% fee")
+ * set 0 for every order created from now on.
+ */
+export const BITREFILL_FEE_BPS = 0
+
+/**
+ * Fees a frozen order may carry when it is VERIFIED (settle, gift purchase
+ * adoption). 100 stays accepted so orders created before the 2026-12-15 change
+ * (still unpaid or mid-settlement) keep working; pricing is always recomputed
+ * from the frozen value. Any other value is refused (fail closed).
+ */
+export const BITREFILL_ACCEPTED_FEE_BPS: ReadonlySet<number> = new Set([0, 100])
+
+/**
+ * True when frozen pricing is internally consistent: an accepted fee, the fee
+ * amount equal to computeServiceFeeAtomic(invoice, frozen fee) and the caller
+ * paying exactly invoice + fee. Binding, receiver and cap checks stay separate.
+ */
+export function bitrefillFrozenPricingOk(f: Pick<BitrefillFrozenFacts, 'amountAtomic' | 'feeBps' | 'serviceFeeAtomic' | 'callerPaysAtomic'>): boolean {
+  if (!BITREFILL_ACCEPTED_FEE_BPS.has(f.feeBps)) return false
+  return f.serviceFeeAtomic === computeServiceFeeAtomic(f.amountAtomic, f.feeBps) &&
+    f.callerPaysAtomic === f.amountAtomic + f.serviceFeeAtomic
+}
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/

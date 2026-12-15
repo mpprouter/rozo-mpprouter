@@ -16,8 +16,12 @@ Code: `src/gift-cards/purchase-route.ts` (HTTP), `src/gift-cards/purchase-api.ts
    orderId `bitrefill_<invoiceId>`, from the source chain and token of the
    quote. Payment instructions come only from that Intents order's `source`
    (never the supplier address, never the funder address).
-2. Intents pays out Base USDC, invoice amount + `BITREFILL_FEE_BPS` (100 bps,
-   the existing Bitrefill funder fee), to the funder wallet
+2. Intents pays out Base USDC, invoice amount + `BITREFILL_FEE_BPS` (0 bps
+   since 2026-12-15; orders created before then froze 100 bps and still
+   settle at their frozen fee; a verifier accepts a frozen fee of exactly 0 or
+   100 bps and refuses anything else. A live quote priced at the old fee is
+   never ordered: `POST /v1/orders` answers 409 `REQUOTE_REQUIRED`, reason
+   `pricing_changed`), to the funder wallet
    `resolveFunder(env, 'bitrefill', ...)` selects (tier T3B).
 3. The existing settle handler (`src/routes/bitrefill-settle.ts`) pays the
    Bitrefill invoice once through pay-invoice (exec gate, daily cap,

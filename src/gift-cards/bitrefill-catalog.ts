@@ -17,7 +17,7 @@ const SKU=/^[a-z0-9][a-z0-9_-]{0,127}$/
 const FACE_CURRENCY=/^[A-Z]{3}$/
 const FACE_VALUE=/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/
 const MAX_RESPONSE=256*1024
-export type ApprovedBrand='NETFLIX'|'STEAM'|'GRABFOOD'
+export type ApprovedBrand='NETFLIX'|'STEAM'|'GRABFOOD'|'OPENAI'
 export interface ApprovedProduct {
   brand:ApprovedBrand
   billing_country:string
@@ -34,6 +34,9 @@ export interface ApprovedProduct {
 export const BRAND_RULES:Record<ApprovedBrand,{name:RegExp,regions:readonly (readonly [string,string])[]}>={
   NETFLIX:{name:/\bnetflix\b/i,regions:[...REGIONS.filter(([,,p])=>!!p).map(([c,cur])=>[c,cur] as const),['EU','EUR']]},
   STEAM:{name:/\bsteam\b/i,regions:[['AE','AED'],['BR','BRL'],['CL','CLP'],['CO','COP'],['HK','HKD'],['ID','IDR'],['IN','INR'],['KW','KWD'],['MX','MXN'],['MY','MYR'],['PE','PEN'],['PH','PHP'],['PL','PLN'],['SG','SGD'],['TH','THB'],['TW','TWD'],['US','USD'],['UY','UYU'],['VN','VND'],['ZA','ZAR']]},
+  // Bitrefill's live name is "OpenAI ChatGPT USA" (2026-12-15); an optional
+  // trailing " USA" / " US" is accepted, still anchored to start with OpenAI.
+  OPENAI:{name:/^OpenAI(?: ChatGPT)?(?: Gift Card)?(?: USA| US)?$/i,regions:[['US','USD']]},
   GRABFOOD:{name:/^GrabFood(?: Thailand)?$/i,regions:[['TH','THB']]},
 }
 export interface FaceRange {min:string,max:string,step:string}
@@ -64,7 +67,7 @@ export function approvedCatalogProducts(raw?:string):ApprovedProduct[]|null{
       const r=Array.isArray(row)&&row.length===4
         ? {brand:row[0],billing_country:row[1],face_currency:row[2],product_id:row[3]} : row
       const rule=r&&typeof r==='object'&&!Array.isArray(r)&&Object.prototype.hasOwnProperty.call(BRAND_RULES,r.brand)?BRAND_RULES[r.brand as ApprovedBrand]:undefined
-      if(!rule||(r.brand==='GRABFOOD'&&r.product_id!=='grabfood-thailand')||Object.keys(r).length!==4||typeof r.billing_country!=='string'||!/^[A-Z]{2}$/.test(r.billing_country)||
+      if(!rule||(r.brand==='OPENAI'&&r.product_id!=='openai-usa')||(r.brand==='GRABFOOD'&&r.product_id!=='grabfood-thailand')||Object.keys(r).length!==4||typeof r.billing_country!=='string'||!/^[A-Z]{2}$/.test(r.billing_country)||
         typeof r.face_currency!=='string'||!FACE_CURRENCY.test(r.face_currency)||
         typeof r.product_id!=='string'||!SKU.test(r.product_id)||seen.has(r.brand+':'+r.billing_country)||
         !rule.regions.some(([country,currency])=>country===r.billing_country&&currency===r.face_currency))return null

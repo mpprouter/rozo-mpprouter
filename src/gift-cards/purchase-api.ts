@@ -44,7 +44,7 @@ import {
   parseDelegationBody, resolveDelegation, revokeDelegation, type DelegationRecord, type DelegationScope,
 } from './delegations'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
-import { BITREFILL_FEE_BPS, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
+import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
 import { STABLE_SOURCES, parseNativeSources, supportedSources, isBtcOnchain, isOpenRouterOnlyNativeSource } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 
@@ -119,7 +119,7 @@ const iso = (t: number) => new Date(t).toISOString()
 const HEADERS = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'" }
 export const pjson = (b: unknown, status = 200, extra: Record<string, string> = {}) => Response.json(b, { status, headers: { ...HEADERS, ...extra } })
 export const perr = (status: number, error: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) => pjson({ error, ...extra }, status, headers)
-const BRAND_LABEL: Record<string, string> = { NETFLIX: 'Netflix', STEAM: 'Steam', GRABFOOD: 'GrabFood' }
+const BRAND_LABEL: Record<string, string> = { OPENAI: 'OpenAI (US only)', NETFLIX: 'Netflix', STEAM: 'Steam', GRABFOOD: 'GrabFood' }
 const allowlisted = (env: GiftEnv, wallet: string) => !!wallet && env.GIFT_PILOT_WALLETS?.split(',').map(x => x.trim()).includes(wallet) === true
 /**
  * Exact decimal at 18 fractional digits (BigInt, never floats). Source amounts
@@ -405,7 +405,9 @@ export class PurchaseLedger {
     const sources = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string })
     return pjson({
       ...this.item(p, d ? { status: d.detail.status, observed: d.observed } : { status: 'unknown', observed: null }),
-      packages,
+      // Only packages a buyer can actually order (face cap applied), so
+      // clients never render a face value that the quote step would refuse.
+      packages: purchasable,
       purchase_schema: {
         type: 'object', required: ['product_id', 'package_id', 'source'], additionalProperties: false,
         properties: {
@@ -505,7 +507,9 @@ export class PurchaseLedger {
     const quote = await this.store.transaction(async tx => {
       const prior = await tx.get<string>(dedupe)
       const old = prior ? await tx.get<Quote>('pq:' + prior) : undefined
-      if (old && old.expires_at > now()) return old
+      // Reuse only a live quote priced at the current fee (a 1% quote from
+      // before 2026-12-15 is replaced, not handed out again).
+      if (old && old.expires_at > now() && old.pricing.fee_bps === BITREFILL_FEE_BPS) return old
       const q: Quote = {
         quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: pkg.package_id,
         face: { amount: pkg.face_amount, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
@@ -641,6 +645,9 @@ export class PurchaseLedger {
     if (!attempt || attempt.state !== 'created' || !attempt.invoice || attempt.order_id || attempt.invoice.invoice_id !== q.invoice_id ||
       attempt.invoice.amount !== q.invoice_amount || q.pay_by - now() < PURCHASE_MIN_PAY_WINDOW_MS) return requote('quote_not_payable')
     if (pre.funder.toLowerCase() !== q.funder.toLowerCase()) return requote('settlement_changed')
+    // A quote priced at a different service fee (e.g. 1% before 2026-12-15)
+    // would create an order whose total differs from the quote: requote.
+    if (q.pricing.fee_bps !== BITREFILL_FEE_BPS) return requote('pricing_changed')
     const cfg = pilotConfig(this.env)!
     if (q.face.currency === 'USD' ? parseUsdcAtomic(q.face.amount) > cfg.maxFaceAtomic : parseUsdcAtomic(q.invoice_amount) > cfg.maxFaceAtomic) return requote('limit_exceeded')
     const buyer = await this.eligibleBuyer(ctx)
@@ -798,7 +805,10 @@ export class PurchaseLedger {
       total !== null && exactDecimal(dest.amount) === total
     const marker = giftManagedMarker(row)
     const bound = !!marker && marker.order_id === o.order_id && !!facts && facts.invoiceId === o.invoice.invoice_id && facts.address === o.invoice.address.toLowerCase() &&
-      facts.amountAtomic === parseUsdcAtomic(o.invoice.amount) && formatUsdcAtomic(facts.callerPaysAtomic) === o.pricing.total && facts.feeBps === BITREFILL_FEE_BPS
+      facts.amountAtomic === parseUsdcAtomic(o.invoice.amount) && formatUsdcAtomic(facts.callerPaysAtomic) === o.pricing.total &&
+      // Frozen fee 0 (since 2026-12-15) or 100 (older orders), equal to the
+      // fee this order was quoted with; pricing recomputed from it.
+      bitrefillFrozenPricingOk(facts) && facts.feeBps === o.pricing.fee_bps
     // Lightning invoices are long bech32 strings; addresses are short.
     const receiver = typeof src.receiverAddress === 'string' && src.receiverAddress.length >= 20 && src.receiverAddress.length <= 2048 &&
       !/[\u0000-\u001f\s]/.test(src.receiverAddress) && !same(src.receiverAddress, o.invoice.address) && !same(src.receiverAddress, o.funder)
