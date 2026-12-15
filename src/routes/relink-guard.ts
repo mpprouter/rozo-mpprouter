@@ -174,6 +174,43 @@ export function btcQuoteExpiredUnfunded(row: any): boolean {
   return rowFundingEvidence(row) === null
 }
 
+/**
+ * A native XLM order (chain 1500) whose payment instructions were never
+ * published: no receiver address, no memo, no memo-free dedicated address
+ * block, and no funding evidence on the row. rozo-intents-api inserts an XLM
+ * order without address and memo and publishes them only after its capacity
+ * reservation succeeds; a refused reservation deletes the row or, if the
+ * delete fails, bounces it. Nothing can be matched to such an order
+ * (monitor-stellar matches native XLM by hub + memo), so once it is no longer
+ * payment_unpaid-and-live it never blocks a new order for the link.
+ * A payment_unpaid, unexpired unpublished row is still treated as live
+ * (create-invoice refuses with XLM_PAY_INSTRUCTIONS_MISSING): it may be an
+ * order whose create is still in flight and about to be published, and
+ * replacing it then could leave two payable orders for one bill.
+ */
+export function xlmNeverPublished(row: any): boolean {
+  if (!row || typeof row !== 'object') return false
+  const src = row.source
+  if (String(src?.chainId ?? '') !== '1500' || String(src?.tokenSymbol ?? '').toUpperCase() !== 'XLM') return false
+  const status = row?.status ?? row?.payment_status ?? null
+  if (status !== 'payment_unpaid' && status !== 'payment_bounced' && status !== 'payment_expired') return false
+  const empty = (v: unknown) => v === undefined || v === null || v === ''
+  if (!empty(src?.receiverAddress) || !empty(src?.receiverMemo)) return false
+  if (src?.stellarPayin != null) return false
+  if (!empty(src?.receiverAddressContract) || !empty(src?.receiverMemoContract)) return false
+  // When rozo-intents-api drops such an order by bouncing it, its caller view
+  // always carries a bounceCode, and for this internal cleanup it is the
+  // generic one (the specific internal error code is not exposed). For a row
+  // that never had payment instructions, only that generic code is ignored;
+  // any other bounce code, and every received-amount, tx, sender, refund or
+  // delivery field, still counts as funding evidence.
+  const generic = status === 'payment_bounced' && XLM_DROP_BOUNCE_CODES.has(String(row?.bounceCode ?? ''))
+  return rowFundingEvidence(generic ? { ...row, bounceCode: undefined } : row) === null
+}
+
+/** Caller-view bounceCode of an XLM order dropped before publication (generic internal error only). */
+const XLM_DROP_BOUNCE_CODES: ReadonlySet<string> = new Set(['internal_error'])
+
 /** A custody-rail order (ZEC or on-chain BTC) whose quote expired unfunded. */
 export function custodyQuoteExpiredUnfunded(row: any): boolean {
   return zecQuoteExpiredUnfunded(row) || btcQuoteExpiredUnfunded(row)
@@ -232,6 +269,12 @@ export async function checkPreviousOrderUnfunded(
 ): Promise<RelinkCheck> {
   const status = row?.status ?? row?.payment_status ?? null
   const id = typeof row?.id === 'string' ? row.id : null
+  // Native XLM order that never got an address or memo: nothing can pay it.
+  // Checked before the generic evidence test because rozo-intents-api's
+  // caller view of such a dropped row carries a generic bounceCode;
+  // xlmNeverPublished still refuses any real evidence. Only reached for a row
+  // that is not live (bounced, expired, or unpaid past expiresAt).
+  if (id && xlmNeverPublished(row)) return { ok: true }
   if (rowFundingEvidence(row)) return blocked(row, 'previous_order_funded')
   // ZEC custody order whose quote expired unfunded: the custody ledger (not
   // the EVM omni scan, which never covers Zcash) is the authority, and it
