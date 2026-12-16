@@ -227,7 +227,8 @@ Bitrefill create never accepts ZEC.
   quote replaces an older open bill instead of sharing it.
 - Seen, not confirmed: the order answers `payment_status: "awaiting_funds"`,
   `payment_detected: true` and `next_action.type: "wait"`. It never asks for a
-  second payment while one is on its way. A payment first seen before the lock
+  second payment while one is on its way, and waits 3 minutes after `pay_by`
+  for a payment sent at the last moment. A payment first seen before the lock
   ends is accepted if it confirms at least 10 minutes before the bill expires.
 - Amount: accepted from the order's own `minAcceptedAmount` (ignored when more
   than 3% below the shown amount). Below 5 USD the quote is `indicative` with

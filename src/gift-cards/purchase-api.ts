@@ -188,6 +188,8 @@ export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, xlm =
 const isZec = (s: { chainId: string; tokenSymbol: string }) => s.chainId === '9133' && s.tokenSymbol.toUpperCase() === 'ZEC'
 /** Time a fresh ZEC quote must stay orderable before its bill gets too short. */
 const ZEC_ORDER_WINDOW_MS = 5 * 60_000
+/** A ZEC payment sent right before pay_by shows up a little later: say wait, not requote, for this long. */
+const ZEC_SEEN_GRACE_MS = 3 * 60_000
 /** The custody rail refuses less than 5 USD; say so before an order exists. */
 const ZEC_MIN_ATOMIC = 5_000_000n
 /** The smallest ZEC amount upstream settles for this order (its stated tolerance), bounded to 3% below the shown amount. */
@@ -1168,7 +1170,7 @@ export class PurchaseLedger {
     if (!['awaiting_payment', 'expired'].includes(o.state) || !o.payment || !o.pay_by) return
     const { lookupOrder } = await import('../routes/bitrefill-invoice')
     const read = await lookupOrder(this.env as never, OPENROUTER_APP_ID, (this.env as { ROZO_INTENTS_API_KEY?: string }).ROZO_INTENTS_API_KEY, o.intents_order_id)
-    const expireIfDue = async () => { if (o.state === 'awaiting_payment' && now() > o.pay_by!) await this.update(o.order_id, ['awaiting_payment'], { state: 'expired' }) }
+    const expireIfDue = async () => { if (o.state === 'awaiting_payment' && now() > o.pay_by! + (isZec(o.source) ? ZEC_SEEN_GRACE_MS : 0)) await this.update(o.order_id, ['awaiting_payment'], { state: 'expired' }) }
     if (read.state === 'error') return
     if (read.state === 'missing') { await expireIfDue(); return }
     const row = read.row, status = String(row?.status ?? row?.payment_status ?? '')
