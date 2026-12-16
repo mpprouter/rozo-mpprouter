@@ -280,7 +280,7 @@ async function fixture(over: Record<string, unknown> = {}) {
     BITREFILL_FUNDER_SEND_ENABLED: 'true',
     FUNDER_TIERS_ENABLED: 'true', FUNDER_T1_ADDRESS: '0x1000000000000000000000000000000000000001', FUNDER_T2_ADDRESS: '0x2000000000000000000000000000000000000002',
     FUNDER_T3A_ADDRESS: '0x3000000000000000000000000000000000000003', FUNDER_T3B_ADDRESS: T3B, FUNDER_T3_BACKEND: 'isolated',
-    GIFT_PURCHASE_API_ENABLED: 'true', GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa',
+    GIFT_PURCHASE_API_ENABLED: 'true', GIFT_LIGHTNING_ENABLED: 'true', GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa',
     ...over,
   }
   const ledger = new GiftCardLedger({ storage: store } as any, env)
@@ -919,6 +919,15 @@ describe('review fixes', () => {
     expect((await f.webhook(row)).deferred).toBe('ledger_unavailable')
     await sweepBitrefillFulfillments(f.env, Date.now())
     expect(f.calls.pay ?? 0).toBe(0)
+  })
+
+  it('Lightning is offered only while GIFT_LIGHTNING_ENABLED is on, or to a marked page on beta', async () => {
+    for (const [level, plain, marked] of [[undefined, 422, 422], ['false', 422, 422], ['beta', 422, 200], ['true', 200, 200]] as const) {
+      const f = await fixture({ GIFT_LIGHTNING_ENABLED: level })
+      await f.bind()
+      const ask = (q: string) => f.api('POST', '/v1/quotes' + q, { body: quoteBody(BRANDS[0], { chainId: 'lightning', tokenSymbol: 'BTC' }) })
+      expect([(await ask('')).status, (await ask('?beta=xlm,zec')).status], String(level)).toEqual([plain, marked])
+    }
   })
 
   it('A2: 8- and 18-decimal source amounts: instructions, exact pay, 1-unit underpay, overpay', async () => {

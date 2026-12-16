@@ -17,6 +17,8 @@
  *  - GIFT_ZEC_ENABLED           exactly "true": transparent ZEC may pay a gift
  *    card, only while ZEC@9133 is listed in NATIVE_SOURCES_BETA and ZEC_RAIL is
  *    "custody". No query flag: it is listed like any other coin.
+ *  - GIFT_LIGHTNING_ENABLED     "true": Bitcoin over Lightning may pay a gift card.
+ *    "beta": only for requests the chat backend marked as a test page.
  */
 import type { GiftEnv } from './auth'
 import { XLM_KEY, ZEC_KEY, betaParamSymbols, parseBetaNativeSources, parseZecRail } from '../routes/native-sources'
@@ -59,6 +61,8 @@ export function giftZecOpen(env: GiftEnv): boolean {
 export function giftZecOffered(env: GiftEnv, marked: boolean): boolean {
   return giftZecOpen(env) && (env.GIFT_ZEC_ENABLED === 'true' || marked)
 }
+/** Bitcoin over Lightning is offered to this request (same levels and marker as ZEC). */
+export const giftLightningOffered = (env: GiftEnv, marked: boolean): boolean => env.GIFT_LIGHTNING_ENABLED === 'true' || (env.GIFT_LIGHTNING_ENABLED === 'beta' && marked)
 export const giftZecMarked = (url: URL): boolean => betaParamSymbols(url).has('zec')
 /** Approved catalog products (browse), any brand. Empty on invalid config. */
 export function catalogProducts(env: GiftEnv): ApprovedProduct[] {

@@ -39,7 +39,7 @@ import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
   pilotConfig, type PilotInvoice, type PilotSupplier,
 } from './pilot'
-import { catalogProducts, catalogPublic, funderPrecheck, giftZecMarked, giftXlmOpen, giftXlmRequested, giftZecOffered, giftZecOpen, purchaseProductIds } from './purchase-config'
+import { catalogProducts, catalogPublic, funderPrecheck, giftLightningOffered, giftZecMarked, giftXlmOpen, giftXlmRequested, giftZecOffered, giftZecOpen, purchaseProductIds } from './purchase-config'
 import {
   DELEGATION_RATE_LIMIT, DELEGATION_RATE_WINDOW_MS, createDelegation, delegationView, listDelegations,
   parseDelegationBody, resolveDelegation, revokeDelegation, type DelegationRecord, type DelegationScope,
@@ -166,7 +166,7 @@ const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase()
 const absent = (v: unknown) => v === undefined || v === null || v === ''
 
 /** Open native coins for a gift purchase: NATIVE_SOURCES, plus the coins this request is offered. */
-type Offer = { xlm: boolean; zec: boolean }
+type Offer = { xlm: boolean; zec: boolean; ln: boolean }
 const giftNatives = (env: { NATIVE_SOURCES?: string }, offer: Offer) => {
   const out = parseNativeSources(env.NATIVE_SOURCES)
   if (offer.xlm) out.add(XLM_KEY)
@@ -174,7 +174,7 @@ const giftNatives = (env: { NATIVE_SOURCES?: string }, offer: Offer) => {
   return out
 }
 /** Sources this merchant accepts: the funder model's restrictions (no Celo, on-chain BTC, OpenRouter-only LTC / DOGE / BCH; ZEC only while offered). */
-export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, offer: Offer = { xlm: false, zec: false }): Record<string, string[]> {
+export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, offer: Offer = { xlm: false, zec: false, ln: false }): Record<string, string[]> {
   const all = supportedSources(STABLE_SOURCES, giftNatives(env, offer))
   const out: Record<string, string[]> = {}
   for (const [chain, tokens] of Object.entries(all)) {
@@ -182,7 +182,7 @@ export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, offer
     const t = tokens.filter(s => (s !== 'ZEC' || offer.zec) && !isBtcOnchain(chain, s) && !isOpenRouterOnlyNativeSource(chain, s))
     if (t.length) out[chain] = t
   }
-  out.lightning = ['BTC']
+  if (offer.ln) out.lightning = ['BTC']
   return out
 }
 
@@ -607,7 +607,7 @@ export class PurchaseLedger {
     return pjson({ items, total, next_cursor: next < total ? String(next) : null })
   }
   private offer(url: URL): Offer {
-    return { xlm: giftXlmRequested(this.env, url), zec: giftZecOffered(this.env, giftZecMarked(url)) }
+    return { xlm: giftXlmRequested(this.env, url), zec: giftZecOffered(this.env, giftZecMarked(url)), ln: giftLightningOffered(this.env, giftZecMarked(url)) }
   }
 
   private async catalogDetail(ctx: Ctx, productId: string, offer: Offer): Promise<Response> {
