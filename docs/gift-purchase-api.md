@@ -50,6 +50,7 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_OPEN_CATALOG_DENYLIST` | Comma-separated product ids never listed or sold from the open catalog. Empty by default. Pinned products are not affected. |
 | `GIFT_CUSTOM_AMOUNT_ENABLED` | Exactly `"true"`: custom face amounts on supplier ranges (below). Anything else: fixed packages only, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 | `GIFT_XLM_ENABLED` | Exactly `"true"`: native Stellar XLM may pay a gift card (below). Anything else: XLM is refused and never listed. On in `wrangler.toml` since 2026-12-16 (founder). |
+| `GIFT_ZEC_ENABLED` | Exactly `"true"`: transparent ZEC may pay a gift card (below). Anything else: ZEC is refused and never listed. |
 
 Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `brand: "STEAM"` with US/USD; Steam is NOT in the production list),
@@ -220,6 +221,30 @@ public Bitrefill create never accepts XLM.
   funder wallet, recorded on the order, until an operator resolves it.
 
 Rollback: remove `GIFT_XLM_ENABLED` and deploy. Orders already created settle
+and claim as before.
+
+## Transparent ZEC
+
+Same order ledger and settlement as the other coins. Offered, without a query
+flag, only when all three hold: `GIFT_ZEC_ENABLED` is `"true"`, `ZEC@9133` is
+listed in `NATIVE_SOURCES_BETA`, and `ZEC_RAIL` is `"custody"`. The public
+Bitrefill create never accepts ZEC.
+
+- Time: the ZEC price lock is 30 minutes and is the `pay_by` shown. The bill
+  must outlive the lock, the confirmations and a margin (43.75 minutes), so a
+  quote replaces an older open bill instead of sharing it.
+- Seen, not confirmed: the order answers `payment_status: "awaiting_funds"`,
+  `payment_detected: true` and `next_action.type: "wait"`. It never asks for a
+  second payment while one is on its way, and waits 3 minutes after `pay_by`
+  for a payment sent at the last moment. A payment first seen before the lock
+  ends is accepted if it confirms at least 10 minutes before the bill expires.
+- Amount: accepted from the order's own `minAcceptedAmount` (ignored when more
+  than 3% below the shown amount). Below 5 USD the quote is `indicative` with
+  reason `below_source_minimum`.
+- Short, late or unmatched payments go to review; the bill is not paid and
+  nothing is refunded automatically. No refund address is collected.
+
+Rollback: remove `GIFT_ZEC_ENABLED` and deploy. Orders already created settle
 and claim as before.
 
 ## Funder-only precheck

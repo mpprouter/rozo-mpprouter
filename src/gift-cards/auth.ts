@@ -60,6 +60,8 @@ export interface GiftEnv {
   GIFT_CUSTOM_AMOUNT_ENABLED?: string
   /** Native XLM as a gift card source (purchase-config.ts giftXlmOpen). Exactly "true" = on. */
   GIFT_XLM_ENABLED?: string
+  /** Transparent ZEC as a gift card source (purchase-config.ts giftZecOpen). Exactly "true" = on. */
+  GIFT_ZEC_ENABLED?: string
 }
 export type GiftAuthMode='simulation'|'readonly-catalog'|'pilot'
 const enc = new TextEncoder()

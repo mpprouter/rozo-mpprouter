@@ -287,6 +287,8 @@ export const NATIVE_SOURCE_DEFS: Record<string, NativeSourceDef> = {
 /** Stellar network id (classic and native XLM). */
 export const STELLAR_CHAIN_ID = '1500'
 export const XLM_KEY = 'XLM@1500'
+/** NATIVE_SOURCES_BETA key of transparent ZEC. */
+export const ZEC_KEY = 'ZEC@9133'
 
 /** True only for native XLM on Stellar (chain 1500). Stellar USDC is false. */
 export function isStellarXlm(chainId: unknown, tokenSymbol: unknown): boolean {

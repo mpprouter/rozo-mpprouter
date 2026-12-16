@@ -18,7 +18,7 @@ import { forwardedClientHintHeader, withForwardedClientHint } from './client-hin
 import { relayUpstreamRateLimit } from './upstream-rate-limit'
 import { intentsReadBase, isIntentsPaymentNotFound } from './intents-base'
 import { deviceIdField } from './device-id-forward'
-import { XLM_KEY, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm, nativeMaxUsdFor, parseNativeSources } from './native-sources'
+import { XLM_KEY, ZEC_KEY, parseZecRail, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm, nativeMaxUsdFor, parseNativeSources } from './native-sources'
 import {
   CHECKOUT_PRICING_VERSION,
   type CheckoutPricing,
@@ -526,6 +526,8 @@ export async function estimateNativeSource(env: Env, source: { chainId: string; 
         appId: OPENROUTER_APP_ID, type: 'exactOut', display: { title: 'Estimate', currency: 'USD' },
         source: { chainId: source.chainId, tokenSymbol: source.tokenSymbol },
         destination: { chainId: BASE_CHAIN_ID, receiverAddress, tokenSymbol: 'USDC', tokenAddress: BASE_USDC_TOKEN, amount: total },
+        // ZEC is priced only with a bill expiry; a fresh bill lives 60 minutes.
+        ...(source.tokenSymbol === 'ZEC' && { metadata: { merchant_link_expires_at: new Date(Date.now() + 60 * 60_000).toISOString() } }),
       }),
       signal: AbortSignal.timeout(6000),
     })
@@ -644,7 +646,8 @@ export async function handleBitrefillFunderCreate(
   // turns true right before the Intents create POST: a non-success while it
   // is false means no order can exist upstream. nativeXlm: the ledger quoted
   // native XLM (Beta) for this managed invoice; nothing else opens it here.
-  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; dedicatedStellar?: true; nativeXlm?: true; progress?: { posted: boolean } } = {},
+  // nativeZec: the same for transparent ZEC, custody rail only.
+  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; dedicatedStellar?: true; nativeXlm?: true; nativeZec?: true; progress?: { posted: boolean } } = {},
 ): Promise<Response> {
   const apiKey = env.ROZO_INTENTS_API_KEY
   if (!apiKey || !env.PAYINVOICE_ADMIN_SECRET) {
@@ -709,11 +712,13 @@ export async function handleBitrefillFunderCreate(
   const expiresAtIso = new Date(t).toISOString()
 
   // Same sources as the Coinbase line (USDC/USDT chains, Lightning, the native
-  // coins NATIVE_SOURCES opens). Beta coins (ZEC) are not offered: their
-  // 1Click window outlives a 60-minute Bitrefill invoice. Native XLM only for
-  // a managed invoice whose ledger quote opened it (opts.nativeXlm).
+  // coins NATIVE_SOURCES opens). Native XLM and transparent ZEC only for a
+  // managed invoice whose ledger quote opened them (opts.nativeXlm /
+  // opts.nativeZec); the near ZEC rail outlives a 60-minute invoice.
   const natives = parseNativeSources(env.NATIVE_SOURCES)
   if (opts.nativeXlm && managedFor(opts.managed, invoiceId)) natives.add(XLM_KEY)
+  const zecOpen = opts.nativeZec === true && managedFor(opts.managed, invoiceId) && parseZecRail(env.ZEC_RAIL) === 'custody'
+  if (zecOpen) natives.add(ZEC_KEY)
   const src = resolveSource(parsed.source, natives)
   if (!src.resolved) {
     return fail(400, 'UNSUPPORTED_SOURCE', src.error?.message ?? 'Unsupported source.', { supported: src.error?.supported })
@@ -722,7 +727,7 @@ export async function handleBitrefillFunderCreate(
   if (isCeloChain(source.chainId)) {
     return fail(400, 'UNSUPPORTED_SOURCE', 'Celo is not available for Bitrefill invoices.')
   }
-  if (source.tokenSymbol === 'ZEC') {
+  if (source.tokenSymbol === 'ZEC' && !zecOpen) {
     return fail(400, 'UNSUPPORTED_SOURCE', 'ZEC is not available for Bitrefill invoices.')
   }
   // LTC / DOGE / BCH (NEAR 1Click pilot) pay OpenRouter invoices only (kept
@@ -747,8 +752,18 @@ export async function handleBitrefillFunderCreate(
     pricingVersion: CHECKOUT_PRICING_VERSION,
   }
   const isNative = isNativeSymbol(source.chainId, source.tokenSymbol)
-  if (isNative && Number(callerPaysAtomic) / 1e6 > nativeMaxUsdFor(source.chainId, env.NATIVE_MAX_USD)) {
-    return fail(400, 'AMOUNT_OUT_OF_RANGE', `Native coin payment is limited to $${nativeMaxUsdFor(source.chainId, env.NATIVE_MAX_USD)} per invoice. Pay with USDC/USDT instead.`)
+  const nativeMaxUsd = nativeMaxUsdFor(source.chainId, env.NATIVE_MAX_USD, parseZecRail(env.ZEC_RAIL))
+  if (isNative && Number(callerPaysAtomic) / 1e6 > nativeMaxUsd) {
+    return fail(400, 'AMOUNT_OUT_OF_RANGE', `Native coin payment is limited to $${nativeMaxUsd} per invoice. Pay with USDC/USDT instead.`)
+  }
+
+  // ZEC: the bill must outlive the 30 minute price lock, the confirmations and
+  // a margin. Upstream enforces the same on metadata.merchant_link_expires_at.
+  const isZec = source.tokenSymbol === 'ZEC'
+  if (isZec) {
+    const { checkZecLinkExpiry, zecMinLinkLifeMs } = await import('./create-invoice')
+    const life = checkZecLinkExpiry(expiresAtIso, Date.now(), zecMinLinkLifeMs('custody'))
+    if (!life.ok) return fail(400, 'MERCHANT_LINK_EXPIRES_TOO_SOON', life.message)
   }
 
   const orderId = bitrefillOrderId(invoiceId)
@@ -871,6 +886,8 @@ export async function handleBitrefillFunderCreate(
       // which is unchanged. Only a ManagedInvoiceAuthorization (in process,
       // never from a request) adds it; caller input never reaches metadata.
       ...(managedFor(opts.managed, invoiceId) ? { gift_managed: { v: 1, order_id: opts.managed!.orderId } } : {}),
+      // No refund address is collected: a ZEC payment that cannot settle goes to review.
+      ...(isZec ? { merchant_link_expires_at: expiresAtIso, zec_refund_address_none: true } : {}),
       ...(client ? { client } : {}),
     },
   }
@@ -913,6 +930,15 @@ export async function handleBitrefillFunderCreate(
           if (opts.progress) opts.progress.posted = false
           return fail(400, refusal.code, refusal.message)
         }
+      }
+    }
+    // Transparent ZEC: the same proof (stated refusal, then the slot reads back missing).
+    if (isZec) {
+      const { zecUpstreamError } = await import('./create-invoice')
+      const refusal = zecUpstreamError(resp.status, text)
+      if (refusal && (await lookupOrder(env, OPENROUTER_APP_ID, apiKey, orderId)).state === 'missing') {
+        if (opts.progress) opts.progress.posted = false
+        return fail(400, refusal.code, refusal.message)
       }
     }
     const upstream = upstreamError(text)
