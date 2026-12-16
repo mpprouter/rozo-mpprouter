@@ -21,6 +21,7 @@ import {
   xlmReceiveFields,
   xlmSep7Uri,
 } from '../src/routes/create-invoice'
+import { classifyCreateFailure } from '../src/routes/create-failure-alert'
 import { handleQuoteInvoice } from '../src/routes/pay-invoice-admin'
 import {
   ALL_NATIVE_SOURCES,
@@ -82,6 +83,8 @@ let merchantName = 'OpenRouter, Inc'
 let createdSource: Record<string, unknown> = {}
 /** Rows by orderId (slot) for GET /payments/order/<app>/<orderId>; by id for GET /payments/<id>. */
 let ordersBySlot: Record<string, any> = {}
+/** Answer of the intents create instead of 200 (the XLM refusal tests). */
+let createFailure: (() => Response) | null = null
 let checkoutCalls = 0
 let txMatchCalls = 0
 
@@ -94,6 +97,7 @@ beforeEach(() => {
   merchantName = 'OpenRouter, Inc'
   createdSource = { chainId: '1500', tokenSymbol: 'XLM', amount: '90.1234567', receiverAddress: HUB, receiverMemo: MEMO }
   ordersBySlot = {}
+  createFailure = null
   checkoutCalls = 0
   txMatchCalls = 0
   vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
@@ -144,6 +148,7 @@ beforeEach(() => {
     if (u.includes('/payment-api') && init?.method === 'POST') {
       createCalls++
       createdIntent = JSON.parse(String(init?.body ?? '{}'))
+      if (createFailure) return createFailure()
       return new Response(JSON.stringify({
         id: 'rozo-pay-xlm',
         paymentLink: 'https://pay.rozo.ai/x',
@@ -443,6 +448,97 @@ describe('create-invoice with XLM', () => {
     expect(status).toBe(200)
     expect(createdIntent.intent).toBe('stellar_payin_contracts')
     expect(json.source.receiverMemo).toBeUndefined()
+  })
+})
+
+// ── Refused XLM creates ─────────────────────────────────────────────────────
+
+describe('a refused XLM create', () => {
+  const LIMIT = "XLM payins have reached today's limit; pay with USDC"
+  const DOWN = 'XLM payins are temporarily unavailable; pay with USDC'
+  const paused = (message: string, code = 'nativePayinPaused', status = 503) => () =>
+    new Response(JSON.stringify({ error: { code, message } }), { status })
+  /** The intents create fails and leaves `row` (or nothing) on the slot. */
+  const failLeaving = (res: () => Response, row: any) => {
+    createFailure = () => {
+      if (row) ordersBySlot[createdIntent.orderId] = row
+      return res()
+    }
+  }
+  const unpublished = { receiverAddress: null, receiverMemo: null }
+  const create = (source: any = XLM) => post(handleCreateInvoice, { payment_id: SESSION_ID, source }, { query: '?beta=xlm' })
+
+  it.each([
+    [LIMIT, 'XLM_LIMIT_REACHED'],
+    ["native payins have reached today's limit; pay with USDC/USDT", 'XLM_LIMIT_REACHED'],
+    ['XLM payins are temporarily at capacity; try again shortly or pay with USDC/USDT', 'XLM_LIMIT_REACHED'],
+    [DOWN, 'XLM_UNAVAILABLE'],
+    ['XLM payins are paused: price history unavailable', 'XLM_UNAVAILABLE'],
+  ])('%s, order gone -> 400 %s', async (message, code) => {
+    failLeaving(paused(message), null)
+    const { status, json } = await create()
+    expect(status).toBe(400)
+    expect(json.code).toBe(code)
+    expect(json.message).toContain('No order was created. Pay with USDC on Stellar')
+    expect(json.message).not.toMatch(/today/i)
+    expect(json.error).toBe(json.message)
+    expect(json.hint).toBeUndefined()
+    expect(classifyCreateFailure(status, json).alert).toBe(false)
+    expect(createCalls).toBe(1)
+  })
+
+  it('an order closed without ever getting instructions counts as not created', async () => {
+    failLeaving(paused(DOWN), xlmRow({ status: 'payment_bounced' }, unpublished))
+    expect(await create()).toMatchObject({ status: 400, json: { code: 'XLM_UNAVAILABLE' } })
+  })
+
+  it.each([
+    ['still unpaid without instructions (may yet be published)', () => xlmRow({}, unpublished)],
+    ['published', () => xlmRow()],
+    ['closed but it had instructions', () => xlmRow({ status: 'payment_bounced' })],
+  ])('an order left %s keeps the unknown outcome', async (_name, row) => {
+    for (const message of [LIMIT, DOWN]) {
+      ordersBySlot = {}
+      failLeaving(paused(message), row())
+      const { status, json } = await create()
+      expect(status).toBe(502)
+      expect(json).toMatchObject({ code: 'INTENTS_API_FAILED', stage: 'create_http_error', upstream_status: 503 })
+    }
+  })
+
+  it('a failed read after the refusal keeps the unknown outcome', async () => {
+    const real = vi.mocked(globalThis.fetch).getMockImplementation()!
+    vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) =>
+      createCalls > 0 && String(input?.url ?? input).includes('/payments/order/')
+        ? new Response('upstream error', { status: 500 })
+        : real(input, init)) as typeof fetch)
+    failLeaving(paused(LIMIT), null)
+    expect(await create()).toMatchObject({ status: 502, json: { code: 'INTENTS_API_FAILED' } })
+    expect(createCalls).toBe(1)
+  })
+
+  it.each([
+    ['another code', paused(DOWN, 'internalError')],
+    ['another status', paused(DOWN, 'nativePayinPaused', 500)],
+    ['a non-JSON 503', () => new Response('<html>503</html>', { status: 503 })],
+  ])('%s keeps the unknown outcome', async (_name, res) => {
+    failLeaving(res, null)
+    expect(await create()).toMatchObject({ status: 502, json: { code: 'INTENTS_API_FAILED' } })
+  })
+
+  it('never applies to another coin', async () => {
+    failLeaving(paused(DOWN), null)
+    expect(await create({ chainId: '1500', tokenSymbol: 'USDC' })).toMatchObject({ status: 502, json: { code: 'INTENTS_API_FAILED' } })
+  })
+
+  it('the same bill can be paid with Stellar USDC right after a refusal', async () => {
+    failLeaving(paused(LIMIT), null)
+    expect((await create()).status).toBe(400)
+    createFailure = null
+    createdSource = { chainId: '1500', tokenSymbol: 'USDC', amount: '10.6', receiverAddress: HUB, receiverMemo: '12345678' }
+    const { status, json } = await create({ chainId: '1500', tokenSymbol: 'USDC' })
+    expect(status).toBe(200)
+    expect(json.source.tokenSymbol).toBe('USDC')
   })
 })
 
