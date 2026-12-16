@@ -157,6 +157,19 @@ export function decimalString(n: bigint): string {
   const whole = n / 10n ** 18n, frac = (n % 10n ** 18n).toString().padStart(18, '0').replace(/0+$/, '')
   return frac ? whole + '.' + frac : String(whole)
 }
+/**
+ * The pay fields of a Lightning order. Upstream sends the invoice as
+ * source.lnInvoice (receiverAddress is empty) and source.amount in sats. The
+ * invoice must be for mainnet and carry exactly that amount; null otherwise.
+ */
+export function lightningPayment(src: any): { invoice: string; btc: string } | null {
+  const invoice = typeof src?.lnInvoice === 'string' ? src.lnInvoice.toLowerCase() : ''
+  const m = /^lnbc(\d{1,12})([munp]?)1[02-9ac-hj-np-z]{50,2000}$/.exec(invoice)
+  if (!m || src.amountUnit !== 'sats' || typeof src.amount !== 'string' || !/^[1-9]\d{0,11}$/.test(src.amount)) return null
+  // Tenths of a millisatoshi, so the pico unit stays whole. 1 BTC = 1e12 of them.
+  const unit = { '': 10n ** 12n, m: 10n ** 9n, u: 10n ** 6n, n: 10n ** 3n, p: 1n }[m[2] as 'm']
+  return BigInt(m[1]) * unit === BigInt(src.amount) * 10_000n ? { invoice, btc: decimalString(BigInt(src.amount) * 10n ** 10n) } : null
+}
 function solanaDecimals(symbol: string, mint: unknown): number | undefined {
   if (symbol === 'SOL' && mint === 'native') return 9
   if ((symbol === 'USDT' || symbol === 'USDC') && mint === SOLANA_STABLE_MINTS[symbol]) return 6
@@ -1136,8 +1149,9 @@ export class PurchaseLedger {
       // Frozen fee 0 (since 2026-12-15) or 100 (older orders), equal to the
       // fee this order was quoted with; pricing recomputed from it.
       bitrefillFrozenPricingOk(facts) && facts.feeBps === o.pricing.fee_bps
-    // Lightning invoices are long bech32 strings; addresses are short.
-    const receiver = typeof src.receiverAddress === 'string' && src.receiverAddress.length >= 20 && src.receiverAddress.length <= 2048 &&
+    const ln = o.source.chainId === 'lightning' ? lightningPayment(src) : null
+    const receiver = o.source.chainId === 'lightning' ? !!ln && absent(src.receiverAddress)
+      : typeof src.receiverAddress === 'string' && src.receiverAddress.length >= 20 && src.receiverAddress.length <= 128 &&
       !/[\u0000-\u001f\s]/.test(src.receiverAddress) && !same(src.receiverAddress, o.invoice.address) && !same(src.receiverAddress, o.funder)
     const paySource = String(src.chainId ?? '') === o.source.chainId && sym === wantSym && (exactDecimal(src.amount) ?? 0n) > 0n && receiver
     if (identity && (!marker || marker.order_id !== o.order_id)) return { ok: false, reason: 'GIFT_MARKER_MISMATCH' }
@@ -1173,10 +1187,10 @@ export class PurchaseLedger {
     const solana = o.source.chainId === '900'
     const solanaScale = solana ? solanaDecimals(sym, src.tokenAddress) : undefined
     if (solana && solanaScale === undefined) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
-    const decimals = solana ? solanaScale : xlm ? 7 : zec ? 8 : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
+    const decimals = solana ? solanaScale : xlm ? 7 : zec || ln ? 8 : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
     return {
       ok: true, expiresAt: exp, ...(xlm || zec) && { lockedUntil: lock },
-      payment: { rozoPaymentId: row.id, chainId: String(src.chainId), tokenSymbol: sym, tokenAddress: typeof src.tokenAddress === 'string' ? src.tokenAddress : '', amount: String(src.amount), receiverAddress: src.receiverAddress, ...memo && { memo },
+      payment: { rozoPaymentId: row.id, chainId: String(src.chainId), tokenSymbol: sym, tokenAddress: typeof src.tokenAddress === 'string' ? src.tokenAddress : '', amount: ln?.btc ?? String(src.amount), receiverAddress: ln?.invoice ?? src.receiverAddress, ...memo && { memo },
         ...(decimals !== undefined && { decimals }), ...(contract && { receiverAddressContract: src.receiverAddressContract, receiverMemoContract: src.receiverMemoContract }) },
     }
   }
@@ -1224,7 +1238,10 @@ export class PurchaseLedger {
       return
     }
     const src = row.source ?? {}
-    const want = exactDecimal(src.amount), got = exactDecimal(src.amountReceived)
+    // A Lightning invoice has a fixed amount and is paid in full or not at all;
+    // upstream confirms it without a received amount.
+    const lightning = o.source.chainId === 'lightning'
+    const want = exactDecimal(v.payment.amount), got = lightning ? (absent(src.amountReceived) ? want : null) : exactDecimal(src.amountReceived)
     const confirmed = typeof src.confirmedAt === 'string' ? Date.parse(src.confirmedAt) : NaN
     if (got === null || !Number.isFinite(confirmed)) {
       // Never advance on partial evidence; review after a bounded wait.

@@ -115,7 +115,7 @@ async function fixture(over: Record<string, unknown> = {}) {
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
     range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
-  const intents = { zecRefusal: undefined as string | undefined, zecRow: {} as Record<string, unknown>, dryrun: undefined as Response | Error | undefined, dryruns: [] as any[], xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
+  const intents = { zecRefusal: undefined as string | undefined, zecRow: {} as Record<string, unknown>, lnRow: undefined as Record<string, unknown> | undefined, dryrun: undefined as Response | Error | undefined, dryruns: [] as any[], xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -201,6 +201,11 @@ async function fixture(over: Record<string, unknown> = {}) {
             zec: { rail: 'zec_custody', receive: 'transparent', requiredConfirmations: 1, confirmations: 0, requiredZat: '7869693', receivedZat: '0', payinState: 'awaiting', quoteExpiresAt: lock }, ...intents.zecRow })
           row.quoteExpiresAt = lock
           row.expiresAt = new Date(Date.now() + 12.5 * 3600000).toISOString()
+        }
+        if (body.source.chainId === 'lightning') {
+          // Live shape (unpaid order, 2026-12-16): sats, the invoice in lnInvoice, no receiver address.
+          const sats = intents.sourceAmount ?? '44752'
+          Object.assign(row.source, { tokenAddress: '', receiverAddress: '', amount: sats, amountUnit: 'sats', lnInvoice: 'lnbc' + sats + '0n1' + 'q'.repeat(300), ...intents.lnRow })
         }
         if (xlm) {
           Object.assign(row.source, { tokenAddress: 'native', receiverMemo: 'rz0123456789ABCDEFGHJKMN', ...intents.xlmRow })
@@ -931,18 +936,16 @@ describe('review fixes', () => {
   })
 
   it('A2: 8- and 18-decimal source amounts: instructions, exact pay, 1-unit underpay, overpay', async () => {
-    const f = await fixture()
+    const f = await fixture({ NATIVE_SOURCES: 'BNB@56' })
     await f.bind()
-    const ln = 'lnbc' + 'q'.repeat(300)
-    f.intents.sourceReceiver = ln
     const run = async (amount: string, received: string) => {
       f.intents.sourceAmount = amount
-      const { o } = await buy(f, BRANDS[1], { source: { chainId: 'lightning', tokenSymbol: 'BTC' } })
-      expect(o.next_action).toMatchObject({ type: 'pay', payment: { chainId: 'lightning', tokenSymbol: 'BTC', amount, receiverAddress: ln } })
+      const { o } = await buy(f, BRANDS[1], { source: { chainId: '56', tokenSymbol: 'BNB' } })
+      expect(o.next_action).toMatchObject({ type: 'pay', payment: { chainId: '56', tokenSymbol: 'BNB', amount } })
       payin(f.rowOf(o.order_id), { received }); step()
       return (await f.api('GET', '/v1/orders/' + o.order_id)).json
     }
-    expect(await run('0.00030123', '0.00030123')).toMatchObject({ payment_status: 'received', paid: { amount: '0.00030123', currency: 'BTC' } })
+    expect(await run('0.00030123', '0.00030123')).toMatchObject({ payment_status: 'received', paid: { amount: '0.00030123', currency: 'BNB' } })
     expect(await run('0.00030123', '0.00030122')).toMatchObject({ payment_status: 'review_required', case_reason: 'UNDERPAID' })
     expect(await run('0.000301230000000001', '0.000301230000000001')).toMatchObject({ payment_status: 'received', paid: { amount: '0.000301230000000001' } })
     expect(await run('0.000301230000000001', '0.00030123')).toMatchObject({ payment_status: 'review_required', case_reason: 'UNDERPAID' })
@@ -2061,13 +2064,60 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
   })
 
   // tokenAddress, amount and receiver form as payment-api returned them for real unpaid orders (read 2026-12-16; receivers replaced).
+  // Amount fields exactly as the live API returned them on paid orders (2026-12-16); addresses are synthetic.
+  const PAID: { c: string; t: string; source: Record<string, unknown> }[] = [
+    { c: '1', t: 'ETH', source: { amount: '0.0361', amountReceived: '0.0361' } }, { c: '1', t: 'USDC', source: { amount: '25.250000', amountReceived: '25.25' } },
+    { c: '1', t: 'USDT', source: { amount: '10.610000', amountReceived: '10.61' } }, { c: '137', t: 'POL', source: { amount: '554.95', amountReceived: '554.95' } },
+    { c: '137', t: 'USDC', source: { amount: '21.210000', amountReceived: '22.000000' } }, { c: '137', t: 'USDT', source: { amount: '53.030000', amountReceived: '53.030000' } },
+    { c: '42161', t: 'ETH', source: { amount: '0.00449', amountReceived: '0.00449' } }, { c: '42161', t: 'USDC', source: { amount: '30.300000', amountReceived: '30.340000' } },
+    { c: '42161', t: 'USDT', source: { amount: '26.520000', amountReceived: '26.520000' } }, { c: '5042', t: 'USDC', source: { amount: '10.610000', amountReceived: '10.610000' } },
+    { c: '56', t: 'BNB', source: { amount: '0.0492', amountReceived: '0.04920126' } }, { c: '56', t: 'USDC', source: { amount: '10.610000', amountReceived: '10.610000' } },
+    { c: '56', t: 'USDT', source: { amount: '10.610000', amountReceived: '10.610000' } }, { c: '8453', t: 'ETH', source: { amount: '0.00941', amountReceived: '0.00941' } }, { c: '8453', t: 'USDC', source: { amount: '20', amountReceived: '20.000000' } },
+    { c: '900', t: 'SOL', source: { amount: '0.3340', amountReceived: '0.334' } }, { c: '900', t: 'USDC', source: { amount: '18.030000', amountReceived: '18.030012' } },
+    { c: '900', t: 'USDT', source: { amount: '10.610000', amountReceived: '10.617804' } }, { c: '9133', t: 'ZEC', source: { amount: '0.05130456', amountReceived: '0.05130456' } },
+    { c: '1500', t: 'XLM', source: { amount: '8.7448', amountReceived: '8.7448000' } }, { c: 'lightning', t: 'BTC', source: { amount: '21882', amountReceived: null } },
+  ]
+  it('the paid response of every offered coin is accepted and settles once', async () => {
+    for (const { c, t, source: s } of PAID) {
+      const f = await open({ ...ON, GIFT_XLM_ENABLED: 'true', NATIVE_SOURCES: 'ETH@1,ETH@8453,ETH@42161,BNB@56,POL@137,SOL@900', NATIVE_SOURCES_BETA: 'ZEC@9133,XLM@1500' })
+      Object.assign(f.intents, { sourceAmount: s.amount, zecRow: { amount: s.amount, minAcceptedAmount: s.minAcceptedAmount }, ...c === '900' && { sourceTokenAddress: t === 'SOL' ? 'native' : SOLANA_STABLE_MINTS[t as 'USDC'] } })
+      const q = await f.api('POST', '/v1/quotes?beta=xlm,zec', { body: quoteBody(b, { chainId: c, tokenSymbol: t }) })
+      expect(q.json.status, t + c).toBe('payable')
+      const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+      expect(o.json.payment_status, t + c).toBe('awaiting_funds')
+      const row = f.rowOf(o.json.order_id)
+      payin(row)
+      Object.assign(row.source, { amountReceived: s.amountReceived })
+      payoutCompleted(row)
+      await f.webhook(row); await f.webhook(row)
+      expect((await f.api('GET', '/v1/orders/' + o.json.order_id)).json, t + c).toMatchObject({ payment_status: 'received', supplier_settlement: { status: 'paid' } })
+      expect(f.calls.pay, t + c).toBe(1)
+    }
+  })
+
+  it('a Lightning order shows its invoice in BTC, and only an invoice for exactly that amount', async () => {
+    const LN = { chainId: 'lightning', tokenSymbol: 'BTC' }
+    const buyLn = async (lnRow?: Record<string, unknown>) => {
+      const f = await open()
+      f.intents.lnRow = lnRow
+      const q = await ask(f, LN)
+      return { f, o: (await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })).json }
+    }
+    const { f, o } = await buyLn()
+    expect(o.next_action.payment).toMatchObject({ ...LN, amount: '0.00044752', decimals: 8, receiverAddress: 'lnbc447520n1' + 'q'.repeat(300) })
+    const row = f.rowOf(o.order_id)
+    payin(row); row.source.amountReceived = null
+    expect((await f.api('GET', '/v1/orders/' + o.order_id)).json).toMatchObject({ payment_status: 'received', paid: { amount: '0.00044752', currency: 'BTC' } })
+    for (const bad of [{ lnInvoice: undefined }, { lnInvoice: 'lnbc447530n1' + 'q'.repeat(300) }, { lnInvoice: 'lnbc1' + 'q'.repeat(300) }, { lnInvoice: 'lntb447520n1' + 'q'.repeat(300) }, { amountUnit: undefined }, { amount: '0.00044752' }, { receiverAddress: 'bc1' + 'q'.repeat(39) }])
+      expect((await buyLn(bad)).o, JSON.stringify(bad).slice(0, 40)).toMatchObject({ payment_status: 'review_required', case_reason: 'PAYMENT_EVIDENCE_MISMATCH' })
+  })
+
   it('every offered coin opens a payable order from the live response shape', async () => {
     const evm = '0x' + '00'.repeat(20)
     const live: [string, string, string, string, string | undefined][] = [
       ['1', 'ETH', evm, '0.0162', undefined], ['8453', 'ETH', evm, '0.0162', undefined], ['42161', 'ETH', evm, '0.0162', undefined],
       ['56', 'BNB', evm, '0.0465', undefined], ['137', 'POL', evm, '349.32', undefined],
       ['900', 'SOL', 'native', '0.3611', '4Nd1mYVv8ok3Y2rVYbqBWAfJ8Tj6C1W3QeZ5r3n9wXyK'],
-      ['lightning', 'BTC', '', '35336', 'lnbc' + '1'.repeat(300)],
     ]
     for (const [chainId, tokenSymbol, tokenAddress, amount, receiver] of live) {
       const f = await open({ ...ON, NATIVE_SOURCES: 'ETH@1,ETH@8453,ETH@42161,BNB@56,POL@137,SOL@900' })

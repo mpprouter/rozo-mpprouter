@@ -44,7 +44,7 @@ const MOVED: Record<string, string> = {
   GIFT_CUSTOM_AMOUNT_ENABLED: 'true',
   GIFT_XLM_ENABLED: 'true',
   GIFT_ZEC_ENABLED: 'true',
-  GIFT_LIGHTNING_ENABLED: 'false',
+  GIFT_LIGHTNING_ENABLED: 'beta',
   // Added 2026-12-09: XMR Beta mode switch, off until the launch is approved.
   XMR_BETA_MODE: 'on',
   PLAYGROUND_ENABLED: 'true',
