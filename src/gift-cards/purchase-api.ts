@@ -48,7 +48,7 @@ import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../r
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
 import { STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
-import { ALPHA_MIN_ATOMIC, ALPHA_MIN_PAY_WINDOW_MS, ALPHA_SEEN_GRACE_MS, ALPHA_SETTLE_MARGIN_MS, admitTronOrder, alphaCoin, alphaNetworkFee, alphaOffered, alphaOpen, alphaReceived, alphaShortfall, openAlphaPayment, tronDayFull } from './alpha-coins'
+import { ALPHA_MIN_ATOMIC, ALPHA_MIN_PAY_WINDOW_MS, ALPHA_SEEN_GRACE_MS, ALPHA_SETTLE_MARGIN_MS, alphaCoin, alphaNetworkFee, alphaOffered, alphaOpen, alphaReceived, alphaShortfall, GIFT_TRON_HELD_MAX, holdTron, openAlphaPayment, tronFull } from './alpha-coins'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
   admitOpenProduct, markCountryTried, openCatalogDenylist, openCatalogEnabled, readCountryCache, readCountryCatalog, readExcludedIds,
@@ -763,7 +763,7 @@ export class PurchaseLedger {
     if (!buyer) return perr(404, 'NOT_FOUND')
     if (await publicOrderLimitReached(this.store, this.env, ctx.owner, now()))
       return this.indicative(product, packageId, cachedFace, source, 'order_limit_reached', byFace)
-    if (await tronDayFull(this.store, source, now())) return this.indicative(product, packageId, cachedFace, source, 'source_busy', byFace)
+    if (await tronFull(this.store, source, now())) return this.indicative(product, packageId, cachedFace, source, 'source_busy', byFace)
     // Open catalog: always a fresh recheck, never the cached list or detail.
     const d = product.brand === 'OPEN' ? await this.openRecheck(product).then(detail => detail && { detail, observed: now() }) : await this.detail(product)
     if (!d) return this.indicative(product, packageId, cachedFace, source, 'inventory_unknown', byFace)
@@ -1018,9 +1018,9 @@ export class PurchaseLedger {
       if (slots.includes('pq:' + a.id)) nextSlots = slots.map(x => x === 'pq:' + a.id ? '' : x).filter(Boolean)
       else if (!publicGiftOrders(this.env) && await this.host.slotFull(s)) return 'limit' as const
       else nextSlots = slots
-      if (await tronDayFull(tx, q.source, t)) return 'busy' as const
+      if (await tronFull(tx, q.source, t)) return 'busy' as const
       if (!await admitNewGiftOrder(tx, this.env, ctx.owner, t)) return 'limit' as const
-      await admitTronOrder(tx, q.source, t)
+      const tronLast = await holdTron(tx, q.source, t)
       const o: FunderOrder = {
         settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet: buyer.wallet, created: t, changed: t, state: 'opening',
         claim_mode: ctx.kind === 'guest' ? 'guest' : 'passkey', claim_keys: [], quote_id: q.quote_id,
@@ -1038,7 +1038,7 @@ export class PurchaseLedger {
         'pilot-slots': publicGiftOrders(this.env) ? nextSlots : [...nextSlots, o.order_id], 'pinv-open': (await tx.get<string[]>('pinv-open') ?? []).filter(x => x !== a.id),
       })
       if ((await tx.getAlarm()) === null) await tx.setAlarm(t + 60_000)
-      return { order: o }
+      return { order: o, tronLast }
     })
     if (outcome === 'requote') return requote('quote_not_payable')
     if (outcome === 'paused') return perr(503, 'PURCHASE_PAUSED', { reason: 'new_orders_paused' })
@@ -1046,6 +1046,7 @@ export class PurchaseLedger {
     if (outcome === 'busy') return requote('source_unavailable')
     if ('existing' in outcome) return (await this.recoverOrder(ctx, idem, byQuote, fp)) ?? perr(409, 'IDEMPOTENCY_CONFLICT')
     await this.openFunderOrder(outcome.order)
+    if (outcome.tronLast) await this.tell(`Gift cards paid on TRON are at their limit: ${GIFT_TRON_HELD_MAX} receiving addresses in use by gift orders. New TRON gift quotes are refused until one is free again (two days after its order ended). Other coins and the OpenRouter checkout are not affected.`)
     const o = (await this.store.get<FunderOrder>('o:' + outcome.order.order_id))!
     return pjson(this.orderView(o), 201)
   }

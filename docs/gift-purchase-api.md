@@ -457,9 +457,10 @@ that order one address and one exact amount (`src/gift-cards/alpha-coins.ts`).
 - The payment rail credits a TRON or TON payment only up to about 1% short (2 USD
   at most), so the 2% of `GIFT_SHORTFALL_BPS` never applies in full. A larger
   shortfall goes to review (`UNDERPAID`) and alerts the operator.
-- TRON lends one of a limited set of addresses per order. Gift cards use at most
-  10 a UTC day (`GIFT_TRON_DAILY_ORDERS`); then the quote is `indicative` with
-  reason `source_busy`.
+- TRON lends one of a limited set of addresses per order and rests it for two
+  days, paid or not. Gift orders hold at most 20 at once
+  (`GIFT_TRON_HELD_MAX`); then the quote is `indicative` with reason
+  `source_busy`, and the operator is alerted once when the last place is taken.
 - If no address can be given, the order is closed with
   `PAYMENT_OPEN_REFUSED:<reason>`. Nothing was shown, so nothing was paid.
 
