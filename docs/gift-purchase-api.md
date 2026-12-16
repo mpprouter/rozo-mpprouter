@@ -187,6 +187,14 @@ Rollback: set `GIFT_CUSTOM_AMOUNT_ENABLED` to `"false"` in
 `ROUTER_CONFIG_JSON` and deploy. Unordered custom quotes are then refused at
 order time; orders already created settle and claim as before.
 
+## Estimated coin amount
+
+A quote for a native coin (ETH, BNB, SOL, POL, XLM) may carry
+`source_estimate: { amount, currency }`: what an order would ask for now, from a
+dry run of the same pricing. Display only. It is left out when the dry run
+fails or takes over 3 seconds; the order's `next_action.payment.amount` is the
+amount to send.
+
 ## Native XLM (Beta)
 
 Same money path, order ledger and review rules as ETH and SOL. Offered only when

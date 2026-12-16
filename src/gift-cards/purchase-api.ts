@@ -46,7 +46,7 @@ import {
 } from './delegations'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
-import { STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
+import { STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
@@ -797,7 +797,10 @@ export class PurchaseLedger {
       await tx.put({ ['pq:' + q.quote_id]: q, [dedupe]: q.quote_id })
       return q
     })
-    return pjson(this.quoteView(quote, payable && quote.expires_at > now() ? 'payable' : 'indicative'))
+    // Only a native coin is not priced 1:1; the order itself fixes the amount.
+    const estimate = isNativeSymbol(source.chainId, source.tokenSymbol) || isStellarXlm(source.chainId, source.tokenSymbol)
+      ? await (await import('../routes/bitrefill-invoice')).estimateNativeSource(this.env as never, source, quote.pricing.total, quote.funder) : null
+    return pjson(this.quoteView(quote, payable && quote.expires_at > now() ? 'payable' : 'indicative', estimate ? { source_estimate: { amount: estimate, currency: source.tokenSymbol } } : {}))
   }
 
   /**
