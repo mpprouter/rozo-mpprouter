@@ -80,7 +80,7 @@ const BITREFILL_MAX_USDC_ATOMIC = 1050_000_000n
 // ── Types ────────────────────────────────────────────────────────────────────
 // merchant_openrouter uses the Intents mainnet bridge for Stellar contract pay-ins.
 const STELLAR_BRIDGE_CONTRACT = 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC'
-type Source = { chainId: string; tokenSymbol: string; intent?: 'stellar_payin_contracts' }
+type Source = { chainId: string; tokenSymbol: string; intent?: 'stellar_payin_contracts'; stellarWallet?: true }
 type Pricing = { supplier: string; fee: string; fee_bps: number; total: string }
 type Attempt = {
   id: string; owner: string; wallet: string; product_id: string; package_id: string; face: string; face_currency: string
@@ -670,6 +670,10 @@ export class PurchaseLedger {
     const allowed = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, xlm)
     const chainId = r.resolved.chainId, tokenSymbol = r.resolved.tokenSymbol
     if (!allowed[chainId]?.includes(tokenSymbol)) return { ok: false }
+    if (s.stellarWallet !== undefined) {
+      if (s.stellarWallet !== true || s.intent !== undefined || chainId !== '1500' || tokenSymbol !== 'USDC') return { ok: false }
+      return { ok: true, source: { chainId, tokenSymbol, stellarWallet: true } }
+    }
     if (s.intent !== undefined) {
       if (s.intent !== 'stellar_payin_contracts' || chainId !== '1500' || tokenSymbol !== 'USDC') return { ok: false }
       return { ok: true, source: { chainId, tokenSymbol, intent: s.intent } }
@@ -780,7 +784,7 @@ export class PurchaseLedger {
       return this.indicative(product, pickId, pick.face_amount, source, 'below_source_minimum', isCustom)
     const payBy = Date.parse(inv.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS
     const payable = payBy - now() >= PURCHASE_MIN_PAY_WINDOW_MS
-    const dedupe = 'pq-src:' + ctx.owner + ':' + attempt.id + ':' + source.chainId + ':' + source.tokenSymbol + (source.intent ? ':' + source.intent : '')
+    const dedupe = 'pq-src:' + ctx.owner + ':' + attempt.id + ':' + source.chainId + ':' + source.tokenSymbol + (source.stellarWallet ? ':wallet' : source.intent ? ':' + source.intent : '')
     const quote = await this.store.transaction(async tx => {
       const prior = await tx.get<string>(dedupe)
       const old = prior ? await tx.get<Quote>('pq:' + prior) : undefined
@@ -990,7 +994,7 @@ export class PurchaseLedger {
         claim_mode: ctx.kind === 'guest' ? 'guest' : 'passkey', claim_keys: [], quote_id: q.quote_id,
         product: { product_id: product.product_id, brand: brandLabel(product), country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id, ...q.custom && { custom: true as const } },
         selection: a.selection, invoice: a.invoice, pricing: q.pricing, source: q.source, funder: q.funder,
-        ...(q.source.chainId === '1500' && q.source.tokenSymbol === 'USDC' && !q.source.intent && { dedicatedStellar: true as const }),
+        ...(q.source.chainId === '1500' && q.source.tokenSymbol === 'USDC' && !q.source.intent && !q.source.stellarWallet && { dedicatedStellar: true as const }),
         intents_order_id: 'bitrefill_' + a.invoice.invoice_id, createAttempted: true, createAttemptedAt: t,
         payout: { status: 'none' }, supplier_settlement: 'none',
       }
@@ -1138,6 +1142,8 @@ export class PurchaseLedger {
     const exp = row?.expiresAt === undefined || row?.expiresAt === null ? undefined : Date.parse(String(row.expiresAt))
     if (exp !== undefined && !Number.isFinite(exp)) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const memo = typeof src.receiverMemo === 'string' && src.receiverMemo ? src.receiverMemo : undefined
+    if (o.source.stellarWallet && (!memo || !/^[0-9]{8}$/.test(memo) || !StrKey.isValidEd25519PublicKey(src.receiverAddress) || src.stellarPayin?.mode === 'dedicated_address'))
+      return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const contract = o.source.intent === 'stellar_payin_contracts'
     if (!contract && (!absent(src.receiverAddressContract) || !absent(src.receiverMemoContract)))
       return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
@@ -1351,7 +1357,7 @@ export class PurchaseLedger {
       payment = decimals === undefined ? undefined : { ...payment, decimals }
     }
     const payable = o.state === 'awaiting_payment' && !o.payin_seen && !!payment && !!o.pay_by && o.pay_by > t
-    const next_action = payable ? { type: 'pay', payment, pay_by: iso(o.pay_by!) }
+    const next_action = payable ? { type: 'pay', payment: o.source.stellarWallet ? { ...payment, stellarWallet: true } : payment, pay_by: iso(o.pay_by!) }
       : ready && o.claim_mode === 'guest' ? { type: 'claim_with_guest_session' }
       : ready && origin ? { type: 'open_owner_claim_page', url: origin + '/claim-pk/' + o.order_id }
         : fulfillment_status === 'review_required' ? { type: 'contact_support' }
