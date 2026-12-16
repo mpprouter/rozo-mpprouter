@@ -2236,19 +2236,39 @@ export async function forwardSubsidyOutcome(env: Env, grantId: string): Promise<
       let fact: any = grant.chargeFact ? JSON.parse(grant.chargeFact) : null
       if (!fact && plId) {
         const rec = await loadRecord(env, plId)
-        if (rec && rec.status === 'paid' && rec.coinbaseResult) {
+        if (rec && rec.status === 'paid') {
+          if (rec.settlingRozoPaymentId !== grant.binding.split('|')[1] || grant.upstreamRef !== plId) return false
           // Charge fact in the contract's bound shape (router-internal-v1 4c,
           // rounds 10 and 11): the type follows the mapping's upstream kind
           // (pl_ = coinbase_link, paymentSession_ = coinbase_session); amount =
           // the Coinbase invoice paid (= principal); raw = the upstream object.
-          const cb = rec.coinbaseResult as any
+          let cb = rec.coinbaseResult as any
+          let evidence = cb
+          let fetchedAt = rec.paidAt ?? new Date().toISOString()
+          const status = cb?.coinbase?.session?.status ?? cb?.session?.status
+          const link = cb?.coinbase?.link ?? cb?.link
+          const captured = plId.startsWith('paymentSession_')
+            ? status === 'PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED'
+            : Number.isInteger(link?.usageCount) && Number.isInteger(link?.maxUsage) && link.maxUsage >= 1 && link.usageCount >= link.maxUsage
+          // A later Coinbase confirmation can supersede the initial signer response.
+          // Reconcile only the signed execution for this exact payment.
+          if (!captured) {
+            const raw = await fetchCoinbaseInvoicePayload(plId, AbortSignal.timeout(BINDING_READ_TIMEOUT_MS))
+            fetchedAt = new Date().toISOString()
+            evidence = raw
+            const invoice = await normalizeCoinbasePayment(raw)
+            if (invoice.invoiceKey !== plId || invoice.stablecoinAmountAtomic !== rec.invoiceAmountAtomic) return false
+            cb = plId.startsWith('paymentSession_')
+              ? { session: { paymentSessionId: invoice.invoiceKey, status: (raw as any).status } }
+              : { link: { id: invoice.invoiceKey, usageCount: (raw as any).usageCount, maxUsage: (raw as any).maxUsage } }
+          }
           const base = {
             upstreamRef: grant.upstreamRef,
             amountAtomic: rec.invoiceAmountAtomic ?? '',
             funder: grant.binding.split('|')[3] ?? '',
-            raw: cb,
+            raw: evidence,
             fetchedBy: 'router',
-            fetchedAt: rec.paidAt ?? new Date().toISOString(),
+            fetchedAt,
           }
           if (grant.upstreamRef.startsWith('paymentSession_')) {
             const status = cb?.coinbase?.session?.status ?? cb?.session?.status
