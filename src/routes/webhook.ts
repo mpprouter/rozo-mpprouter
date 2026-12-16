@@ -32,10 +32,18 @@ import {
 } from './stripe-fulfillment'
 import { redactForAlert } from '../utils/alert-redaction'
 import { claimInvoiceKey, readInvoiceClaim } from './invoice-claim'
-import { acquireCoinbaseExecGate, coinbaseExplicitlyUnsettled, readCoinbaseExecGate, releaseCoinbaseExecGate } from './coinbase-exec-gate'
+import { acquireCoinbaseExecGate, coinbaseExplicitlyUnsettled, readCoinbaseExecGate, releaseCoinbaseExecGate, releaseExactCoinbaseExecGate } from './coinbase-exec-gate'
 import { findExistingOrder } from './existing-order'
 import { lookupBudget } from './existing-order-endpoint'
 import { xmrOriginDetail } from './xmr-beta-store'
+import { chainInvariantMismatch, MAX_SUPERSEDED, obtainSubsidyExecution, referralSubsidyDecision, reserveSubsidyGrant, type SubsidyGrant } from '../referral/subsidy-gate'
+import { clearStep, listAbandons, listedConfirmed, listHeldSubsidyGrants, markRedriveDone, markSubsidyOutcomeRecorded, readChain, readSubsidyGrant, releaseSubsidyReservation, replaceCommit } from '../referral/subsidy-reservation'
+import { parseSubsidyConfig } from '../referral/subsidy-config'
+import { verifySubsidyVoucher } from '../referral/subsidy-voucher'
+import { bodyKey, noteRewardsAnswer, rewards401Counter, RewardsClient } from '../referral/rewards-client'
+import { abandonReferralGrant, resolveReferralCreateUnknowns } from '../referral/create-hook'
+import { callSubsidyCancelOrRead, classifyCancelOrRead, classifySignerOutcome, type CancelOrReadResult } from '../referral/signer-outcome'
+import { markSubsidySigned } from '../referral/subsidy-reservation'
 import { formatXmrIdBlock, reportXmrGuardNote, xmrIdsForOrder, xmrIdsOf, type XmrAlertIds, type XmrGuardNote } from './xmr-beta-alerts'
 import { XMR_SHORTFALL_COVER_BPS } from './xmr-beta-pricing'
 import { checkoutDeliveryPaused, recordPausedDelivery } from './checkout-control'
@@ -614,6 +622,48 @@ export function withExpectedFunder<T extends Record<string, unknown>>(
   }
 }
 
+/**
+ * The exact JSON body sent to agentapi pay-invoice. ROZO Referral B3: a
+ * voucher order adds `subsidy_voucher` (the voucher transport as stored on
+ * the order) and `subsidy_exec_token` (the verified execution token), the
+ * field names the signer reads (shawn-local-skills da2a8d6/b02a7e0 pay-invoice
+ * index.ts PayRequest, unchanged at b02a7e0; contract test tests/referral-subsidy-signer-contract.test.ts).
+ * Only together with expected_funder and rozo_payment_id (the signer accepts
+ * vouchers only on the tiered admin cash path with an intents order). Never
+ * `subsidy_execution_id` (the signer refuses it). Every other body is
+ * byte-for-byte unchanged.
+ */
+export function payInvoiceRequestBody(
+  plId: string,
+  expectedBinding?: PayInvoiceExpectedBinding,
+  expectedFunder?: string,
+  rozoPaymentId?: string,
+  paymentKind?: string,
+  noOrderSource?: NoOrderCoinbaseSource,
+  subsidy?: { voucher: unknown; execToken: unknown; chain?: unknown[] },
+): Record<string, unknown> {
+  const base = withExpectedFunder(
+    expectedBinding ? { payment_id: plId, expected_binding: expectedBinding } : { payment_id: plId },
+    expectedFunder,
+    rozoPaymentId,
+    paymentKind,
+    noOrderSource,
+  ) as Record<string, unknown>
+  if (!subsidy) return base
+  if (!expectedFunder || !rozoPaymentId || paymentKind || noOrderSource || expectedBinding) {
+    throw new Error('referral subsidy: pay-invoice body requires the tiered admin cash path with an intents order')
+  }
+  return {
+    ...base,
+    subsidy_voucher: subsidy.voucher,
+    subsidy_exec_token: subsidy.execToken,
+    // Only for a replacement grant (coordinator ruling): the superseded
+    // vouchers, V0 first. Absent otherwise, so an unreplaced order's request
+    // is byte-for-byte as before.
+    ...(subsidy.chain && subsidy.chain.length > 0 ? { subsidy_voucher_chain: subsidy.chain } : {}),
+  }
+}
+
 export async function callAgentApiPayInvoice(
   env: Env,
   plId: string,
@@ -634,6 +684,8 @@ export async function callAgentApiPayInvoice(
   // intents order: 'upi' or 'coupon' for a Coinbase invoice paid by T3A
   // (resolveNoOrderCoinbaseFunder). Sent as `no_order_source`.
   noOrderSource?: NoOrderCoinbaseSource,
+  // ROZO Referral B3 voucher orders only (payInvoiceRequestBody).
+  subsidy?: { voucher: unknown; execToken: unknown; chain?: unknown[] },
 ): Promise<{ ok: boolean; status: number; body: any }> {
   // Hard fund-safety guard: a test order is paid by nobody. Thrown (not a
   // soft failure) so no caller can mistake it for a retryable error.
@@ -646,13 +698,7 @@ export async function callAgentApiPayInvoice(
     },
     // Legacy callers send exactly { payment_id } (byte-for-byte unchanged).
     body: JSON.stringify(
-      withExpectedFunder(
-        expectedBinding ? { payment_id: plId, expected_binding: expectedBinding } : { payment_id: plId },
-        expectedFunder,
-        rozoPaymentId,
-        paymentKind,
-        noOrderSource,
-      ),
+      payInvoiceRequestBody(plId, expectedBinding, expectedFunder, rozoPaymentId, paymentKind, noOrderSource, subsidy),
     ),
   })
   const text = await resp.text()
@@ -1299,6 +1345,7 @@ export async function settleCoinbaseEvent(
     rozoPaymentId,
     eventType,
     eventAppId: evt.data?.appId ?? null,
+    allowReferralSubsidy: true,
   })
   // XMR Beta: one alert per order and guard outcome (hold reason or covered
   // shortfall). Reporting only: the decision above is already made. Runs in
@@ -1427,16 +1474,22 @@ export async function settleCoinbaseEvent(
       warning: funder.warning,
     }, waitUntil)
   }
-  if (tierRefusal || !funder.ok) {
+  // ROZO Referral B3: the wallet that pays must be the voucher's funder.
+  const subsidyFunderRefusal =
+    binding.subsidy && funder.ok && funder.address.toLowerCase() !== binding.subsidy.funder
+      ? 'referral subsidy: paying funder is not the voucher funder'
+      : null
+  if (tierRefusal || !funder.ok || subsidyFunderRefusal) {
+    const refusalText = tierRefusal ?? subsidyFunderRefusal
     rec.status = 'order_binding_failed'
-    rec.failureReason = `funder tier: ${tierRefusal}`
+    rec.failureReason = `funder tier: ${refusalText}`
     rec.events.push({
       kind: 'funder_tier_refused',
       at: new Date().toISOString(),
       event_id: eventId,
-      detail: { reason: tierRefusal },
+      detail: { reason: refusalText },
     })
-    console.error(`[webhook] funder tier refused for ${plId}: ${tierRefusal}`)
+    console.error(`[webhook] funder tier refused for ${plId}: ${refusalText}`)
     await sendInvoiceFailureAlert(env, {
       rozoPaymentId: alertRozoId, xmr: xmrIds,
       kind: 'order_binding_failed',
@@ -1446,7 +1499,7 @@ export async function settleCoinbaseEvent(
       failureReason: rec.failureReason,
     })
     const saved = await saveRecordGuarded(env, plId, rec)
-    return { ok: true, status: saved.status, plId, reason: tierRefusal }
+    return { ok: true, status: saved.status, plId, reason: refusalText }
   }
   const funderAddress = funder.address
   if (funder.expectedFunder) rec.funderAddress = funder.expectedFunder
@@ -1626,6 +1679,93 @@ export async function settleCoinbaseEvent(
     return deferForCheckoutPause(env, plId, rec, eventType, eventId)
   }
 
+  // 8e. ROZO Referral B3 (gift-credit orders only; plain orders skip this).
+  // The subsidy cap reservation and the voucher consumption happen HERE, as
+  // the last step before `paying`, so no earlier refusal of this request can
+  // leave a reservation behind. Once reserved it is never released by this
+  // path (an unknown pay outcome keeps it); the record names it.
+  let subsidyHeld: { grantId: string; executionId: string } | null = null
+  if (binding.subsidy) {
+    const sub = binding.subsidy
+    const giveBack = async () => {
+      await releaseCoinbaseExecGate(env, plId, eventId).catch(() => false)
+      await releaseReservation()
+    }
+    // 8e-0. The signer accepts a voucher only on the tiered admin cash path
+    // with an intents order and no payment_kind (pay-invoice index.ts
+    // SUBSIDY_PATH_UNSUPPORTED). Refuse here, before anything is reserved.
+    const orderRozoId = typeof binding.order?.id === 'string' ? binding.order.id : rozoPaymentId
+    if (!funder.expectedFunder || !orderRozoId || payKind === FUNDER_ALPHA_KIND) {
+      await giveBack()
+      return holdForReferralSubsidy(env, plId, rec, eventId, eventType, rozoPaymentId, alertRozoId, xmrIds, invoiceAtomic, sub, {
+        terminal: true,
+        code: !funder.expectedFunder ? 'SUBSIDY_REQUIRES_FUNDER_TIERS' : 'SUBSIDY_PATH_UNSUPPORTED',
+      })
+    }
+    // 8e-1. Execution token from the rewards service, verified; its id is the
+    // execution id from here on.
+    const exec = await obtainSubsidyExecution(env, sub, invoiceAtomic)
+    if (!exec.ok) {
+      await giveBack()
+      return holdForReferralSubsidy(env, plId, rec, eventId, eventType, rozoPaymentId, alertRozoId, xmrIds, invoiceAtomic, sub, exec)
+    }
+    sub.executionId = exec.executionId
+    sub.execToken = exec.execToken
+    // 8e-2. Durable reservation intent BEFORE the Durable Object call, so a
+    // held reservation is always discoverable by grant id (reconcile with
+    // reconcileSubsidyReservation). Not persisted: nothing is reserved.
+    rec.events.push({
+      kind: 'referral_subsidy_reserve_intent',
+      at: new Date().toISOString(),
+      event_id: eventId,
+      detail: { grantId: sub.grantId, executionId: sub.executionId, creditAtomic: sub.creditAtomic.toString() },
+    })
+    try {
+      rec = await saveRecordGuarded(env, plId, rec)
+    } catch (err) {
+      await giveBack()
+      throw err
+    }
+    // 8e-3. Atomic reservation: caps, voucher single use, occupancy.
+    const reserved = await reserveSubsidyGrant(env, sub, sub.executionId)
+    if (!reserved.ok) {
+      await giveBack()
+      return holdForReferralSubsidy(env, plId, rec, eventId, eventType, rozoPaymentId, alertRozoId, xmrIds, invoiceAtomic, sub, reserved)
+    }
+    subsidyHeld = { grantId: sub.grantId, executionId: sub.executionId }
+    rec.events.push({
+      kind: 'referral_subsidy_reserved',
+      at: new Date().toISOString(),
+      event_id: eventId,
+      detail: {
+        grantId: sub.grantId,
+        executionId: sub.executionId,
+        rewardsOrderId: sub.rewardsOrderId,
+        creditAtomic: sub.creditAtomic.toString(),
+        feeAtomic: sub.feeAtomic.toString(),
+        dueAtomic: sub.dueAtomic.toString(),
+        receivedAtomic: sub.receivedAtomic.toString(),
+        allocatedAtomic: sub.allocatedAtomic.toString(),
+        amountRule: sub.amountRule,
+        dayUtc: reserved.dayUtc,
+        replay: reserved.replay,
+        held: 'kept until the outcome decider rules definitely-not-charged; see record status for the pay outcome',
+      },
+    })
+  }
+  // Round 5 rule: nothing in the settle path releases a subsidy reservation
+  // directly. A failure before the send asks the outcome decider at once:
+  // cancel-or-read fences the never-sent execution id at the signer (the
+  // permanent proof it can never sign) and only then releases. If the signer
+  // cannot be reached the reservation stays held for the sweep
+  // (sweepHeldSubsidyReservations).
+  const decideSubsidyBeforeSend = async () => {
+    if (!subsidyHeld) return
+    const h = subsidyHeld
+    subsidyHeld = null
+    await decideSubsidyOutcome(env, h.grantId).catch(() => undefined)
+  }
+
   // 9. Transition to paying, persist BEFORE calling pay-invoice. If the
   // worker dies after the call, the cron sweep sees `paying` + payingAt and
   // resolves it from Coinbase (never by paying again).
@@ -1638,6 +1778,7 @@ export async function settleCoinbaseEvent(
     // a later event can retry. This is the only release path.
     await releaseCoinbaseExecGate(env, plId, eventId).catch(() => false)
     await releaseReservation()
+    await decideSubsidyBeforeSend()
     throw err
   }
   if (rec.status !== 'paying') {
@@ -1645,6 +1786,7 @@ export async function settleCoinbaseEvent(
     // Nothing was sent yet, so release the gate and stop.
     await releaseCoinbaseExecGate(env, plId, eventId).catch(() => false)
     await releaseReservation()
+    await decideSubsidyBeforeSend()
     return { ok: true, alreadyTerminal: rec.status, plId }
   }
 
@@ -1653,10 +1795,13 @@ export async function settleCoinbaseEvent(
     env, plId, undefined, { line: 'checkout', waitUntil }, funder.expectedFunder,
     typeof binding.order?.id === 'string' ? binding.order.id : rozoPaymentId ?? undefined,
     payKind === FUNDER_ALPHA_KIND ? payKind : undefined,
+    undefined,
+    binding.subsidy ? { voucher: binding.subsidy.voucherTransport, execToken: binding.subsidy.execToken, chain: binding.subsidy.voucherChain } : undefined,
   )
   // The tier-wallet path already defers payout lag to its queue.
   if (!funder.expectedFunder && !await stillPayable(plId, invoiceAtomic)) {
     await releaseReservation()
+    await decideSubsidyBeforeSend()
     rec.status = 'manual_review'
     rec.failureReason = 'Coinbase invoice could not be confirmed unpaid and payable before signing'
     rec = await saveRecordGuarded(env, plId, rec)
@@ -1693,6 +1838,22 @@ export async function settleCoinbaseEvent(
     }
   } catch (err: any) {
     payResult = { ok: false, status: 0, body: { error: err?.message ?? 'fetch threw' } }
+  }
+
+  // 10b. ROZO Referral B3: a request has now been sent for this execution id,
+  // so no answer here can release the subsidy reservation (2xx = signed,
+  // anything else = unknown; src/referral/signer-outcome.ts). Only the
+  // outcome decider, from the signer's cancel-or-read, may release it.
+  subsidyHeld = null
+  if (binding.subsidy) {
+    const cls = classifySignerOutcome(payResult, payInvoiceCaptured)
+    const code = payResult.body?.code ?? null
+    rec.events.push({
+      kind: 'referral_subsidy_signer_outcome',
+      at: new Date().toISOString(),
+      event_id: eventId,
+      detail: { grantId: binding.subsidy.grantId, executionId: binding.subsidy.executionId, class: cls, status: payResult.status, code },
+    })
   }
 
   // 11. Finalize from Coinbase's real outcome, not just the HTTP status.
@@ -1799,6 +1960,19 @@ export async function settleCoinbaseEvent(
   }
   rec = await saveRecordGuarded(env, plId, rec)
 
+  // 11b. ROZO Referral B3: Coinbase captured a voucher order => the execution
+  // signed and the upstream charge is final. Mark the grant signed (caps and
+  // occupancy stay spent) and forward `charged` with the capture fact to the
+  // rewards service. Best effort: a failure leaves it for the sweep.
+  if (binding.subsidy && rec.status === 'paid') {
+    try {
+      await markSubsidySigned(env, binding.subsidy.grantId, binding.subsidy.executionId)
+      await forwardSubsidyOutcome(env, binding.subsidy.grantId)
+    } catch {
+      // the sweep (sweepHeldSubsidyReservations) retries via the decider
+    }
+  }
+
   // 12. Best-effort delivery report to Rozo (the sweep retries). Never throws.
   if (rec.status === 'paid' && !rec.deliveredReported && rec.rozoPaymentId && deliveredReportEnabled(env)) {
     try {
@@ -1839,6 +2013,570 @@ export async function settleCoinbaseEvent(
   }
 }
 
+/**
+ * ROZO Referral B3: the subsidy reservation (8e) was refused. Nothing was
+ * sent and nothing is reserved. Terminal (cap reached, voucher already used):
+ * order_binding_failed + the usual alert, a human decides. Storage error:
+ * not terminal, the same bounded re-drive as an unverified binding.
+ */
+async function holdForReferralSubsidy(
+  env: Env,
+  plId: string,
+  rec: FulfillmentRecord,
+  eventId: string,
+  eventType: string,
+  rozoPaymentId: string | null,
+  alertRozoId: string | null,
+  xmrIds: XmrAlertIds | null | undefined,
+  invoiceAtomic: bigint,
+  sub: SubsidyGrant,
+  reserved: { terminal: boolean; code: string },
+): Promise<Record<string, unknown>> {
+  const reason = `referral subsidy refused: ${reserved.code}`
+  rec.events.push({
+    kind: reserved.terminal ? 'referral_subsidy_refused' : 'referral_subsidy_deferred',
+    at: new Date().toISOString(),
+    event_id: eventId,
+    detail: { reason: reserved.code, grantId: sub.grantId, executionId: sub.executionId },
+  })
+  if (reserved.terminal) {
+    rec.status = 'order_binding_failed'
+    rec.failureReason = `order binding: ${reason}`
+    await sendInvoiceFailureAlert(env, {
+      rozoPaymentId: alertRozoId, xmr: xmrIds,
+      kind: 'order_binding_failed',
+      plId,
+      invoiceAtomic,
+      funderBalanceAtomic: null,
+      failureReason: rec.failureReason,
+    })
+    const saved = await saveRecordGuarded(env, plId, rec)
+    return { ok: true, status: saved.status, plId, reason }
+  }
+  await saveRecordGuarded(env, plId, rec)
+  await env.MPP_STORE.delete(eventKvKey(eventId)).catch(() => undefined)
+  const queued = await enqueueCeloRetry(env, {
+    provider: 'coinbase',
+    ref: plId,
+    rozoPaymentId: rozoPaymentId ?? rec.settlingRozoPaymentId ?? rec.rozoPaymentId ?? null,
+    eventType,
+    reason,
+  })
+  if (!queued) return { ok: false, deferred: 'referral_subsidy_unavailable', reason, plId, retryQueueFailed: true }
+  return { ok: true, deferred: 'referral_subsidy_unavailable', reason, plId, celoQueued: true }
+}
+
+/**
+ * ROZO Referral B3: repair the settle record from the Durable Object for one
+ * grant id (ops / sweep). Reads the grant record held by the Durable Object;
+ * when it is reserved or released but the settle record of its link lacks a
+ * matching `referral_subsidy_reserved` event, appends
+ * `referral_subsidy_reconciled` with the stored state. Never releases, never
+ * pays: deciding "definitely not charged" is the outcome decider's job.
+ */
+export async function reconcileSubsidyReservation(
+  env: Env,
+  grantId: string,
+): Promise<{ ok: boolean; state: 'absent' | 'reserved' | 'released' | 'signed' | 'storage_error'; plId: string | null; repaired: boolean }> {
+  let grant: Awaited<ReturnType<typeof readSubsidyGrant>>
+  try {
+    grant = await readSubsidyGrant(env, grantId)
+  } catch {
+    return { ok: false, state: 'storage_error', plId: null, repaired: false }
+  }
+  if (!grant) return { ok: true, state: 'absent', plId: null, repaired: false }
+  const plId = grant.binding.split('|')[0] || null
+  if (!plId) return { ok: false, state: grant.state, plId: null, repaired: false }
+  const rec = await loadRecord(env, plId)
+  if (!rec) return { ok: false, state: grant.state, plId, repaired: false }
+  const g = grant
+  const has = rec.events.some(
+    (e: any) =>
+      e.detail?.grantId === grantId &&
+      ((e.kind === 'referral_subsidy_reserved' && g.state === 'reserved') ||
+        (e.kind === 'referral_subsidy_reconciled' && e.detail?.state === g.state)),
+  )
+  if (has) return { ok: true, state: grant.state, plId, repaired: false }
+  rec.events.push({
+    kind: 'referral_subsidy_reconciled',
+    at: new Date().toISOString(),
+    detail: {
+      grantId,
+      executionId: grant.executionId,
+      state: grant.state,
+      amountAtomic: grant.amountAtomic,
+      dayUtc: grant.dayUtc,
+      reservedAt: grant.at,
+      releasedReason: grant.releasedReason ?? null,
+    },
+  })
+  await saveRecordGuarded(env, plId, rec)
+  return { ok: true, state: grant.state, plId, repaired: true }
+}
+
+/**
+ * ROZO Referral B3 outcome decider (round 4 rule, doc section 9). For one
+ * grant with a held reservation, asks the signer's cancel-or-read for the
+ * grant's execution id and:
+ *   fenced / refused  => release caps and occupancy (voucher stays consumed),
+ *                        record the reason and the signer's answer;
+ *   signed            => mark the grant signed (caps and occupancy stay); the
+ *                        normal Coinbase confirmation path (sweep) continues;
+ *   signing / error   => keep everything, record that it was checked.
+ * Idempotent: release and mark-signed are idempotent per execution id in the
+ * Durable Object, and an identical decision already on the record is not
+ * appended again. Safe against a concurrent retry of the same order:
+ * cancel-or-read writes a permanent fence for an execution id the signer has
+ * never seen, so a late request with that id can never sign after we release.
+ * Never pays, never calls pay-invoice except the cancel-or-read itself.
+ */
+export async function decideSubsidyOutcome(
+  env: Env,
+  grantId: string,
+  deps: { cancelOrRead?: (executionId: string) => Promise<CancelOrReadResult> } = {},
+): Promise<{ ok: boolean; decision: 'released' | 'signed' | 'kept' | 'absent' | 'already_released' | 'storage_error'; state?: string; plId: string | null; outcomeRecorded?: boolean }> {
+  let grant: Awaited<ReturnType<typeof readSubsidyGrant>>
+  try {
+    grant = await readSubsidyGrant(env, grantId)
+  } catch {
+    return { ok: false, decision: 'storage_error', plId: null }
+  }
+  if (!grant) return { ok: true, decision: 'absent', plId: null }
+  const plId = grant.binding.split('|')[0] || null
+  if (grant.state === 'released' || grant.state === 'signed') {
+    // Terminal here already: record-outcome and (released) the replacement
+    // re-drive may be pending.
+    const recorded = await forwardSubsidyOutcome(env, grantId)
+    if (grant.state === 'released' && !grant.redriveDone) await redriveReplacement(env, grantId).catch(() => undefined)
+    return { ok: true, decision: grant.state === 'released' ? 'already_released' : 'signed', plId, outcomeRecorded: recorded }
+  }
+  const answer = await (deps.cancelOrRead ?? ((id) => callSubsidyCancelOrRead(env, id)))(grant.executionId)
+  const cls = classifyCancelOrRead(answer)
+  const state = answer.ok ? answer.state : `error: ${answer.error}`
+  let decision: 'released' | 'signed' | 'kept' = 'kept'
+  let ok = true
+  if (cls === 'definitely_not_signed') {
+    try {
+      const proof = answer as Extract<CancelOrReadResult, { ok: true }>
+      const r = await releaseSubsidyReservation(env, grantId, grant.executionId, {
+        source: 'signer_cancel_or_read',
+        state: proof.state as 'fenced' | 'refused',
+        answer: proof.record,
+        ...(proof.rawText !== undefined ? { answerText: proof.rawText } : {}),
+        ...(proof.fetchedAt !== undefined ? { fetchedAt: proof.fetchedAt } : {}),
+      })
+      decision = r.ok ? 'released' : 'kept'
+      ok = r.ok
+    } catch {
+      ok = false
+    }
+  } else if (cls === 'signed') {
+    try {
+      await markSubsidySigned(env, grantId, grant.executionId)
+      decision = 'signed'
+    } catch {
+      ok = false
+    }
+  }
+  if (plId) {
+    const rec = await loadRecord(env, plId)
+    if (rec) {
+      const kind = decision === 'kept' ? 'referral_subsidy_checked' : 'referral_subsidy_decided'
+      const last = [...rec.events].reverse().find(
+        (e: any) => (e.kind === 'referral_subsidy_checked' || e.kind === 'referral_subsidy_decided') && e.detail?.grantId === grantId,
+      ) as any
+      if (!(last && last.kind === kind && last.detail?.state === state && last.detail?.decision === decision)) {
+        rec.events.push({
+          kind,
+          at: new Date().toISOString(),
+          detail: {
+            grantId,
+            executionId: grant.executionId,
+            decision,
+            state,
+            signerAnswer: answer.ok ? answer.record : { error: answer.error, status: answer.status },
+          },
+        })
+        await saveRecordGuarded(env, plId, rec)
+      }
+    }
+  }
+  const outcomeRecorded = decision === 'kept' ? false : await forwardSubsidyOutcome(env, grantId)
+  if (decision === 'released') await redriveReplacement(env, grantId).catch(() => undefined)
+  return { ok, decision, state, plId, outcomeRecorded }
+}
+
+/**
+ * Forward a terminal outcome to the rewards service (router-internal-v1 4c),
+ * idempotently: not_charged with the stored signer answer, or charged with
+ * the Coinbase capture fact from the settle record (a signed execution with
+ * no capture fact yet stays pending). Accepted => the Durable Object grant is
+ * marked outcomeRecorded and the sweep stops visiting it. Any refusal or
+ * unknown answer changes nothing: the sweep retries. Never throws.
+ */
+export async function forwardSubsidyOutcome(env: Env, grantId: string): Promise<boolean> {
+  try {
+    const grant = await readSubsidyGrant(env, grantId)
+    if (!grant || grant.state === 'reserved') return false
+    if (grant.outcomeRecorded) return true
+    const plId = grant.binding.split('|')[0] || null
+    let body: Record<string, unknown> | null = null
+    let key = ''
+    let factJson: string | undefined
+    if (grant.state === 'released' && grant.releaseEvidence) {
+      body = {
+        executionId: grant.executionId,
+        outcome: 'not_charged',
+        signerResponse: await signerResponseOf(grant.releaseEvidenceText ?? grant.releaseEvidence),
+        fetchedBy: 'router',
+        fetchedAt: grant.releaseEvidenceFetchedAt ?? grant.releasedAt ?? grant.at,
+      }
+      key = `outcome:${grant.executionId}:not_charged`
+    } else if (grant.state === 'signed') {
+      let fact: any = grant.chargeFact ? JSON.parse(grant.chargeFact) : null
+      if (!fact && plId) {
+        const rec = await loadRecord(env, plId)
+        if (rec && rec.status === 'paid' && rec.coinbaseResult) {
+          // Charge fact in the contract's bound shape (router-internal-v1 4c,
+          // rounds 10 and 11): the type follows the mapping's upstream kind
+          // (pl_ = coinbase_link, paymentSession_ = coinbase_session); amount =
+          // the Coinbase invoice paid (= principal); raw = the upstream object.
+          const cb = rec.coinbaseResult as any
+          const base = {
+            upstreamRef: grant.upstreamRef,
+            amountAtomic: rec.invoiceAmountAtomic ?? '',
+            funder: grant.binding.split('|')[3] ?? '',
+            raw: cb,
+            fetchedBy: 'router',
+            fetchedAt: rec.paidAt ?? new Date().toISOString(),
+          }
+          if (grant.upstreamRef.startsWith('paymentSession_')) {
+            const status = cb?.coinbase?.session?.status ?? cb?.session?.status
+            if (status === 'PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED') fact = { type: 'coinbase_session', status, ...base }
+          } else if (grant.upstreamRef.startsWith('pl_')) {
+            const link = cb?.coinbase?.link ?? cb?.link
+            if (link && Number.isInteger(link.usageCount) && Number.isInteger(link.maxUsage) && link.maxUsage >= 1 && link.usageCount >= link.maxUsage) {
+              fact = { type: 'coinbase_link', usageCount: link.usageCount, maxUsage: link.maxUsage, ...base }
+            }
+          }
+        }
+      }
+      if (!fact) return false
+      factJson = JSON.stringify(fact)
+      body = { executionId: grant.executionId, outcome: 'charged', fact }
+      key = `outcome:${grant.executionId}:charged`
+    }
+    if (!body) return false
+    // Bodies here are rebuilt from stored facts (stable), but the key is
+    // body-derived anyway so a changed fact is never answered with a stored
+    // refusal for an older body.
+    key = await bodyKey('outcome', `${grant.executionId}:${String(body.outcome)}`, body)
+    const r = await new RewardsClient(env).recordOutcome(body, key)
+    await noteRewardsAnswer(env, `outcome:${grant.executionId}`, grant.intentsOrderId, r)
+    if (r.kind !== 'ok') return false
+    await markSubsidyOutcomeRecorded(env, grantId, grant.executionId, factJson)
+    if (plId) {
+      const rec = await loadRecord(env, plId)
+      if (rec && !rec.events.some((e: any) => e.kind === 'referral_subsidy_outcome_recorded' && e.detail?.grantId === grantId)) {
+        rec.events.push({ kind: 'referral_subsidy_outcome_recorded', at: new Date().toISOString(), detail: { grantId, executionId: grant.executionId, outcome: body.outcome } })
+        await saveRecordGuarded(env, plId, rec)
+      }
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Scheduler-ready sweep of held subsidy reservations (round 5). Lists grants
+ * still `reserved` for at least `olderThanMs` (oldest first, at most `limit`)
+ * from the Durable Object and runs decideSubsidyOutcome for each, one after
+ * another. Idempotent (the decider is) and bounded. Never throws. NOT
+ * scheduled: one line in the 2-minute branch of src/index.ts scheduled()
+ * would do it, e.g.
+ *   ctx.waitUntil(sweepHeldSubsidyReservations(env, { olderThanMs: 15 * 60_000, limit: 20 }))
+ */
+export async function sweepHeldSubsidyReservations(
+  env: Env,
+  opts: { olderThanMs: number; limit: number; nowMs?: number; cancelOrRead?: (executionId: string) => Promise<CancelOrReadResult> },
+): Promise<{ ok: boolean; listed: number; released: number; signed: number; kept: number; errors: number; unauthenticated: number }> {
+  const out = { ok: true, listed: 0, released: 0, signed: 0, kept: 0, errors: 0, unauthenticated: 0 }
+  rewards401Counter.seen = 0
+  let held: Array<{ grantId: string }>
+  try {
+    held = await listHeldSubsidyGrants(env, { olderThanMs: opts.olderThanMs, limit: Math.max(0, Math.min(opts.limit, 500)), nowMs: opts.nowMs ?? Date.now() })
+  } catch {
+    return { ...out, ok: false }
+  }
+  out.listed = held.length
+  // Intents creates whose outcome was unknown after a voucher was issued.
+  try {
+    await resolveReferralCreateUnknowns(env, { limit: Math.max(0, Math.min(opts.limit, 500)), nowMs: opts.nowMs })
+  } catch {
+    out.errors++
+  }
+  // vouchers/abandon left pending by a create that failed after issue.
+  try {
+    const { grants } = await listAbandons(env, Math.max(0, Math.min(opts.limit, 500)))
+    for (const g of grants) await abandonReferralGrant(env, g.grantId, g.intentsOrderId).catch(() => undefined)
+  } catch {
+    out.errors++
+  }
+  for (const g of held) {
+    try {
+      const d = await decideSubsidyOutcome(env, g.grantId, { cancelOrRead: opts.cancelOrRead })
+      if (d.decision === 'released') out.released++
+      else if (d.decision === 'signed') out.signed++
+      else if (d.decision === 'kept') out.kept++
+      if (!d.ok) out.errors++
+    } catch {
+      out.errors++
+    }
+  }
+  out.unauthenticated = rewards401Counter.seen
+  if (out.unauthenticated > 0) {
+    // One line per sweep run; never the key, signature or request body.
+    console.warn(JSON.stringify({ event: 'referral_rewards_unauthenticated', count: out.unauthenticated }))
+  }
+  return out
+}
+
+/** A signer response in the contract's form: the verbatim body text and its SHA-256 (router-internal-v1 4c). */
+export async function signerResponseOf(bodyText: string): Promise<{ body: string; sha256: string }> {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bodyText))
+  return { body: bodyText, sha256: [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('') }
+}
+
+/**
+ * Decision 2: the effective voucher of an intents order is the last entry of
+ * the Router's own replacement chain, used only when every link is
+ * proof-backed (each replaced grant released with the signer's terminal
+ * answer stored) and the chain starts at the order's metadata voucher.
+ * No chain: null (use the metadata voucher). Unreadable or a broken link:
+ * 'error' (held, never the metadata voucher of a replaced grant).
+ */
+export async function effectiveReferralVoucher(
+  env: Env,
+  intentsOrderId: string,
+  metadataVoucher: unknown,
+): Promise<{ voucher: unknown; marker: unknown; superseded: unknown[] } | null | 'error'> {
+  let chain: Awaited<ReturnType<typeof readChain>>['chain']
+  try {
+    chain = (await readChain(env, intentsOrderId)).chain
+  } catch {
+    return 'error'
+  }
+  if (!chain.length) return null
+  // Signer chain table (e8f556b): at most 2 superseded entries; links from
+  // V0 (metadata voucher, replacesGrantId ""); no repeats; rule-5 invariants
+  // equal along the chain; every replaced grant proof-backed here.
+  if (chain.length > MAX_SUPERSEDED) return 'error'
+  const v0 = (metadataVoucher as any)?.payload
+  if (!v0 || v0.replacesGrantId !== '') return 'error'
+  let prev = v0.grantId
+  const seen = new Set<string>([prev])
+  for (const e of chain) {
+    if (e.replacesGrantId !== prev || !e.replacedProven) return 'error'
+    if (seen.has(e.grantId)) return 'error'
+    seen.add(e.grantId)
+    if (chainInvariantMismatch(v0, (e.voucher as any)?.payload)) return 'error'
+    prev = e.grantId
+  }
+  const last = chain[chain.length - 1]
+  // Full superseded vouchers: V0 (the metadata voucher), then every chain
+  // entry before the effective one.
+  return { voucher: last.voucher, marker: last.marker, superseded: [metadataVoucher, ...chain.slice(0, -1).map((e) => e.voucher)] }
+}
+
+/**
+ * Decision 2 re-drive for a released grant A (stored signer proof): when the
+ * order is still unpaid upstream, ask the rewards service for a replacement
+ * (vouchers/replace, the stored signer answer forwarded), check it, commit
+ * it with the exact gate holder in ONE proof-checked Durable Object
+ * transaction (the only authority), then run the single clear. Idempotent;
+ * the sweep calls it again after any failure. Never pays.
+ */
+export async function redriveReplacement(
+  env: Env,
+  grantId: string,
+  deps: { crashAfter?: 'commit' | 'gate' | 'record' | 'done'; fetch?: typeof fetch } = {},
+): Promise<{ state: string }> {
+  const grant = await readSubsidyGrant(env, grantId)
+  if (!grant || grant.state !== 'released' || !grant.releaseEvidence) return { state: 'not_released' }
+  const plId = grant.binding.split('|')[0] || ''
+  const order = grant.intentsOrderId
+  const { chain, clear } = await readChain(env, order)
+  if (clear && clear.oldGrantId === grantId && clear.status !== 'done' && clear.status !== 'listed') {
+    return { state: await finishReplacementClear(env, order, deps) }
+  }
+  if (chain.some((e) => e.replacesGrantId === grantId)) {
+    await markRedriveDone(env, grantId).catch(() => undefined)
+    return { state: 'already_replaced' }
+  }
+  const rec = await loadRecord(env, plId)
+  if (rec && (rec.status === 'paid' || rec.status === 'capture_pending' || rec.status === 'test_settled')) {
+    await markRedriveDone(env, grantId).catch(() => undefined)
+    return { state: 'not_needed' }
+  }
+  const cfg = parseSubsidyConfig(env.REFERRAL_SUBSIDY_CONFIG_JSON)
+  if (!cfg || !grant.rewardsOrderId) return { state: 'unconfigured' }
+  if (chain.length >= cfg.maxReplacements) {
+    // Commit refuses and lists; call it so the listing is recorded atomically.
+    const r = await replaceCommit(env, { intentsOrderId: order, oldGrantId: grantId, plId, entry: { grantId: `${grantId}#none`, replacesGrantId: grantId }, gateHolder: null, maxReplacements: cfg.maxReplacements })
+    if (r?.reason === 'MAX_REPLACEMENTS') await markRedriveDone(env, grantId).catch(() => undefined)
+    return { state: r?.reason ?? 'refused' }
+  }
+  const rbody = {
+    rewardsOrderId: grant.rewardsOrderId,
+    mode: 'reissue',
+    oldExecutionSignerResponse: await signerResponseOf(grant.releaseEvidenceText ?? grant.releaseEvidence),
+    fetchedBy: 'router',
+    fetchedAt: grant.releaseEvidenceFetchedAt ?? grant.releasedAt ?? grant.at,
+  }
+  // Body from stored evidence (stable per grant); body-derived key so an
+  // identical retry reuses it.
+  const rr = await new RewardsClient(env, { fetch: deps.fetch }).replace(rbody, await bodyKey('replace', grantId, rbody))
+  await noteRewardsAnswer(env, `replace:${grantId}`, order, rr)
+  if (rr.kind === 'refused') {
+    // Ruling: a stored (non-retryable) refusal lists the order for a human at
+    // once, with its code; everything stays held. Unknown answers are retried
+    // by the sweep with the same key.
+    // Round 13 P1: stop revisiting only once the listing is confirmed.
+    if (!(await listedConfirmed(env, order, `REPLACE_REFUSED:${rr.code}`))) return { state: `replace_refused_unlisted:${rr.code}` }
+    await markRedriveDone(env, grantId).catch(() => undefined)
+    return { state: `replace_refused:${rr.code}` }
+  }
+  if (rr.kind !== 'ok') return { state: `replace_${rr.kind}` }
+  const b = rr.body
+  const v = await verifySubsidyVoucher(b.voucher, {
+    env: cfg.env, nowUnix: BigInt(Math.floor(Date.now() / 1000)), keys: cfg.keys, revokedKids: cfg.revokedKids,
+    revokedGrants: cfg.revokedGrants, usedGrants: [], perOrderCapAtomic: cfg.perOrderCapAtomic,
+  })
+  const funder = grant.binding.split('|')[3] ?? ''
+  // Same checks as the signer's chain table (e8f556b) for the new link, plus
+  // the same invoice: the automatic re-drive is a reissue on the same bill;
+  // replace-invoice is not driven by the Router in v1.
+  let invalid: string | null = null
+  const oldPayload = (() => { try { return grant.voucherJson ? JSON.parse(grant.voucherJson).payload : null } catch { return null } })()
+  if (!v.ok) invalid = `VOUCHER_INVALID:${v.reason}`
+  else if (v.voucher.replacesGrantId !== grantId) invalid = 'LINK_BROKEN'
+  else if (v.voucher.grantId !== b.grantId || v.voucher.grantId === grantId) invalid = 'GRANT_ID'
+  else if (v.voucher.upstreamRef !== grant.upstreamRef) invalid = 'UPSTREAM_REF_CHANGED'
+  else if (v.voucher.intentsOrderId !== order || v.voucher.creditId !== grant.creditId || v.voucher.funder !== funder) invalid = 'BINDING'
+  else if (!oldPayload) invalid = 'OLD_VOUCHER_UNKNOWN'
+  else {
+    const f = chainInvariantMismatch(oldPayload, { ...v.voucher, creditAtomic: v.voucher.creditAtomic.toString(), principalAtomic: v.voucher.principalAtomic.toString(), feeAtomic: v.voucher.feeAtomic.toString(), dueAtomic: v.voucher.dueAtomic.toString() })
+    if (f) invalid = `INVARIANT:${f}`
+  }
+  if (!invalid && v.ok && (b.metadata?.referralSubsidy?.grantId !== v.voucher.grantId || b.metadata?.referralGiftCreditAtomic !== v.voucher.creditAtomic.toString())) invalid = 'MARKER'
+  if (invalid) {
+    // Listed for a human (e.g. a reissue answered with a different invoice).
+    if (!(await listedConfirmed(env, order, `REPLACEMENT_INVALID:${invalid}`))) return { state: `replacement_invalid_unlisted:${invalid}` }
+    await markRedriveDone(env, grantId).catch(() => undefined)
+    return { state: `replacement_invalid:${invalid}` }
+  }
+  if (!v.ok) return { state: 'replacement_invalid' }
+  const gate = await readCoinbaseExecGate(env, plId)
+  const c = await replaceCommit(env, {
+    intentsOrderId: order,
+    oldGrantId: grantId,
+    plId,
+    entry: { grantId: v.voucher.grantId, replacesGrantId: grantId, voucher: b.voucher, marker: b.metadata.referralSubsidy, credit: b.metadata.referralGiftCreditAtomic },
+    gateHolder: gate ? (gate as unknown as Record<string, unknown>) : null,
+    maxReplacements: cfg.maxReplacements,
+  })
+  if (!c?.ok) {
+    if (c?.reason === 'MAX_REPLACEMENTS') await markRedriveDone(env, grantId).catch(() => undefined)
+    return { state: c?.reason ?? 'commit_failed' }
+  }
+  if (deps.crashAfter === 'commit') throw new Error('injected crash after commit')
+  return { state: await finishReplacementClear(env, order, deps) }
+}
+
+/**
+ * THE single clear (one caller: redriveReplacement). Reads the committed
+ * clearPending and advances it step by step, each step idempotent:
+ *   pending      -> exact-holder clear of the link execution gate (only the
+ *                   holder named in the commit; another holder => listed)
+ *   gate_cleared -> reset the settle record, only if it is still
+ *                   pay_invoice_unknown for the replaced execution
+ *   record_reset -> queue the normal settle re-drive, then done.
+ * B is already in the chain before any step runs (the commit wrote both), so
+ * a crash can never leave the gate clear without B.
+ */
+async function finishReplacementClear(
+  env: Env,
+  intentsOrderId: string,
+  deps: { crashAfter?: 'commit' | 'gate' | 'record' | 'done' } = {},
+): Promise<string> {
+  let c = (await readChain(env, intentsOrderId)).clear
+  if (!c) return 'no_clear'
+  const step = async (status: string, reason?: string) => {
+    const r = await clearStep(env, { intentsOrderId, newGrantId: c!.newGrantId, status, ...(reason ? { reason } : {}) })
+    if (r.clear) c = r.clear
+  }
+  if (c.status === 'pending') {
+    const cur = await readCoinbaseExecGate(env, c.plId)
+    if (cur) {
+      const named = c.gateHolder as any
+      const same = named && cur.holder === named.holder && cur.at === named.at
+      const cleared = same ? await releaseExactCoinbaseExecGate(env, c.plId, named) : false
+      if (!cleared) {
+        await step('listed', 'GATE_HOLDER_CHANGED')
+        // Round 13 P1: stop revisiting only if the listing (written in the
+        // same Durable Object transaction as the status) is confirmed.
+        if (String(c.status) !== 'listed') return 'pending'
+        await markRedriveDone(env, c.oldGrantId).catch(() => undefined)
+        return 'listed'
+      }
+    }
+    await step('gate_cleared')
+    if (deps.crashAfter === 'gate') throw new Error('injected crash after gate clear')
+  }
+  if (c.status === 'gate_cleared') {
+    const raw = await env.MPP_STORE.get(c.recordKey)
+    const rec = raw ? (JSON.parse(raw) as FulfillmentRecord) : null
+    if (rec && rec.status === 'pay_invoice_unknown') {
+      const forOld = rec.events.some((e: any) => e.detail?.executionId === c!.oldExecutionId)
+      if (!forOld) {
+        await step('listed', 'RECORD_NOT_FOR_EXECUTION')
+        return 'listed'
+      }
+      rec.status = 'payin_seen'
+      rec.failureReason = null
+      rec.payingAt = null
+      rec.events.push({ kind: 'referral_subsidy_record_reset', at: new Date().toISOString(), detail: { from: 'pay_invoice_unknown', oldGrantId: c.oldGrantId, newGrantId: c.newGrantId } })
+      // Direct write: the guarded save never lowers a terminal status. Only
+      // this authorised step does, for the execution the commit names.
+      await env.MPP_STORE.put(c.recordKey, JSON.stringify(rec))
+    } else if (rec && TERMINAL_STATUSES.has(rec.status)) {
+      await step('listed', `RECORD_${rec.status.toUpperCase()}`)
+      return 'listed'
+    }
+    await step('record_reset')
+    if (deps.crashAfter === 'record') throw new Error('injected crash after record reset')
+  }
+  if (c.status === 'record_reset') {
+    const raw = await env.MPP_STORE.get(c.recordKey)
+    const rec = raw ? (JSON.parse(raw) as FulfillmentRecord) : null
+    const queued = await enqueueCeloRetry(env, {
+      provider: 'coinbase',
+      ref: c.plId,
+      rozoPaymentId: rec?.settlingRozoPaymentId ?? rec?.rozoPaymentId ?? null,
+      eventType: 'payment_payout_completed',
+      reason: `referral replacement ${c.newGrantId} for ${c.oldGrantId}`,
+    }).catch(() => false)
+    // Only a confirmed enqueue ends the clear; otherwise it stays at
+    // record_reset and the sweep retries this step (round 12 P2-1).
+    if (!queued) return 'record_reset'
+    await step('done')
+    await markRedriveDone(env, c.oldGrantId).catch(() => undefined)
+    if (deps.crashAfter === 'done') throw new Error('injected crash after done mark')
+  }
+  return c.status
+}
+
 // ── Order binding ──────────────────────────────────────────────────────────
 
 /**
@@ -1864,7 +2602,9 @@ const BINDING_READ_TIMEOUT_MS = 5000
 
 export type OrderBindingResult =
   // `xmr`: alerting note from the XMR receipt guard (never a decision input).
-  | { ok: true; invoiceAtomic: bigint; orderDestinationAtomic: bigint; order: any; xmr?: XmrGuardNote }
+  // `subsidy`: present only when a ROZO Referral voucher relaxed the amount
+  // check (src/referral/subsidy-gate.ts); absent on every plain order.
+  | { ok: true; invoiceAtomic: bigint; orderDestinationAtomic: bigint; order: any; xmr?: XmrGuardNote; subsidy?: SubsidyGrant }
   // terminal: a definite mismatch, never pay. Not terminal: could not verify
   // right now (read failed, order still catching up); a later event retries.
   | { ok: false; terminal: boolean; reason: string; invoiceAtomic?: bigint | null; xmr?: XmrGuardNote }
@@ -1887,7 +2627,7 @@ export const BINDING_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000]
 
 export async function verifyCoinbaseOrderBinding(
   env: Env,
-  input: { plId: string; rozoPaymentId: string | null; eventType: string; eventAppId: string | null },
+  input: CoinbaseBindingInput,
   opts: { retryDelaysMs?: readonly number[]; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<OrderBindingResult> {
   const delays = opts.retryDelaysMs ?? BINDING_RETRY_DELAYS_MS
@@ -1901,9 +2641,19 @@ export async function verifyCoinbaseOrderBinding(
   return result
 }
 
+export interface CoinbaseBindingInput {
+  plId: string
+  rozoPaymentId: string | null
+  eventType: string
+  eventAppId: string | null
+  // Only the main settle path (settleCoinbaseEvent) opts in. Every other
+  // caller keeps the original check with no voucher read at all.
+  allowReferralSubsidy?: boolean
+}
+
 async function verifyCoinbaseOrderBindingOnce(
   env: Env,
-  input: { plId: string; rozoPaymentId: string | null; eventType: string; eventAppId: string | null },
+  input: CoinbaseBindingInput,
 ): Promise<OrderBindingResult> {
   const { plId, rozoPaymentId, eventType, eventAppId } = input
   if (!rozoPaymentId) return { ok: false, terminal: true, reason: 'webhook carries no Rozo payment id' }
@@ -1947,6 +2697,25 @@ async function verifyCoinbaseOrderBindingOnce(
   if (invoiceAtomic <= 0n) {
     return { ok: false, terminal: true, reason: 'Coinbase invoice amount is not positive', invoiceAtomic }
   }
+  // ROZO Referral B3. Decided FIRST, before any amount comparison: an order
+  // carrying a voucher field in any form is always fully verified and bound
+  // (and reserved later, step 8e), or refused; it never takes the plain path
+  // below, whatever its amounts. An order with no voucher field whose own
+  // pricing shows a discount is refused too. Only an order with no voucher
+  // field and no discount continues unchanged. Tolerance with a voucher is
+  // zero (the XMR cover never stacks: XMR-origin voucher orders are refused).
+  const sub = await referralSubsidyDecision(
+    env,
+    { plId, order, invoiceAtomic, orderDestinationAtomic, allowSubsidy: input.allowReferralSubsidy === true },
+    {
+      xmrOrigin: async () => (await xmrOriginDetail(env, plId, order)).origin,
+      effectiveVoucher: (intentsOrderId, metadataVoucher) => effectiveReferralVoucher(env, intentsOrderId, metadataVoucher),
+    },
+  )
+  if (sub.kind === 'refused') {
+    return { ok: false, terminal: sub.terminal, reason: `referral subsidy refused: ${sub.code}`, invoiceAtomic }
+  }
+  if (sub.kind === 'ok') return { ok: true, invoiceAtomic, orderDestinationAtomic, order, subsidy: sub.grant }
   if (invoiceAtomic > orderDestinationAtomic) {
     return {
       ok: false,

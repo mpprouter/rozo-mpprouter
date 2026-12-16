@@ -1,0 +1,3582 @@
+{
+ "spec": "docs/rewards/router-internal-v1.md",
+ "scenario": {
+  "principalCents": 1000,
+  "feeCents": 30,
+  "creditCents": 200,
+  "paidAtomic": "8300000",
+  "note": "$10.00 bill, $0.30 fee, $2.00 gift credit, user pays $8.30"
+ },
+ "placeholders": {
+  "{orderId}": "rewards order of the scenario",
+  "{billRef}": "its quoted upstream bill",
+  "{intentsOrderId}": "a fresh intents order id",
+  "{funder}": "the selected funder (lower case)",
+  "{grantId}": "grantId from the latest 200 answer that carried one",
+  "{previousGrantId}": "the grantId before the latest replacement",
+  "{executionId}": "{grantId}:1",
+  "{txHashN}": "a fresh transaction hash per arrival index N",
+  "{now}": "server time, ISO 8601",
+  "{future}": "server time plus one hour",
+  "{past}": "a time before the grant was issued"
+ },
+ "step_fields": {
+  "request": "method, path, body (JSON); the signed headers of section 2 are added by the caller; a signer response given as {\"bodyOf\": <object>} is sent as {\"body\": <compact JSON text of the object>, \"sha256\": <hex of that text>} unless sha256 is given",
+  "key": "idempotency key (a fresh one when absent)",
+  "arrive": "test-plane shortcut: record a chain receipt of this amount for the order (no HTTP call)",
+  "expect": "status, code, reason, has (paths present), equals (path -> value), sameAsStep (identical status and body)",
+  "newOrderSameBill": "test-plane shortcut: the same user confirms a new quote on the same invoice; {orderId} becomes the new order",
+  "userCancel": "test-plane shortcut: the user cancels the current order (no signer evidence)"
+ },
+ "cases": [
+  {
+   "name": "issue: happy path",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200,
+      "ok": true,
+      "has": [
+       "grantId",
+       "voucher.payload",
+       "voucher.signatureHex",
+       "metadata.referralSubsidy",
+       "metadata.referralGiftCreditAtomic"
+      ],
+      "equals": {
+       "metadata.referralGiftCreditAtomic": "2000000",
+       "voucher.payload.dueAtomic": "8300000",
+       "voucher.payload.principalAtomic": "10000000",
+       "voucher.payload.feeAtomic": "300000"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "issue: same key same body returns the same answer",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "key": "k1",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "key": "k1",
+     "expect": {
+      "status": 200,
+      "sameAsStep": 0
+     }
+    }
+   ]
+  },
+  {
+   "name": "issue: same key different body refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "key": "k1",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "io_other",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "key": "k1",
+     "expect": {
+      "status": 409,
+      "code": "IDEMPOTENCY_CONFLICT"
+     }
+    }
+   ]
+  },
+  {
+   "name": "issue: second live voucher for the order refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "issue: bill differs from the quoted bill",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "bill_not_quoted",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "issue: unknown member refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+       "extra": "x"
+      }
+     },
+     "expect": {
+      "status": 400,
+      "code": "BAD_REQUEST"
+     }
+    }
+   ]
+  },
+  {
+   "name": "issue: unknown order",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "or_missing",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 404,
+      "code": "NOT_FOUND"
+     }
+    }
+   ]
+  },
+  {
+   "name": "issue: voucher issuing switched off",
+   "config": {
+    "newGrantsEnabled": false
+   },
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 503,
+      "code": "SERVICE_UNAVAILABLE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: paid $8.30, token for :1",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "executionId": "{grantId}:1",
+       "order.status": "paid",
+       "order.allocatedAtomic": "8300000"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: underpaid $8.29 refused with the cash numbers; topping up settles",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8290000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "equals": {
+       "order.remainingAtomic": "10000",
+       "order.status": "awaiting_payment"
+      }
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8290000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        },
+        {
+         "chain": "base",
+         "txHash": "{txHash1}",
+         "logIndex": 1,
+         "amountAtomic": "10000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: unknown grant",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "gr_missing",
+       "arrivals": []
+      }
+     },
+     "expect": {
+      "status": 404,
+      "code": "NOT_FOUND"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: unknown keeps everything held",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "unknown"
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "state": "unknown"
+      }
+     }
+    },
+    {
+     "request": {
+      "method": "GET",
+      "path": "/internal/router/v1/grants/{grantId}"
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "grant.state": "issued",
+       "execution.state": "unknown",
+       "order.settlement": "settling"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: signer says signing refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "not_charged",
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{executionId}",
+         "state": "signing",
+         "fencedNow": false,
+         "signed": false
+        }
+       }
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "NOT_TERMINAL"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: answer for another execution refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "not_charged",
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "gr_other:1",
+         "state": "refused",
+         "fencedNow": false,
+         "signed": false
+        }
+       }
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "NOT_TERMINAL"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: charged without a fact refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged"
+      }
+     },
+     "expect": {
+      "status": 400,
+      "code": "BAD_REQUEST"
+     }
+    }
+   ]
+  },
+  {
+   "name": "happy path: issue, begin, charged",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_session",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED",
+        "raw": {
+         "id": "{billRef}",
+         "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "state": "charged"
+      }
+     }
+    },
+    {
+     "request": {
+      "method": "GET",
+      "path": "/internal/router/v1/grants/{grantId}"
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "grant.state": "consumed",
+       "execution.state": "charged",
+       "order.settlement": "charged"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "refused outcome, then re-issue, then settle",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "not_charged",
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{executionId}",
+         "state": "refused",
+         "fencedNow": false,
+         "signed": false
+        }
+       }
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "state": "not_charged"
+      }
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "reissue",
+       "fetchedBy": "router"
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "voucher.payload.replacesGrantId": "{previousGrantId}"
+      }
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": []
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: settles right after issue (renamed in round 10; it never was a replace case)",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: old grant never executed, signer fenced its :1",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "fetchedBy": "router",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30,
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "voucher.payload.replacesGrantId": "{previousGrantId}",
+       "voucher.payload.upstreamRef": "{billRef}_2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "grants: unknown grant",
+   "steps": [
+    {
+     "request": {
+      "method": "GET",
+      "path": "/internal/router/v1/grants/gr_missing"
+     },
+     "expect": {
+      "status": 404,
+      "code": "NOT_FOUND"
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: the same transfer reported as Base, base and 8453 is counted once",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "Base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "4150000",
+         "funder": "{funder}"
+        },
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "4150000",
+         "funder": "{funder}"
+        },
+        {
+         "chain": "8453",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "4150000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "equals": {
+       "order.receivedAtomic": "4150000"
+      }
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "eip155:8453",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "4150000",
+         "funder": "{funder}"
+        },
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash1}",
+         "logIndex": 1,
+         "amountAtomic": "4150000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "order.receivedAtomic": "8300000"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: arrival on another chain refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "ethereum",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 400,
+      "code": "BAD_REQUEST"
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: arrival in another token refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: arrival to another recipient refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "0x0000000000000000000000000000000000000001"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "begin: non-integer amount refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8.30",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 400,
+      "code": "BAD_REQUEST"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: signer body hash mismatch refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "not_charged",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{executionId}",
+         "state": "refused",
+         "fencedNow": false,
+         "signed": false
+        },
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 400,
+      "code": "BAD_REQUEST"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: stated fetch time in the future refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "not_charged",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{executionId}",
+         "state": "refused",
+         "fencedNow": false,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{future}"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "NOT_TERMINAL"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: stated fetch time before the grant was issued refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "not_charged",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{executionId}",
+         "state": "refused",
+         "fencedNow": false,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{past}"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "NOT_TERMINAL"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: charged with the wrong amount refused, nothing consumed",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_session",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "9999999",
+        "funder": "{funder}",
+        "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED",
+        "raw": {
+         "id": "{billRef}",
+         "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    },
+    {
+     "request": {
+      "method": "GET",
+      "path": "/internal/router/v1/grants/{grantId}"
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "grant.state": "issued",
+       "execution.state": "settling"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: charged for another invoice refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_session",
+        "upstreamRef": "paymentSession_other",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED",
+        "raw": {
+         "id": "{billRef}",
+         "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: charged with a status outside the closed list refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_session",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "status": "PAYMENT_SESSION_STATUS_AUTHORIZED",
+        "raw": {
+         "id": "{billRef}",
+         "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: charged with null raw evidence refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_session",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED",
+        "raw": null,
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 400,
+      "code": "BAD_REQUEST"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: an on-chain fact for a Coinbase session refused (the capture type comes from the mapping)",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "onchain",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "txHash": "{txHash9}",
+        "raw": {
+         "transactionHash": "{txHash9}"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    },
+    {
+     "request": {
+      "method": "GET",
+      "path": "/internal/router/v1/grants/{grantId}"
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "grant.state": "issued",
+       "execution.state": "settling"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: a Coinbase session fact for a payment-link mapping refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_link",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_session",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED",
+        "raw": {
+         "id": "{billRef}",
+         "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: a payment link captured (usageCount >= maxUsage)",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_link",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_link",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "usageCount": 1,
+        "maxUsage": 1,
+        "raw": {
+         "id": "{billRef}",
+         "usageCount": 1,
+         "maxUsage": 1
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "state": "charged"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: a Bitrefill invoice settled by its on-chain transfer",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "bitrefill_invoice",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "onchain",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "txHash": "{txHash9}",
+        "raw": {
+         "transactionHash": "{txHash9}"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "state": "charged"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "outcome: a Coinbase session fact for a Bitrefill mapping refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "bitrefill_invoice",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_session",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED",
+        "raw": {
+         "id": "{billRef}",
+         "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: signer fenced :1, no cash arrived: grant revoked, gift credit available again, order cancelled",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "grant.state": "revoked",
+       "order.status": "cancelled"
+      }
+     }
+    },
+    {
+     "request": {
+      "method": "GET",
+      "path": "/internal/router/v1/grants/{grantId}"
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "grant.state": "revoked",
+       "execution.state": "fenced"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: same key same body returns the same answer",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "refused",
+         "fencedNow": false,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "key": "ab1",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "refused",
+         "fencedNow": false,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "key": "ab1",
+     "expect": {
+      "status": 200,
+      "sameAsStep": 1
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: signer says signing: nothing changes",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "signing",
+         "fencedNow": false,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "NOT_TERMINAL"
+     }
+    },
+    {
+     "request": {
+      "method": "GET",
+      "path": "/internal/router/v1/grants/{grantId}"
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "grant.state": "issued",
+       "order.status": "awaiting_payment"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: signer says signed: nothing changes",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "signed",
+         "fencedNow": false,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "NOT_TERMINAL"
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: answer for another execution refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "gr_other:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "NOT_TERMINAL"
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: signer body hash mismatch refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        },
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 400,
+      "code": "BAD_REQUEST"
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: refused once cash has arrived (use replace)",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "4000000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: refused once settlement began",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash0}",
+         "logIndex": 0,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "abandon: unknown grant",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "gr_missing",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "gr_missing:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 404,
+      "code": "NOT_FOUND"
+     }
+    }
+   ]
+  },
+  {
+   "name": "invoice reuse: after abandon, a new order on the same invoice gets a new grant, settles and is charged",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/abandon",
+      "body": {
+       "grantId": "{grantId}",
+       "signerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "newOrderSameBill": true,
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}_2",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "voucher.payload.replacesGrantId": "",
+       "voucher.payload.upstreamRef": "{billRef}",
+       "voucher.payload.rewardsOrderId": "{orderId}"
+      }
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/settlements/begin",
+      "body": {
+       "grantId": "{grantId}",
+       "arrivals": [
+        {
+         "chain": "base",
+         "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+         "txHash": "{txHash1}",
+         "logIndex": 1,
+         "amountAtomic": "8300000",
+         "funder": "{funder}"
+        }
+       ]
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/outcomes",
+      "body": {
+       "executionId": "{executionId}",
+       "outcome": "charged",
+       "fact": {
+        "type": "coinbase_session",
+        "upstreamRef": "{billRef}",
+        "amountAtomic": "10000000",
+        "funder": "{funder}",
+        "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED",
+        "raw": {
+         "id": "{billRef}",
+         "status": "PAYMENT_SESSION_STATUS_CAPTURE_SUCCEEDED"
+        },
+        "fetchedBy": "router",
+        "fetchedAt": "{now}"
+       }
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "state": "charged"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "invoice reuse: an order cancelled without abandon evidence keeps its mapping active; a new order on that invoice is refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "userCancel": true,
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "newOrderSameBill": true,
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}_2",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE"
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: new invoice of the same $10.00 accepted; only grantId, replacesGrantId, upstreamRef and times differ",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30
+      }
+     },
+     "expect": {
+      "status": 200,
+      "equals": {
+       "voucher.payload.replacesGrantId": "{previousGrantId}",
+       "voucher.payload.upstreamRef": "{billRef}_2",
+       "voucher.payload.principalAtomic": "10000000",
+       "voucher.payload.dueAtomic": "8300000",
+       "voucher.payload.intentsOrderId": "{intentsOrderId}"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: new invoice of $9.00 refused (principal must not change)",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 900,
+       "feeCents": 27
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "reason": "REPLACE_PRINCIPAL_CHANGED"
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: same principal, different fee refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 31
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "reason": "REPLACE_FEE_CHANGED"
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: different invoice kind refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_link",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "reason": "REPLACE_KIND_CHANGED"
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: different intents order refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}_2",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "reason": "REPLACE_INTENTS_ORDER_CHANGED"
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: different merchant, pay chain or pay token refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "1",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "reason": "REPLACE_PAYMENT_CHANGED"
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: different funder refused",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "0x0000000000000000000000000000000000000001",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "reason": "FUNDER_MUST_MATCH"
+     }
+    }
+   ]
+  },
+  {
+   "name": "replace_invoice: a third replacement refused (at most 2 per order, signer rule 1)",
+   "steps": [
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/issue",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "upstreamKind": "coinbase_session",
+       "upstreamRef": "{billRef}",
+       "intentsOrderId": "{intentsOrderId}",
+       "funder": "{funder}",
+       "merchant": "merchant_openrouter",
+       "payChainId": "8453",
+       "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "arrive": "8300000",
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_2",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_3",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30
+      }
+     },
+     "expect": {
+      "status": 200
+     }
+    },
+    {
+     "request": {
+      "method": "POST",
+      "path": "/internal/router/v1/vouchers/replace",
+      "body": {
+       "rewardsOrderId": "{orderId}",
+       "mode": "replace_invoice",
+       "oldExecutionSignerResponse": {
+        "bodyOf": {
+         "executionId": "{grantId}:1",
+         "state": "fenced",
+         "fencedNow": true,
+         "signed": false
+        }
+       },
+       "fetchedBy": "router",
+       "fetchedAt": "{now}",
+       "mapping": {
+        "upstreamKind": "coinbase_session",
+        "upstreamRef": "{billRef}_4",
+        "intentsOrderId": "{intentsOrderId}",
+        "funder": "{funder}",
+        "merchant": "merchant_openrouter",
+        "payChainId": "8453",
+        "payToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+       },
+       "principalCents": 1000,
+       "feeCents": 30
+      }
+     },
+     "expect": {
+      "status": 409,
+      "code": "INVALID_STATE",
+      "reason": "REPLACE_CHAIN_TOO_LONG"
+     }
+    }
+   ]
+  }
+ ],
+ "auth_cases": [
+  {
+   "name": "auth: missing headers",
+   "auth": "none",
+   "expect": {
+    "status": 401,
+    "code": "UNAUTHENTICATED",
+    "reason": "MISSING_HEADER"
+   }
+  },
+  {
+   "name": "auth: unknown kid",
+   "auth": "unknown_kid",
+   "expect": {
+    "status": 401,
+    "code": "UNAUTHENTICATED",
+    "reason": "UNKNOWN_KID"
+   }
+  },
+  {
+   "name": "auth: bad signature",
+   "auth": "bad_signature",
+   "expect": {
+    "status": 401,
+    "code": "UNAUTHENTICATED",
+    "reason": "BAD_SIGNATURE"
+   }
+  },
+  {
+   "name": "auth: stale timestamp (301 s)",
+   "auth": "stale",
+   "expect": {
+    "status": 401,
+    "code": "UNAUTHENTICATED",
+    "reason": "STALE_TIMESTAMP"
+   }
+  },
+  {
+   "name": "auth: replayed nonce",
+   "auth": "replay",
+   "expect": {
+    "status": 401,
+    "code": "UNAUTHENTICATED",
+    "reason": "REPLAYED_NONCE"
+   }
+  },
+  {
+   "name": "auth: body tampered after signing",
+   "auth": "tampered",
+   "expect": {
+    "status": 401,
+    "code": "UNAUTHENTICATED",
+    "reason": "BAD_SIGNATURE"
+   }
+  },
+  {
+   "name": "auth: no keys configured",
+   "auth": "no_keys",
+   "expect": {
+    "status": 401,
+    "code": "UNAUTHENTICATED",
+    "reason": "NO_KEYS"
+   }
+  },
+  {
+   "name": "switch off: 404 for every path",
+   "auth": "flag_off",
+   "expect": {
+    "status": 404
+   }
+  }
+ ]
+}

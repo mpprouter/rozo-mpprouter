@@ -216,6 +216,17 @@ ROUTER_CONFIG_JSON = '''
   "PLAYGROUND_CHANNEL_WASM_HASH": "d6717aa80e0a1e6f5e6e6b5a8a4c00219ecbd1d3c5be61a44134324dd56e7df2"
 }'''
 
+# ROZO Referral B3 gift-credit orders (src/referral/). REFERRAL_SUBSIDY_PAY_ENABLED
+# is the kill switch of the voucher relaxation in the Coinbase order binding
+# gate: absent (today) or anything but exactly "true" = off. When enabling,
+# add it to ROUTER_CONFIG_JSON (low-risk flag, no slot; update the MOVED list
+# in tests/router-config-json.test.ts at the same time). Its keys, revocation lists and
+# money caps go in ONE separate text binding REFERRAL_SUBSIDY_CONFIG_JSON
+# (format in src/referral/subsidy-config.ts), deliberately NOT added here yet:
+# absent = every voucher refused, and adding it costs one of the 128 text
+# binding slots, so it ships with the enable decision, not with this code.
+# Caps default to refusal; never put them in ROUTER_CONFIG_JSON.
+
 # Agent Checkout request creation fails closed when this ordinary runtime limit is absent.
 # Per owner (or bound agent), fixed one-hour window. No payment or balance limit changes.
 AC_CREATE_LIMIT_PER_HOUR = "60"

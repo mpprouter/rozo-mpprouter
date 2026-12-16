@@ -1,4 +1,5 @@
 import type { Env } from '../index'
+import { orderCarriesReferralMarker } from '../referral/subsidy-gate'
 import { watchSignedCollector } from './coinbase-collector-watch'
 import {
   ALL_NATIVE_SOURCES,
@@ -99,6 +100,9 @@ export async function celoManualStripePayRefusal(env: Env, payUrl: string): Prom
   return celoRefusalForOrders(env, ids, () => listOrderRows(env, { provider: 'stripe_crypto', invoiceKey: invoiceKey as string }))
 }
 
+/** Refusal text for a manual pay of an invoice whose order carries a referral marker. */
+export const REFERRAL_MARKER_REFUSAL = 'referral order: a Rozo order for this invoice carries a referral gift-credit marker'
+
 async function celoRefusalForOrders(
   env: Env,
   ids: string[],
@@ -115,6 +119,9 @@ async function celoRefusalForOrders(
   const rows = await scan()
   if (rows === null) return 'source chain unknown: Rozo orders for this invoice unreadable'
   orders.push(...rows)
+  // ROZO Referral B3: an order carrying a referral marker is paid only through
+  // the Coinbase voucher path, never by a manual pay (which sends no voucher).
+  if (orders.some((o) => orderCarriesReferralMarker(o))) return REFERRAL_MARKER_REFUSAL
   // Every Celo order must pass the gate unless Rozo says it definitely ended
   // with no money kept and it carries no payin tx. Unpaid / started / unknown
   // statuses are NOT exempt (a payin may be on its way or not yet credited).
@@ -157,6 +164,7 @@ export type PayInvoiceErrorCode =
   | 'UPSTREAM_ERROR'
   | 'LINK_CLAIMED'
   | 'CELO_NOT_VERIFIED'
+  | 'SUBSIDY_REQUIRED'
   // Tiered funders (FUNDER_TIERS_ENABLED only).
   | 'FUNDER_TIER_REFUSED'
   | 'FUNDER_TIER_MISMATCH'
@@ -665,6 +673,14 @@ export async function handleAdminPayInvoice(request: Request, env: Env): Promise
     const celoRefusal = coinbaseId
       ? await celoManualPayRefusal(env, coinbaseId)
       : await celoManualStripePayRefusal(env, stripeUrl as string)
+    if (celoRefusal === REFERRAL_MARKER_REFUSAL) {
+      return errorResponse(409, {
+        code: 'SUBSIDY_REQUIRED',
+        message: `${celoRefusal}. Nothing was paid; it is settled only through the voucher path.`,
+        normalized_input: normalized,
+        link_id_detected,
+      })
+    }
     if (celoRefusal) {
       return errorResponse(409, {
         code: 'CELO_NOT_VERIFIED',
