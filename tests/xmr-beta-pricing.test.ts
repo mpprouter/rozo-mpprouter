@@ -1,6 +1,6 @@
 /**
  * XMR Beta pure rules (src/routes/xmr-beta-pricing.ts): limits, cent-ceil
- * rounding, the 3% surcharge counted once, XMR rounding, eligibility margin,
+ * rounding, the 4% surcharge counted once, XMR rounding, eligibility margin,
  * routing tie-breaks and Monero mainnet address validation.
  */
 
@@ -62,11 +62,11 @@ describe('limits', () => {
     expect(xmrLimits({ XMR_BETA_MAX_GROSS_USD: '0', XMR_BETA_DAILY_CAP_USD: '0' })).toEqual({ minCreditsCents: 3_000n, maxGrossCents: 120_000n, dailyCapCents: 300_000n })
   })
 
-  it('gross boundary: $1,165.04 credits is $1,200.00 gross, $1,165.05 is $1,200.01', () => {
-    expect(centsToUsd(grossCentsFor(116_504n))).toBe('1200.00')
-    expect(grossCentsFor(116_504n) <= XMR_BETA_MAX_GROSS_CENTS).toBe(true)
-    expect(centsToUsd(grossCentsFor(116_505n))).toBe('1200.01')
-    expect(grossCentsFor(116_505n) > XMR_BETA_MAX_GROSS_CENTS).toBe(true)
+  it('gross boundary: $1,153.84 credits is $1,200.00 gross, $1,153.85 is $1,200.01', () => {
+    expect(centsToUsd(grossCentsFor(115_384n))).toBe('1200.00')
+    expect(grossCentsFor(115_384n) <= XMR_BETA_MAX_GROSS_CENTS).toBe(true)
+    expect(centsToUsd(grossCentsFor(115_385n))).toBe('1200.01')
+    expect(grossCentsFor(115_385n) > XMR_BETA_MAX_GROSS_CENTS).toBe(true)
   })
 })
 
@@ -86,13 +86,13 @@ describe('amounts and rounding', () => {
     expect(invoiceAmountToCents('50.101')).toBeNull()
   })
 
-  it('gross is cent-ceil of credits x 1.03 (the 3% counted once)', () => {
-    expect(grossCentsFor(5_000n)).toBe(5_150n)
-    expect(grossCentsFor(3_000n)).toBe(3_090n)
-    // 33.33 x 1.03 = 34.3299 -> 34.33 (rounded UP to the cent)
-    expect(grossCentsFor(3_333n)).toBe(3_433n)
-    // 10.01 x 1.03 = 10.3103 -> 10.32
-    expect(grossCentsFor(1_001n)).toBe(1_032n)
+  it('gross is cent-ceil of credits x 1.04 (the 4% counted once)', () => {
+    expect(grossCentsFor(10_000n)).toBe(10_400n)
+    expect(grossCentsFor(3_000n)).toBe(3_120n)
+    // 33.33 x 1.04 = 34.6632 -> 34.67 (rounded UP to the cent)
+    expect(grossCentsFor(3_333n)).toBe(3_467n)
+    // 10.01 x 1.04 = 10.4104 -> 10.42
+    expect(grossCentsFor(1_001n)).toBe(1_042n)
   })
 
   it('xmr amount is gross / price rounded UP to 8 decimals', () => {
