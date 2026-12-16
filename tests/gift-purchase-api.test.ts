@@ -2113,6 +2113,32 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
     }
   })
 
+  it('a paid order that goes to review tells a person once; an order nobody could pay does not', async () => {
+    const tell = vi.spyOn(PurchaseLedger.prototype as any, 'tell').mockResolvedValue(undefined)
+    const run = async (received: string) => {
+      const f = await open(ON), q = await ask(f, { chainId: '56', tokenSymbol: 'USDT' })
+      const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() }), row = f.rowOf(o.json.order_id)
+      payin(row, { received: received === 'all' ? row.source.amount : received }); payoutCompleted(row)
+      await f.webhook(row)
+      return { f, id: o.json.order_id as string }
+    }
+    const short = await run('5')
+    for (let i = 0; i < 3; i++) { step(); await short.f.ledger.alarm() }
+    expect(tell).toHaveBeenCalledTimes(1)
+    expect(tell.mock.calls[0]![0]).toMatch(new RegExp(`^Gift card order ${short.id} needs review: UNDERPAID\\.\\n.*USDT on chain 56, received 5 of `))
+    tell.mockClear()
+    // Bill paid, card never delivered.
+    const late = await run('all')
+    expect(late.f.calls.pay).toBe(1)
+    await late.f.ledger.alarm()
+    expect(tell).not.toHaveBeenCalled()
+    step(61 * 60_000)
+    await late.f.ledger.alarm(); step(); await late.f.ledger.alarm()
+    expect(tell).toHaveBeenCalledTimes(1)
+    expect(tell.mock.calls[0]![0]).toContain('needs review: DELIVERY_TIMEOUT')
+    tell.mockRestore()
+  })
+
   it('a small shortfall delivers the card only up to GIFT_SHORTFALL_BPS, and not at all by default', async () => {
     const run = async (bps: string | undefined, received: string) => {
       const f = await open({ ...ON, GIFT_SHORTFALL_BPS: bps })

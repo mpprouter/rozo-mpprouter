@@ -1276,8 +1276,7 @@ export class PurchaseLedger {
       if (short !== null) {
         // Too little to be credited. Asking for the full amount again would be
         // wrong, and the bill will not wait: a person decides.
-        if (await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'UNDERPAID', funding_verified: false, paid_amount: short }))
-          await this.tell(`Gift card order ${o.order_id}: the buyer sent ${short} ${o.source.tokenSymbol} of ${o.payment.amount} (${o.intents_order_id}). Nothing was paid out and no card was bought. Finish or refund by hand.`)
+        await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'UNDERPAID', funding_verified: false, paid_amount: short })
         return
       }
       if (z && o.payin_seen) await this.update(o.order_id, ['awaiting_payment'], { payin_seen: undefined })
@@ -1425,12 +1424,19 @@ export class PurchaseLedger {
   }
 
   private async update(oid: string, from: string[], patch: Partial<FunderOrder>, extra?: (o: FunderOrder) => boolean) {
-    return this.store.transaction(async tx => {
+    const before = await this.store.transaction(async tx => {
       const cur = await tx.get<FunderOrder>('o:' + oid)
-      if (!cur || cur.settlement !== 'funder' || !from.includes(cur.state) || (extra && !extra(cur))) return false
+      if (!cur || cur.settlement !== 'funder' || !from.includes(cur.state) || (extra && !extra(cur))) return null
       await tx.put('o:' + oid, { ...cur, ...patch, changed: now() })
-      return true
+      return cur
     })
+    // A buyer may have paid and has no card: a person is told once, whatever
+    // the coin or the reason. An order that never showed an address is not one.
+    if (before && patch.state === 'manual_review' && ['awaiting_payment', 'expired', 'payment_received', 'supplier_paid'].includes(before.state)) {
+      const got = patch.paid_amount ?? before.paid_amount
+      await this.tell(`Gift card order ${oid} needs review: ${patch.case_reason ?? 'UNKNOWN'}.\nThe buyer paid with ${before.source.tokenSymbol} on chain ${before.source.chainId}${got ? `, received ${got}${before.payment ? ' of ' + before.payment.amount : ''}` : ''}, and has no card yet. Bill order: ${before.intents_order_id}. Finish or refund by hand.`)
+    }
+    return !!before
   }
 
   // ── Status ─────────────────────────────────────────────────────────────────
