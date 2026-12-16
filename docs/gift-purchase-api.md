@@ -191,7 +191,7 @@ order time; orders already created settle and claim as before.
 A quote for a native coin (ETH, BNB, SOL, POL, XLM) may carry
 `source_estimate: { amount, currency }`: what an order would ask for now, from a
 dry run of the same pricing. Display only. It is left out when the dry run
-fails or takes over 3 seconds; the order's `next_action.payment.amount` is the
+fails or takes over 6 seconds (a cold start takes about 4); the order's `next_action.payment.amount` is the
 amount to send.
 
 ## Native XLM (Beta)
