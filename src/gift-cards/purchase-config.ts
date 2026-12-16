@@ -11,8 +11,12 @@
  *    (GIFT_BITREFILL_PRODUCTS_JSON); a product only there is browse_only.
  *  - GIFT_CATALOG_PUBLIC        exactly "true": the catalog is anonymous and
  *    returns only the public fields. Otherwise it needs a buyer credential.
+ *  - GIFT_XLM_ENABLED           exactly "true": native Stellar XLM may pay a gift
+ *    card, only for a quote asked with ?beta=xlm and only while XLM@1500 is
+ *    listed in NATIVE_SOURCES_BETA.
  */
 import type { GiftEnv } from './auth'
+import { XLM_KEY, betaParamSymbols, parseBetaNativeSources } from '../routes/native-sources'
 import { approvedCatalogProducts, type ApprovedProduct } from './bitrefill-catalog'
 import { pilotConfig } from './pilot'
 import { RETIRED_FUNDER_ADDRESS_20261124, resolveFunder } from '../funder-address'
@@ -29,6 +33,14 @@ export function purchaseApiEnabled(env: GiftEnv): boolean {
 }
 export function catalogPublic(env: GiftEnv): boolean {
   return env.GIFT_CATALOG_PUBLIC === 'true'
+}
+/** Native XLM is open for gift cards on this deployment (its own switch and the router's XLM Beta switch). */
+export function giftXlmOpen(env: GiftEnv): boolean {
+  return env.GIFT_XLM_ENABLED === 'true' && parseBetaNativeSources((env as { NATIVE_SOURCES_BETA?: string }).NATIVE_SOURCES_BETA).has(XLM_KEY)
+}
+/** ... and this request opted in with ?beta=xlm. */
+export function giftXlmRequested(env: GiftEnv, url: URL): boolean {
+  return giftXlmOpen(env) && betaParamSymbols(url).has('xlm')
 }
 /** Approved catalog products (browse), any brand. Empty on invalid config. */
 export function catalogProducts(env: GiftEnv): ApprovedProduct[] {

@@ -49,6 +49,7 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_OPEN_CATALOG_ENABLED` | Exactly `"true"`: the open gift card catalog (below) is on. Anything else: only pinned products, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 | `GIFT_OPEN_CATALOG_DENYLIST` | Comma-separated product ids never listed or sold from the open catalog. Empty by default. Pinned products are not affected. |
 | `GIFT_CUSTOM_AMOUNT_ENABLED` | Exactly `"true"`: custom face amounts on supplier ranges (below). Anything else: fixed packages only, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
+| `GIFT_XLM_ENABLED` | Exactly `"true"`: native Stellar XLM may pay a gift card (below). Anything else: XLM is refused and never listed. On in `wrangler.toml` since 2026-12-16 (founder). |
 
 Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `brand: "STEAM"` with US/USD; Steam is NOT in the production list),
@@ -184,6 +185,34 @@ whatever the supplier supports, we support." Switch:
 Rollback: set `GIFT_CUSTOM_AMOUNT_ENABLED` to `"false"` in
 `ROUTER_CONFIG_JSON` and deploy. Unordered custom quotes are then refused at
 order time; orders already created settle and claim as before.
+
+## Native XLM (Beta)
+
+Same money path, order ledger and review rules as ETH and SOL. Offered only when
+all three hold: `GIFT_XLM_ENABLED` is `"true"`, `XLM@1500` is listed in
+`NATIVE_SOURCES_BETA`, and the catalog detail or quote request carries
+`?beta=xlm`. The quote freezes the source; `POST /v1/orders` takes no parameter
+but rechecks the switch (409 `REQUOTE_REQUIRED`, `source_unavailable`). The
+public Bitrefill create never accepts XLM.
+
+- Limits: the lower of the gift caps and the XLM per-order cap (500 USD). The
+  order is filed under the same app as OpenRouter XLM orders, so the upstream
+  daily XLM limit is shared. A stated refusal closes the order without payment
+  instructions only after its slot reads back empty; otherwise the outcome is
+  unknown and the order is recovered read-only.
+- Memo: payment instructions need a Stellar address, an amount with at most 7
+  decimals, the order's own memo (MEMO_TEXT, at most 28 bytes) and the end of
+  the price lock. Anything missing goes to review and shows nothing payable.
+- Time: the XLM price lock is normally 60 minutes; a Bitrefill bill also lives
+  60 minutes but starts earlier. `pay_by` is the earliest of the bill's expiry
+  minus the 10 minute settlement margin, the order's expiry and the lock end.
+- Paid after `pay_by`, short, or with changed instructions: the bill is never
+  paid, the order goes to review and nothing is refunded automatically. If the
+  upstream order still accepts the late XLM and pays out, the USDC stays in the
+  funder wallet, recorded on the order, until an operator resolves it.
+
+Rollback: remove `GIFT_XLM_ENABLED` and deploy. Orders already created settle
+and claim as before.
 
 ## Funder-only precheck
 
