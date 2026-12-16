@@ -49,7 +49,7 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_OPEN_CATALOG_ENABLED` | Exactly `"true"`: the open gift card catalog (below) is on. Anything else: only pinned products, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 | `GIFT_OPEN_CATALOG_DENYLIST` | Comma-separated product ids never listed or sold from the open catalog. Empty by default. Pinned products are not affected. |
 | `GIFT_CUSTOM_AMOUNT_ENABLED` | Exactly `"true"`: custom face amounts on supplier ranges (below). Anything else: fixed packages only, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
-| `GIFT_XLM_ENABLED` | Exactly `"true"`: native Stellar XLM may pay a gift card (below). Anything else: XLM is refused and never listed. Not set. |
+| `GIFT_XLM_ENABLED` | Exactly `"true"`: native Stellar XLM may pay a gift card (below). Anything else: XLM is refused and never listed. On in `wrangler.toml` since 2026-12-16 (founder). |
 
 Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `brand: "STEAM"` with US/USD; Steam is NOT in the production list),
@@ -186,7 +186,7 @@ Rollback: set `GIFT_CUSTOM_AMOUNT_ENABLED` to `"false"` in
 `ROUTER_CONFIG_JSON` and deploy. Unordered custom quotes are then refused at
 order time; orders already created settle and claim as before.
 
-## Native XLM (Beta, default off)
+## Native XLM (Beta)
 
 Same money path, order ledger and review rules as ETH and SOL. Offered only when
 all three hold: `GIFT_XLM_ENABLED` is `"true"`, `XLM@1500` is listed in
