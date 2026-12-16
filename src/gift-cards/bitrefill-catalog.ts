@@ -114,41 +114,60 @@ function nameAdmitted(name:unknown,approved:ApprovedProduct):boolean{
   if(approved.brand==='OPEN')return displayName(name)!==null&&!EXCLUDED_NAME.test(name as string)
   return name===undefined||(typeof name==='string'&&BRAND_RULES[approved.brand].name.test(name))
 }
-export function parseProductInventory(response:unknown,approved:ApprovedProduct):ProductInventory{
-  const product=fields(fields(response).data)
+/**
+ * Diagnostics for a refused detail: a fixed reason code only (which check
+ * failed, or the HTTP status class). Never the body, key or headers.
+ */
+export interface DetailDiag {reason?:string}
+const refuse=(diag:DetailDiag|undefined,reason:string):never=>{
+  if(diag&&diag.reason===undefined)diag.reason=reason
+  throw Error('provider catalog unavailable')
+}
+export function parseProductInventory(response:unknown,approved:ApprovedProduct,diag?:DetailDiag):ProductInventory{
+  if(!response||typeof response!=='object'||Array.isArray(response))refuse(diag,'body_not_object')
+  const data=(response as Record<string,unknown>).data
+  if(!data||typeof data!=='object'||Array.isArray(data))refuse(diag,'no_data_object')
+  const product=data as Record<string,unknown>
   // Official docs call the field country; draft #382 fixtures used country_code.
   // Do not infer countries from an EU currency or a slug.
   const country=product.country_code??product.country
-  if(product.country!==undefined&&product.country_code!==undefined&&product.country!==product.country_code)throw Error('provider catalog unavailable')
-  if(product.id!==approved.product_id||country!==approved.billing_country||product.currency!==approved.face_currency||
-    typeof product.in_stock!=='boolean'||product.recipient_type!=='none'||
-    (product.type!==undefined&&product.type!=='gift_card')||
-    !nameAdmitted(product.name,approved))throw Error('provider catalog unavailable')
+  if(product.country!==undefined&&product.country_code!==undefined&&product.country!==product.country_code)refuse(diag,'country_conflict')
+  if(product.id!==approved.product_id)refuse(diag,'id')
+  if(country!==approved.billing_country)refuse(diag,'country')
+  if(product.currency!==approved.face_currency)refuse(diag,'currency')
+  if(typeof product.in_stock!=='boolean')refuse(diag,'in_stock_type')
+  if(product.recipient_type!=='none')refuse(diag,'recipient_type')
+  if(product.type!==undefined&&product.type!=='gift_card')refuse(diag,'type')
+  if(!nameAdmitted(product.name,approved))refuse(diag,'name')
   const base:ProductInventory={billing_country:approved.billing_country,face_currency:approved.face_currency,face_amounts:[],status:'sold_out',price_locked:false}
   if(!product.in_stock)return base
   const values=new Set<bigint>()
   let sawDenomination=false
   if(product.packages!==undefined){
-    if(!Array.isArray(product.packages)||product.packages.length>256)throw Error('provider catalog unavailable')
-    for(const raw of product.packages){
+    if(!Array.isArray(product.packages)||product.packages.length>256)refuse(diag,'packages_shape')
+    for(const raw of product.packages as unknown[]){
       sawDenomination=true
-      const p=fields(raw)
-      if(p.in_stock!==undefined&&typeof p.in_stock!=='boolean')throw Error('provider catalog unavailable')
+      if(!raw||typeof raw!=='object'||Array.isArray(raw))refuse(diag,'package_not_object')
+      const p=raw as Record<string,unknown>
+      if(p.in_stock!==undefined&&typeof p.in_stock!=='boolean')refuse(diag,'package_in_stock_type')
       if(p.in_stock===false)continue
       const packageId=p.package_id??p.id
-      if((typeof packageId!=='string'&&typeof packageId!=='number')||String(packageId).length===0||String(packageId).length>256)throw Error('provider catalog unavailable')
-      values.add(atomic(p.value))
+      if((typeof packageId!=='string'&&typeof packageId!=='number')||String(packageId).length===0||String(packageId).length>256)refuse(diag,'package_id')
+      try{values.add(atomic(p.value))}catch{refuse(diag,'package_value')}
     }
   }
   let face_range:FaceRange|undefined
   if(product.range!==undefined&&product.range!==null){
     sawDenomination=true
-    const range=fields(product.range),min=atomic(range.min),max=atomic(range.max),step=atomic(range.step)
-    if(min>max||(max-min)%step!==0n)throw Error('provider catalog unavailable')
+    if(typeof product.range!=='object'||Array.isArray(product.range))refuse(diag,'range_shape')
+    const range=product.range as Record<string,unknown>
+    let min=0n,max=0n,step=0n
+    try{min=atomic(range.min);max=atomic(range.max);step=atomic(range.step)}catch{refuse(diag,'range_value')}
+    if(min>max||(max-min)%step!==0n)refuse(diag,'range_grid')
     face_range={min:formatUsdcAtomic(min),max:formatUsdcAtomic(max),step:formatUsdcAtomic(step)}
     values.add(min)
   }
-  if(!sawDenomination)throw Error('provider catalog unavailable')
+  if(!sawDenomination)refuse(diag,'no_denomination')
   const amounts=[...values].sort((a,b)=>a<b?-1:a>b?1:0).map(formatUsdcAtomic)
   return {...base,face_amounts:amounts,...face_range&&{face_range},...amounts.length&&{lowest_face_amount:amounts[0]},status:amounts.length?'available':'sold_out'}
 }
@@ -167,8 +186,8 @@ export interface ProductDetail {
  * and a range-only product counts as available. Never for GrabFood (pinned
  * to its single package). Without withRange the result is as before.
  */
-export function parseProductPackages(response:unknown,approved:ApprovedProduct,withRange=false):ProductDetail{
-  const inventory=parseProductInventory(response,approved)
+export function parseProductPackages(response:unknown,approved:ApprovedProduct,withRange=false,diag?:DetailDiag):ProductDetail{
+  const inventory=parseProductInventory(response,approved,diag)
   if(inventory.status!=='available')return {status:'sold_out',packages:[]}
   const product=fields(fields(response).data)
   const out=new Map<string,ProductPackage>()
@@ -187,20 +206,25 @@ export function parseProductPackages(response:unknown,approved:ApprovedProduct,w
   return {status:packages.length?'available':'sold_out',packages}
 }
 /** Read-only GET of one product's JSON (bounded, no redirect, fixed errors). */
-export async function readBitrefillProductJson(apiKey:string,productId:string,fetcher:typeof fetch=fetch):Promise<unknown>{
+export async function readBitrefillProductJson(apiKey:string,productId:string,fetcher:typeof fetch=fetch,diag?:DetailDiag):Promise<unknown>{
   try{
-    if(!apiKey||/[\r\n]/.test(apiKey)||!SKU.test(productId))throw Error('provider catalog unavailable')
-    const response=await fetcher(ORIGIN+'/v2/products/'+productId,{
-      method:'GET',headers:{Authorization:'Bearer '+apiKey,Accept:'application/json'},redirect:'error',
-      signal:AbortSignal.timeout(15_000),
-    })
+    if(!apiKey||/[\r\n]/.test(apiKey))refuse(diag,'no_key')
+    if(!SKU.test(productId))refuse(diag,'bad_id')
+    let response:Response
+    try{
+      response=await fetcher(ORIGIN+'/v2/products/'+productId,{
+        method:'GET',headers:{Authorization:'Bearer '+apiKey,Accept:'application/json'},redirect:'error',
+        signal:AbortSignal.timeout(15_000),
+      })
+    }catch{return refuse(diag,'transport')}
     if(!response.ok){
       await response.body?.cancel().catch(()=>{})
-      throw Error('provider catalog unavailable')
+      refuse(diag,'http_'+Math.floor(response.status/100)+'xx')
     }
-    const text=await response.text()
-    if(text.length>MAX_RESPONSE)throw Error('provider catalog unavailable')
-    return JSON.parse(text)
+    let text:string
+    try{text=await response.text()}catch{return refuse(diag,'body_read')}
+    if(text.length>MAX_RESPONSE)refuse(diag,'too_large')
+    try{return JSON.parse(text)}catch{return refuse(diag,'json')}
   }catch{throw Error('provider catalog unavailable')}
 }
 export async function readBitrefillInventory(apiKey:string,approved:ApprovedProduct,fetcher:typeof fetch=fetch):Promise<ProductInventory>{

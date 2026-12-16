@@ -21,7 +21,7 @@ import { SimulationStorage } from '../src/gift-cards/simulation-harness'
 import { hash } from '../src/gift-cards/auth'
 import { purchaseRoute, PURCHASE_API_ROUTES } from '../src/gift-cards/purchase-route'
 import { claimKeyId, derToP1363 } from '../src/gift-cards/passkey-claim'
-import { approvedCatalogProducts, approvedProducts, parseProductPackages } from '../src/gift-cards/bitrefill-catalog'
+import { approvedCatalogProducts, approvedProducts, parseProductPackages, readBitrefillProductJson, type DetailDiag } from '../src/gift-cards/bitrefill-catalog'
 import { bitrefillMetadataBlock, computeBitrefillBinding } from '../src/routes/bitrefill-binding'
 import { handleRozoWebhook } from '../src/routes/webhook'
 import { sweepBitrefillFulfillments } from '../src/routes/bitrefill-settle'
@@ -1248,6 +1248,31 @@ describe('regional Bitrefill whitelist pilot', () => {
       expect(parseProductPackages(product(ok), p).status, ok).toBe('available')
     for (const bad of ['OpenAI ChatGPT Brazil', 'NotOpenAI', 'OpenAI ChatGPT USA Plus', 'Fake OpenAI ChatGPT USA', 'OpenAI USAX', 'OpenAIUSA'])
       expect(() => parseProductPackages(product(bad), p), bad).toThrow()
+  })
+  it('a refused detail records which check failed as a fixed reason code, never the body', async () => {
+    const p = approvedCatalogProducts(JSON.stringify([['OPENAI', 'US', 'USD', 'openai-usa']]))![0]
+    const good = { id: 'openai-usa', name: 'OpenAI ChatGPT USA', currency: 'USD', country_code: 'US', in_stock: true, recipient_type: 'none', type: 'gift_card', packages: [{ id: 'openai-usa<&>20', value: 20 }] }
+    const reason = (data: unknown) => { const d: DetailDiag = {}; try { parseProductPackages({ data }, p, true, d) } catch { /* refused */ } return d.reason }
+    expect(reason(good)).toBeUndefined()
+    expect(reason({ ...good, id: 'openai-us' })).toBe('id')
+    expect(reason({ ...good, country_code: 'GB' })).toBe('country')
+    expect(reason({ ...good, country: 'us' })).toBe('country_conflict')
+    expect(reason({ ...good, currency: 'EUR' })).toBe('currency')
+    expect(reason({ ...good, in_stock: undefined })).toBe('in_stock_type')
+    expect(reason({ ...good, recipient_type: 'email' })).toBe('recipient_type')
+    expect(reason({ ...good, type: 'topup' })).toBe('type')
+    expect(reason({ ...good, name: 'OpenAI ChatGPT Brazil' })).toBe('name')
+    expect(reason({ ...good, packages: [{ id: 'x', value: '20.001' }] })).toBe('package_value')
+    expect(reason({ ...good, packages: [{ value: 20 }] })).toBe('package_id')
+    expect(reason({ ...good, packages: undefined, range: { min: 15, max: 250, step: 0.03 } })).toBe('range_grid')
+    expect(reason({ ...good, packages: undefined })).toBe('no_denomination')
+    const read = async (res: Response | Error) => { const d: DetailDiag = {}; await readBitrefillProductJson('k', 'openai-usa', (async () => { if (res instanceof Error) throw res; return res }) as typeof fetch, d).catch(() => {}); return d.reason }
+    expect(await read(new Response('secret', { status: 403 }))).toBe('http_4xx')
+    expect(await read(new Response('', { status: 502 }))).toBe('http_5xx')
+    expect(await read(new Error('net with key k'))).toBe('transport')
+    expect(await read(new Response('not json'))).toBe('json')
+    expect(await read(new Response('x'.repeat(256 * 1024 + 1)))).toBe('too_large')
+    await expect(readBitrefillProductJson('k', 'openai-usa', (async () => { throw new Error('net with key k') }) as typeof fetch)).rejects.toThrow('provider catalog unavailable')
   })
   it('OpenAI offers only fixed packages, never the custom amount range', () => {
     const p = approvedCatalogProducts(JSON.stringify([['OPENAI', 'US', 'USD', 'openai-usa']]))![0]
