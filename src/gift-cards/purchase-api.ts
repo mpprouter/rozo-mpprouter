@@ -33,7 +33,7 @@ import { passkeyClaimConfig } from './passkey-claim'
 import { admitNewGiftOrder, publicGiftOrders, publicOrderLimitReached } from './public-orders'
 import { SOLANA_STABLE_MINTS } from '../routes/native-sources'
 import { hash, type GiftEnv } from './auth'
-import { type ApprovedProduct, parseProductPackages, readBitrefillProductJson, type ProductDetail } from './bitrefill-catalog'
+import { type ApprovedProduct, type DetailDiag, parseProductPackages, readBitrefillProductJson, type ProductDetail } from './bitrefill-catalog'
 import { BitrefillInvoiceDataError, type BitrefillProductSelection } from './bitrefill-procure'
 import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
@@ -452,13 +452,19 @@ export class PurchaseLedger {
     // never make a payable custom amount quote unorderable for the day.
     const admitted = orderRecheck ? await this.spend('pcat-recheck-rate:', OPEN_RECHECK_DAILY_LIMIT)
       : p.brand === 'OPEN' ? await this.spend('ocat-detail-rate:', OPEN_DETAIL_DAILY_LIMIT) : await this.spend('pcat-rate:', CATALOG_DAILY_LIMIT)
-    if (!admitted) return cached?.detail ? { detail: cached.detail, observed: cached.observed } : null
+    if (!admitted) {
+      console.log('[gift-detail] refused ' + JSON.stringify({ product_id: p.product_id, reason: 'budget' }))
+      return cached?.detail ? { detail: cached.detail, observed: cached.observed } : null
+    }
     let detail: ProductDetail | null = null
+    const diag: DetailDiag = {}
     try {
-      const json = await readBitrefillProductJson(this.env.BITREFILL_API_KEY ?? '', p.product_id)
-      detail = parseProductPackages(json, p, true)
-      if (p.brand === 'OPEN' && !this.openBrowseAdmitted(json, p)) detail = null
-    } catch { detail = null }
+      const json = await readBitrefillProductJson(this.env.BITREFILL_API_KEY ?? '', p.product_id, fetch, diag)
+      detail = parseProductPackages(json, p, true, diag)
+      if (p.brand === 'OPEN' && !this.openBrowseAdmitted(json, p)) { detail = null; diag.reason ??= 'open_browse' }
+    } catch { detail = null; diag.reason ??= 'other' }
+    // Product id and a fixed reason code only: no body, key or headers.
+    if (!detail) console.log('[gift-detail] refused ' + JSON.stringify({ product_id: p.product_id, reason: diag.reason ?? 'unknown' }))
     const observed = now()
     await this.store.put(key, { detail, observed })
     return detail ? { detail, observed } : null
