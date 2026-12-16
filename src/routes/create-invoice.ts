@@ -799,6 +799,11 @@ export type CreateInvoiceErrorCode =
   | 'BTC_LINK_TOO_SOON'
   | 'BTC_REQUIRES_EXACT_OUT'
   | 'BTC_DESTINATION_UNSUPPORTED'
+  // Native XLM (Beta): rozo-intents-api declined the order and no order is
+  // left on the slot (xlmUpstreamRefusal). Always 400 with "no order was
+  // created"; an unproven outcome stays INTENTS_API_FAILED.
+  | 'XLM_LIMIT_REACHED'
+  | 'XLM_UNAVAILABLE'
   // Tiered funders (FUNDER_TIERS_ENABLED only): no tier wallet may take this
   // order, or rozo-intents-api returned an order paying another wallet.
   | 'FUNDER_TIER_REFUSED'
@@ -1207,6 +1212,55 @@ export function nearPilotUpstreamError(
     code: code as CreateInvoiceErrorCode,
     message: upstream ?? (notEnabled ? `${symbol} payments are not available for this order. Pay with another coin.` : code),
   }
+}
+
+/** Bound on the read that proves a refused XLM create left no order. */
+const XLM_REFUSAL_READ_TIMEOUT_MS = 5_000
+
+const XLM_REFUSALS = {
+  XLM_LIMIT_REACHED:
+    'XLM (Beta) is at its limit right now. No order was created. Pay with USDC on Stellar instead.',
+  XLM_UNAVAILABLE:
+    'XLM (Beta) is temporarily unavailable. No order was created. Pay with USDC on Stellar instead.',
+} as const
+
+/**
+ * The refusal rozo-intents-api states for a native XLM create (503
+ * nativePayinPaused), or null for anything else. A limit or capacity message
+ * maps to XLM_LIMIT_REACHED, every other pause to XLM_UNAVAILABLE.
+ *
+ * This names the reason only. It does NOT prove that no order exists: the same
+ * 503 is answered when the order was inserted and publishing its payment
+ * instructions had an unknown outcome. The caller must also have
+ * xlmOrderNotLeft before telling the payer that no order was created.
+ */
+export function xlmUpstreamRefusal(
+  status: number,
+  text: string,
+): { code: keyof typeof XLM_REFUSALS; message: string } | null {
+  if (status !== 503) return null
+  let body: any
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (body?.error?.code !== 'nativePayinPaused') return null
+  const code = /reached today's limit|at capacity/i.test(String(body.error.message ?? ''))
+    ? 'XLM_LIMIT_REACHED'
+    : 'XLM_UNAVAILABLE'
+  return { code, message: XLM_REFUSALS[code] }
+}
+
+/**
+ * Proof, read after a refused XLM create, that the slot holds nothing payable:
+ * the order is gone, or it was closed (bounced) without ever getting an
+ * address or memo. An unpaid row may still be published and a failed read
+ * proves nothing, so both are false.
+ */
+export function xlmOrderNotLeft(lookup: OrderLookup): boolean {
+  if (lookup.state === 'missing') return true
+  return lookup.state === 'found' && readPaymentStatus(lookup.row) === 'payment_bounced' && xlmNeverPublished(lookup.row)
 }
 
 /**
@@ -3780,6 +3834,27 @@ async function handleCreateInvoiceTimed(
           normalized_input: normalized,
           link_id_detected,
         })
+      }
+    }
+    // Native XLM (Beta): a refusal is only reported as "no order was created"
+    // once the slot is read back empty. Otherwise the generic 502 below keeps
+    // the outcome unknown for the caller. 400, not 409 (the invoice itself is
+    // still payable) and not 5xx (clients read those as an unknown outcome).
+    if (isStellarXlm(source.chainId, source.tokenSymbol) && createOrderId) {
+      const refusal = xlmUpstreamRefusal(intentsResp.status, intentsText)
+      if (refusal) {
+        const proven = xlmOrderNotLeft(
+          await lookupIntentsOrder(env, OPENROUTER_APP_ID, createOrderId, AbortSignal.timeout(XLM_REFUSAL_READ_TIMEOUT_MS)),
+        )
+        console.warn(JSON.stringify({ event: 'create_invoice.xlm_refused', code: refusal.code, proven, link_id: linkId }))
+        if (proven) {
+          return errorResponse(400, {
+            ...refusal,
+            upstream_status: intentsResp.status,
+            normalized_input: normalized,
+            link_id_detected,
+          })
+        }
       }
     }
     if (nearPilotCoin) {
