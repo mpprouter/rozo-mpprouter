@@ -169,6 +169,9 @@ export class RewardsClient {
   beginSettlement(body: Record<string, unknown>, key: string) {
     return this.call('POST', '/settlements/begin', body, key)
   }
+  paidOrder(body: Record<string, unknown>, key: string) {
+    return this.call('POST', '/paid-orders', body, key)
+  }
   recordOutcome(body: Record<string, unknown>, key: string) {
     return this.call('POST', '/outcomes', body, key)
   }

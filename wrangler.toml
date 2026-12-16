@@ -183,6 +183,9 @@ migrations_dir = "migrations-metrics"
 # New low-risk config: add a line here instead of a new [vars] entry.
 ROUTER_CONFIG_JSON = '''
 {
+  "INTENTS_WARMUP": "on",
+  "INTERCOM_TICKET_TYPE_ID": "4",
+  "REFERRAL_SUBSIDY_PAY_ENABLED": "false",
   "GIFT_PILOT_LIVE_ENABLED": "true",
   "GIFT_CLAIM_ORIGIN": "https://gift.rozo.ai",
   "GIFT_PILOT_AUTHORITY_ORIGIN": "https://rozo.ai",
@@ -218,9 +221,9 @@ ROUTER_CONFIG_JSON = '''
 
 # ROZO Referral B3 gift-credit orders (src/referral/). REFERRAL_SUBSIDY_PAY_ENABLED
 # is the kill switch of the voucher relaxation in the Coinbase order binding
-# gate: absent (today) or anything but exactly "true" = off. When enabling,
-# add it to ROUTER_CONFIG_JSON (low-risk flag, no slot; update the MOVED list
-# in tests/router-config-json.test.ts at the same time). Its keys, revocation lists and
+# gate: disabled in ROUTER_CONFIG_JSON. Only exactly "true" enables it.
+# When enabling, update the MOVED list
+# in tests/router-config-json.test.ts at the same time. Its keys, revocation lists and
 # money caps go in ONE separate text binding REFERRAL_SUBSIDY_CONFIG_JSON
 # (format in src/referral/subsidy-config.ts), deliberately NOT added here yet:
 # absent = every voucher refused, and adding it costs one of the 128 text
@@ -338,7 +341,7 @@ NATIVE_SOURCES = "ETH@8453,ETH@1,BNB@56,SOL@900,ETH@42161,POL@137"
 LIGHTNING_ROTATE_OUT_ENABLED = "true"
 # Intents payment-api warm-up trial, 2026-10-31 to 2026-11-07: one OPTIONS a
 # minute to the intents payment-api edge function to keep it warm. "off" = stop.
-INTENTS_WARMUP = "on"
+# INTENTS_WARMUP is in ROUTER_CONFIG_JSON.
 # Beta native coins (src/routes/native-sources.ts). Never open from this list
 # alone: a coin here joins the allowed set only for a quote-invoice /
 # create-invoice request carrying ?beta=<symbol> (e.g. ?beta=zec). ZEC on
@@ -392,7 +395,7 @@ CREATE_INVOICE_GLOBAL_LIMIT_PER_HOUR = "1500"
 # an internal Rozo team contact, because router records hold no customer
 # email. Both verified via the Intercom API on 2026-09-28. The token is the
 # INTERCOM_TICKET_TOKEN secret; without it no ticket is opened.
-INTERCOM_TICKET_TYPE_ID = "4"
+# INTERCOM_TICKET_TYPE_ID is in ROUTER_CONFIG_JSON.
 INTERCOM_TICKET_CONTACT_ID = "6a9cac997c5b31a93e30847f"
 STELLAR_NETWORK = "stellar:pubnet"
 # Public default, also advertised to clients by GET /v1/playground/config.

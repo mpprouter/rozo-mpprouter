@@ -1,3 +1,5 @@
+import { sweepGuests } from './referral/paid-orders'
+import { loadRecord as loadGuestPayment } from './routes/webhook'
 import { giftRoute, scheduleGiftCards } from './gift-cards/ledger'
 import { referralSubsidyEnabled } from './referral/subsidy-config'
 import { sweepHeldSubsidyReservations } from './routes/webhook'
@@ -912,6 +914,7 @@ export default {
     ctx.waitUntil(sweepCoinbaseFulfillments(env))
     // ROZO Referral B3: held subsidy reservations and pending record-outcome.
     // Pay flag off (the default): nothing runs, no outbound call.
+    if (referralSubsidyEnabled(env)) ctx.waitUntil(sweepGuests(env, loadGuestPayment))
     if (referralSubsidyEnabled(env)) ctx.waitUntil(sweepHeldSubsidyReservations(env, { olderThanMs: 15 * 60_000, limit: 20 }))
     // Bitrefill funder model: resolve `paying` / `pay_invoice_unknown` (and
     // re-read manual_review records that came from an unknown outcome) from

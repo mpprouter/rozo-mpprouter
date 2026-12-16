@@ -26,6 +26,9 @@ const read = (path: string) => readFileSync(new URL(path, root), 'utf8')
 // Values of the moved keys in wrangler.toml at dbe3af8 (before this change).
 // Public config only; no secrets.
 const MOVED: Record<string, string> = {
+  INTENTS_WARMUP: 'on',
+  INTERCOM_TICKET_TYPE_ID: '4',
+  REFERRAL_SUBSIDY_PAY_ENABLED: 'false',
   GIFT_PILOT_LIVE_ENABLED: 'true',
   GIFT_CLAIM_ORIGIN: 'https://gift.rozo.ai',
   GIFT_PILOT_AUTHORITY_ORIGIN: 'https://rozo.ai',

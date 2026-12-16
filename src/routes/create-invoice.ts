@@ -1,3 +1,5 @@
+import { referralSubsidyEnabled } from '../referral/subsidy-config'
+import { bindGuest, guestMarker } from '../referral/paid-orders'
 import { SOLANA_STABLE_MINTS } from './native-sources'
 import { abandonReferralGrant, applyReferralToCreate, checkReferralRequest, recordReferralCreateUnknown } from '../referral/create-hook'
 import type { Env } from '../index'
@@ -2808,6 +2810,24 @@ async function handleCreateInvoiceTimed(
   ) {
     return quoteReceiptErrorResponse({ linkId })
   }
+  const guestHash = (parsed as Record<string, unknown> | null)?.rewardsGuestHash
+  if (guestHash !== undefined && (!referralSubsidyEnabled(env) || typeof guestHash !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(guestHash) || testInvoiceCents !== null || !isOpenRouterQuote(merchantName) ||
+      referralReq.rewardsOrderId !== null || !linkId)) return json(400, { ok: false, code: 'INVALID_GUEST_SESSION' })
+  const guestBinding = typeof guestHash === 'string' ? await guestMarker(guestHash) : undefined
+  function markerMatches(row: any) {
+    const metadata = readMetadataObject(row)
+    const marker = metadata?.rewardsGuestBinding ??
+      (metadata?.internal as Record<string, unknown> | undefined)?.rewardsGuestBinding
+    return marker === guestBinding
+  }
+  const guestMismatch = () => json(409, { ok: false, code: 'GUEST_SESSION_MISMATCH' })
+  async function checkGuest(row: any, fresh = false): Promise<Response | null> {
+    if (!fresh && !markerMatches(row)) return guestMismatch()
+    if (typeof guestHash !== 'string') return null
+    const bound = await bindGuest(env, row?.id, linkId!, guestHash, pricing.originalAtomic, pricing.serviceFeeAtomic).catch(() => false)
+    return bound ? null : json(503, { ok: false, code: 'GUEST_BINDING_UNAVAILABLE' })
+  }
   const pricing = receiptPricing ?? currentPricing
   const priced = pricingFields(pricing)
   const callerPays = priced.callerPays
@@ -3170,6 +3190,7 @@ async function handleCreateInvoiceTimed(
         // it is not returned; the new order is priced fresh below.
         const firstFreeVariant = entries.find((e) => e.slot === 'contract' && !e.row) ?? null
         if (!firstFreeVariant) return linkSpentResponse()
+        if (!markerMatches(liveClassic.row)) return guestMismatch()
         supersededClassic = liveClassic.row
         createOrderId = firstFreeVariant.id
       } else {
@@ -3213,6 +3234,7 @@ async function handleCreateInvoiceTimed(
     }
 
     if (existing) {
+      if (!markerMatches(existing)) return guestMismatch()
       const existingExpiresAt: string | null = existing?.expiresAt ?? null
       // On-chain BTC switched off (BTC@9000 removed from NATIVE_SOURCES_BETA):
       // a live BTC order must not hand its custody address or pay link out
@@ -3543,6 +3565,9 @@ async function handleCreateInvoiceTimed(
         const xlmBlock = xlmPayableBlock(row, rowSource, { linkId })
         if (xlmBlock) return xlmBlock
       }
+      if (guestBinding && row?.id !== existing.id) return guestMismatch()
+      const guestBlock = await checkGuest(row)
+      if (guestBlock) return guestBlock
       return json(200, {
         ok: true,
         reused: true,
@@ -3770,6 +3795,8 @@ async function handleCreateInvoiceTimed(
     referralCallerPays = ref.callerPays
     referralIssued = { grantId: ref.grantId, intentsOrderId: ref.intentsOrderId }
   }
+
+  if (guestBinding) intentsBody.metadata.rewardsGuestBinding = guestBinding
 
   // Before the fence, so the write still starts right after its check.
   const createUrl = withRegion(ROZO_INTENTS_URL, createRegionProbe ? await createRegionProbe : null)
@@ -4062,6 +4089,8 @@ async function handleCreateInvoiceTimed(
             const xlmBlock = xlmPayableBlock(winner, winnerSource, { linkId })
             if (xlmBlock) return xlmBlock
           }
+          const guestBlock = await checkGuest(winner)
+          if (guestBlock) return guestBlock
           return json(200, {
             ok: true,
             reused: true,
@@ -4231,6 +4260,8 @@ async function handleCreateInvoiceTimed(
     if (xlmBlock) return xlmBlock
   }
 
+  const guestBlock = await checkGuest({ id: rozoPaymentId }, true)
+  if (guestBlock) return guestBlock
   return json(200, {
     ok: true,
     reused: false,

@@ -17,6 +17,7 @@ const PAYMENT_ID = 'paymentSession_intent_test'
 const BASE_USDC_SOURCE = { chainId: '8453', tokenSymbol: 'USDC' }
 
 let creates: any[] = []
+let priorRow: any = null
 let fake: FakeRewards | null = null
 /** Signer cancel-or-read stub: 'fenced' answers, or 'down' (transport error). */
 let signer: { mode: 'fenced' | 'down'; calls: string[] } = { mode: 'fenced', calls: [] }
@@ -43,6 +44,7 @@ const refEnv = (over: Record<string, unknown> = {}) => makeEnv({
 
 beforeEach(() => {
   creates = []
+  priorRow = null
   fake = null
   signer = { mode: 'fenced', calls: [] }
   createStatus = 200
@@ -58,6 +60,7 @@ beforeEach(() => {
     if (u.includes('/quote-invoice')) {
       return new Response(JSON.stringify({ invoice: { amount: '10.5' }, merchant: 'OpenRouter, Inc', linkId: PAYMENT_ID }), { status: 200 })
     }
+    if (priorRow && u.includes('/payments/order/') && u.endsWith(PAYMENT_ID)) return Response.json(priorRow)
     if (u.includes('/payments/order/')) return new Response('{"error":{"code":"paymentNotFound"}}', { status: 404 })
     if (u.includes('/payment-api') && init?.method === 'POST') {
       creates.push(JSON.parse(String(init?.body ?? '{}')))
@@ -247,5 +250,52 @@ describe('vouchers/abandon when the create does not happen (round 11)', () => {
     const l = await readListed(env as any)
     expect(l.count).toBe(1)
     expect(l.orders[0].reason).toBe('ABANDON_REFUSED:CASH_ARRIVED_USE_REPLACE')
+  })
+})
+
+describe('guest checkout binding', () => {
+  const request = { payment_id: PAYMENT_ID, source: BASE_USDC_SOURCE, rewardsGuestHash: 'a'.repeat(64) }
+  it('requires durable ownership before returning instructions and permits only matching retries', async () => {
+    const env = refEnv()
+    const result = await create(env, request)
+    expect(result.status).toBe(200)
+    expect(JSON.stringify(creates[0])).not.toContain(request.rewardsGuestHash)
+    expect(creates[0].metadata.rewardsGuestBinding).toMatch(/^[0-9a-f]{64}$/)
+    expect((await create(env, request)).status).toBe(200)
+    const other = await create(env, { ...request, rewardsGuestHash: 'b'.repeat(64) })
+    expect(other.status).toBe(503)
+    expect(other.json.paymentLink).toBeUndefined()
+  })
+  it('checks guest ownership before rotating an existing source', async () => {
+    const env = refEnv()
+    expect((await create(env, request)).status).toBe(200)
+    priorRow = { id:'rozo-pay-1', status:'payment_unpaid', expiresAt:'2999-01-01T00:00:00.000Z',
+      source:{chainId:'1500',tokenSymbol:'USDC',amount:'10.5'}, metadata:creates[0].metadata }
+    const other = await create(env, {...request,rewardsGuestHash:'c'.repeat(64)})
+    expect(other.json.code).toBe('GUEST_SESSION_MISMATCH')
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/checkout'))).toBe(false)
+  })
+  it('refuses missing storage and disabled guest creation', async () => {
+    expect((await create(refEnv({ATOMIC_STORE: undefined}), request)).status).not.toBe(200)
+    expect((await create(makeEnv(), request)).status).toBe(400)
+  })
+  it('relays only the captured settling order and removes acknowledged work', async () => {
+    const { sweepGuests } = await import('../src/referral/paid-orders')
+    const { RewardsClient } = await import('../src/referral/rewards-client')
+    const send = vi.spyOn(RewardsClient.prototype, 'paidOrder').mockResolvedValue({kind:'ok',status:200,body:{ok:true}})
+    const env = refEnv()
+    expect((await create(env, request)).status).toBe(200)
+    const rec: any = { status: 'paid', paidAt: new Date().toISOString(), pl_id: PAYMENT_ID, invoiceAmountAtomic:'10500000', settlingRozoPaymentId:'other' }
+    await sweepGuests(env, async () => rec)
+    expect(send).not.toHaveBeenCalled()
+    rec.settlingRozoPaymentId = 'rozo-pay-1'
+    rec.status = 'capture_pending'
+    await sweepGuests(env, async () => rec)
+    expect(send).not.toHaveBeenCalled()
+    rec.status = 'paid'
+    await sweepGuests(env, async () => rec)
+    await sweepGuests(env, async () => rec)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0][0]).toMatchObject({paymentId:'rozo-pay-1',principalCents:1050,feeCents:0,guestHash:request.rewardsGuestHash})
   })
 })
