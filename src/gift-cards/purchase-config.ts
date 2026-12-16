@@ -17,6 +17,10 @@
  *  - GIFT_ZEC_ENABLED           exactly "true": transparent ZEC may pay a gift
  *    card, only while ZEC@9133 is listed in NATIVE_SOURCES_BETA and ZEC_RAIL is
  *    "custody". No query flag: it is listed like any other coin.
+ *  - GIFT_SHORTFALL_BPS         how far below the asked amount a confirmed payin may
+ *                               be and still deliver the card, in basis points, 1 to
+ *                               200. Absent, 0 or anything else: not at all. ZEC has
+ *                               its own floor and ignores this.
  *  - GIFT_LIGHTNING_ENABLED     "true": Bitcoin over Lightning may pay a gift card.
  *    "beta": only for requests the chat backend marked as a test page.
  */
@@ -61,6 +65,12 @@ export function giftZecOpen(env: GiftEnv): boolean {
 export function giftZecOffered(env: GiftEnv, marked: boolean): boolean {
   return giftZecOpen(env) && (env.GIFT_ZEC_ENABLED === 'true' || marked)
 }
+/** Accepted payin shortfall in basis points: 0 unless GIFT_SHORTFALL_BPS is a whole number from 1 to 200. */
+export function giftShortfallBps(env: GiftEnv): bigint {
+  const v = env.GIFT_SHORTFALL_BPS ?? ''
+  return /^[1-9]\d{0,2}$/.test(v) && Number(v) <= 200 ? BigInt(v) : 0n
+}
+
 /** Bitcoin over Lightning is offered to this request (same levels and marker as ZEC). */
 export const giftLightningOffered = (env: GiftEnv, marked: boolean): boolean => env.GIFT_LIGHTNING_ENABLED === 'true' || (env.GIFT_LIGHTNING_ENABLED === 'beta' && marked)
 export const giftZecMarked = (url: URL): boolean => betaParamSymbols(url).has('zec')
