@@ -44,6 +44,23 @@ const tronHeld = async (store: Reader, t: number) => (await store.get<number[]>(
 export async function tronFull(store: Reader, s: Source, t: number): Promise<boolean> {
   return alphaCoin(s)?.network === 'tron' && (await tronHeld(store, t)).length >= GIFT_TRON_HELD_MAX
 }
+/**
+ * One buyer holds at most this many of them with orders not paid (expired ones
+ * too: their address rests as well), so nobody can take every place by opening
+ * orders. A paid order does not count, so paying an open one frees a place.
+ */
+export const GIFT_TRON_UNPAID_PER_BUYER = 3
+const UNPAID = ['opening', 'awaiting_payment', 'expired']
+export async function tronBuyerFull(store: Reader, s: Source, owner: string, t: number): Promise<boolean> {
+  if (alphaCoin(s)?.network !== 'tron') return false
+  let n = 0
+  // Newest first; a buyer opens about ten orders a day at most.
+  for (const id of (await store.get<string[]>('purchase-orders:' + owner) ?? []).slice(-40).reverse()) {
+    const o = await store.get<{ source?: Source; created: number; state: string; payin_seen?: boolean }>('o:' + id)
+    if (o?.source && alphaCoin(o.source)?.network === 'tron' && t - o.created < TRON_HOLD_MS && UNPAID.includes(o.state) && !o.payin_seen && ++n >= GIFT_TRON_UNPAID_PER_BUYER) return true
+  }
+  return false
+}
 /** Called in the order write transaction after `tronFull` and every other admission check. True: this order took the last place. */
 export async function holdTron(tx: DurableObjectTransaction, s: Source, t: number): Promise<boolean> {
   if (alphaCoin(s)?.network !== 'tron') return false
