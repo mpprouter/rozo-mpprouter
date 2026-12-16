@@ -1507,7 +1507,7 @@ export class PurchaseLedger {
       ...o.product.custom && { amount_type: 'custom' },
       face: { amount: o.product.face_amount, currency: o.product.face_currency },
       total: { amount: o.pricing.total, currency: 'USDC' }, service_fee: { amount: o.pricing.fee, currency: 'USDC', bps: o.pricing.fee_bps },
-      ...o.network_fee && { network_fee: { amount: o.network_fee, currency: 'USDC' } }, ...o.state === 'payment_received' && o.late?.waiting && { purchase_delay: o.late.waiting },
+      ...o.network_fee && { network_fee: { amount: o.network_fee, currency: 'USDC' } }, ...o.state === 'payment_received' && o.late?.waiting && { purchase_delay: o.late.waiting }, ...o.late && { eta_minutes: lateCoin(o.source).eta },
       payment_status, ...o.state === 'awaiting_payment' && o.payin_seen && { payment_detected: true }, ...o.funding_verified && o.paid_amount && { paid: { amount: o.paid_amount, currency: o.payment?.tokenSymbol ?? 'USDC' } },
       payout: { status: o.payout?.status ?? 'none', ...o.payout?.tx_hash && { tx_hash: o.payout.tx_hash } },
       supplier_settlement: { status: o.supplier_settlement ?? 'none' },
