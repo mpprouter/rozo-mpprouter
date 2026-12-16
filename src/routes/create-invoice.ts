@@ -1,4 +1,5 @@
 import { SOLANA_STABLE_MINTS } from './native-sources'
+import { abandonReferralGrant, applyReferralToCreate, checkReferralRequest, recordReferralCreateUnknown } from '../referral/create-hook'
 import type { Env } from '../index'
 import { dedicatedCreateRegion, probeRegion, withRegion } from './intents-region'
 import { dedicatedFallbackReason, STELLAR_PAYIN_MODE_DEDICATED, wantsStellarDedicated, withoutDedicated } from './stellar-dedicated-create'
@@ -2266,6 +2267,19 @@ async function handleCreateInvoiceTimed(
   // and from pricing: it is computed here and only ever spread into metadata.
   const orderAttribution = attributionMetadata(buildOrderAttribution(attributionRaw, request))
   const receiptRaw = (parsed as Record<string, unknown> | null)?.quoteReceipt
+  // ROZO Referral B3 (src/referral/create-hook.ts): only a request that names
+  // a rewards order takes this path; every other request is unchanged.
+  const referralReq = checkReferralRequest(env, (parsed as Record<string, unknown> | null)?.rewardsOrderId)
+  if (!referralReq.ok) {
+    return errorResponse(referralReq.status, {
+      code: referralReq.code as any,
+      message: referralReq.message,
+      normalized_input: normalized,
+      link_id_detected,
+    })
+  }
+  let referralCallerPays: string | null = null
+  let referralIssued: { grantId: string; intentsOrderId: string } | null = null
   if (sourceResult.error) {
     return errorResponse(400, {
       code: sourceResult.error.code,
@@ -3649,7 +3663,7 @@ async function handleCreateInvoiceTimed(
       testInvoiceCents === null && isOpenRouterQuote(merchantName)
     ? await openClawQuoteAttribution(attributionRaw, receiptRaw) : null
   const openClawMetadata = openClawAnalytics ? { openclaw_analytics: openClawAnalytics } : {}
-  const intentsBody = isLightning || nativeSource
+  let intentsBody: any = isLightning || nativeSource
     ? {
         appId: OPENROUTER_APP_ID,
         orderId: createOrderId ?? `mpprouter-${Date.now()}`,
@@ -3733,6 +3747,30 @@ async function handleCreateInvoiceTimed(
         },
   }
 
+  // ROZO Referral B3: issue the voucher and write it with both markers and the
+  // HMAC binding in this same create call. Any refusal returns before the
+  // intents order exists (nothing is created).
+  if (referralReq.rewardsOrderId !== null) {
+    const ref = await applyReferralToCreate(env, {
+      rewardsOrderId: referralReq.rewardsOrderId,
+      linkId: linkId ?? '',
+      intentsOrderId: createOrderId,
+      funder: settlementReceiver,
+      payChainId: String(source.chainId),
+      payTokenAddress: source.tokenAddress,
+      invoiceAtomic,
+      serviceFeeAtomic: parseUsdc(priced.serviceFee),
+      body: intentsBody,
+      exactIn: !(isLightning || nativeSource) && !stellarDedicated && !payinIntent,
+    })
+    if (!ref.ok) {
+      return errorResponse(ref.status, { code: ref.code as any, message: ref.message, normalized_input: normalized, link_id_detected })
+    }
+    intentsBody = ref.body
+    referralCallerPays = ref.callerPays
+    referralIssued = { grantId: ref.grantId, intentsOrderId: ref.intentsOrderId }
+  }
+
   // Before the fence, so the write still starts right after its check.
   const createUrl = withRegion(ROZO_INTENTS_URL, createRegionProbe ? await createRegionProbe : null)
 
@@ -3756,6 +3794,10 @@ async function handleCreateInvoiceTimed(
     })
   } catch (err: any) {
     timer.mark('upstream')
+    // ROZO Referral B3 (round 12 ruling): the create may or may not have
+    // happened. Record create-unknown; the sweep reads the order by its id
+    // and either drops the record, abandons the voucher, or lists it.
+    if (referralIssued) await recordReferralCreateUnknown(env, referralIssued.grantId, referralIssued.intentsOrderId, linkId ?? '')
     if (createSignal) {
       // Outcome unknown: write nothing more, keep the lock quarantined.
       lease.tainted = true
@@ -3825,6 +3867,16 @@ async function handleCreateInvoiceTimed(
   }
   timer.mark('upstream')
   timer.upstreamServerTiming = intentsResp.headers.get('Server-Timing')
+  // ROZO Referral B3: a definite 4xx refusal means the intents order was not
+  // created: abandon the issued voucher (fence at the signer, then
+  // vouchers/abandon; the sweep finishes it on unknown). A 5xx or a lost
+  // answer may have created the order, so nothing is abandoned then. The
+  // answer to the caller is unchanged.
+  if (referralIssued && !intentsResp.ok && intentsResp.status >= 400 && intentsResp.status < 500) {
+    await abandonReferralGrant(env, referralIssued.grantId, referralIssued.intentsOrderId)
+  } else if (referralIssued && !intentsResp.ok) {
+    await recordReferralCreateUnknown(env, referralIssued.grantId, referralIssued.intentsOrderId, linkId ?? '')
+  }
   if (!intentsResp.ok) {
     // Beta ZEC: rozo-intents-api's ZEC refusals (switch off, bad refund
     // address, link too short, quote drift, over cap, custody daily cap /
@@ -4187,7 +4239,7 @@ async function handleCreateInvoiceTimed(
     merchant: merchantName,
     original: originalStr,
     serviceFee: priced.serviceFee,
-    callerPays,
+    callerPays: referralCallerPays ?? callerPays,
     feeBps: priced.feeBps,
     pricingVersion: priced.pricingVersion,
     discount: discountStr,

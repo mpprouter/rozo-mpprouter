@@ -1,0 +1,192 @@
+{
+  "source": "rozoskills/shawn-local-skills commit dfe4eaa: supabase/functions/pay-invoice/REFERRAL_SUBSIDY_PATHS.md section 'Outcome authority' and index.ts cancelOrReadBody (the only response shape at dfe4eaa).",
+  "request": {
+    "subsidy_cancel_or_read": "gr_test:1"
+  },
+  "responses": [
+    {
+      "name": "fenced now",
+      "status": 200,
+      "body": {
+        "executionId": "gr_test:1",
+        "state": "fenced",
+        "fencedNow": true,
+        "signed": false,
+        "fencedAt": "2026-12-16T12:40:00.000Z"
+      },
+      "state": "fenced"
+    },
+    {
+      "name": "fenced earlier",
+      "status": 200,
+      "body": {
+        "executionId": "gr_test:1",
+        "state": "fenced",
+        "fencedNow": false,
+        "signed": false,
+        "fencedAt": "2026-12-16T12:00:00.000Z"
+      },
+      "state": "fenced"
+    },
+    {
+      "name": "refused",
+      "status": 200,
+      "body": {
+        "executionId": "gr_test:1",
+        "state": "refused",
+        "fencedNow": false,
+        "signed": false,
+        "execution": {
+          "grantId": "gr_test",
+          "creditId": "cr_test",
+          "replacesGrantId": "",
+          "rewardsOrderId": "or_test",
+          "intentsOrderId": "io_test",
+          "rozoPaymentId": "rp_test",
+          "upstreamRef": "paymentSession_ABC",
+          "funder": "0xabcdef0000000000000000000000000000000001",
+          "recipient": "0x3333333333333333333333333333333333333333",
+          "valueAtomic": "10000000",
+          "nonce": "0x00000000000000000000000000000000000000000000000000000000000000ab",
+          "validAfter": "0",
+          "validBefore": "1797380100",
+          "creditAtomic": "2000000",
+          "dueAtomic": "8300000",
+          "receivedAtomic": "8300000",
+          "utcDay": "2026-12-16",
+          "createdAt": "2026-12-16T12:39:58.000Z"
+        }
+      },
+      "state": "refused"
+    },
+    {
+      "name": "signing",
+      "status": 200,
+      "body": {
+        "executionId": "gr_test:1",
+        "state": "signing",
+        "fencedNow": false,
+        "signed": false,
+        "execution": {
+          "grantId": "gr_test",
+          "creditId": "cr_test",
+          "replacesGrantId": "",
+          "rewardsOrderId": "or_test",
+          "intentsOrderId": "io_test",
+          "rozoPaymentId": "rp_test",
+          "upstreamRef": "paymentSession_ABC",
+          "funder": "0xabcdef0000000000000000000000000000000001",
+          "recipient": "0x3333333333333333333333333333333333333333",
+          "valueAtomic": "10000000",
+          "nonce": "0x00000000000000000000000000000000000000000000000000000000000000ab",
+          "validAfter": "0",
+          "validBefore": "1797380100",
+          "creditAtomic": "2000000",
+          "dueAtomic": "8300000",
+          "receivedAtomic": "8300000",
+          "utcDay": "2026-12-16",
+          "createdAt": "2026-12-16T12:39:58.000Z"
+        }
+      },
+      "state": "signing"
+    },
+    {
+      "name": "signed",
+      "status": 200,
+      "body": {
+        "executionId": "gr_test:1",
+        "state": "signed",
+        "fencedNow": false,
+        "signed": false,
+        "execution": {
+          "grantId": "gr_test",
+          "creditId": "cr_test",
+          "replacesGrantId": "",
+          "rewardsOrderId": "or_test",
+          "intentsOrderId": "io_test",
+          "rozoPaymentId": "rp_test",
+          "upstreamRef": "paymentSession_ABC",
+          "funder": "0xabcdef0000000000000000000000000000000001",
+          "recipient": "0x3333333333333333333333333333333333333333",
+          "valueAtomic": "10000000",
+          "nonce": "0x00000000000000000000000000000000000000000000000000000000000000ab",
+          "validAfter": "0",
+          "validBefore": "1797380100",
+          "creditAtomic": "2000000",
+          "dueAtomic": "8300000",
+          "receivedAtomic": "8300000",
+          "utcDay": "2026-12-16",
+          "createdAt": "2026-12-16T12:39:58.000Z"
+        }
+      },
+      "state": "signed"
+    },
+    {
+      "name": "unknown state",
+      "status": 200,
+      "body": {
+        "executionId": "gr_test:1",
+        "state": "released",
+        "fencedNow": false,
+        "signed": false
+      },
+      "state": null
+    },
+    {
+      "name": "top-level signed not false",
+      "status": 200,
+      "body": {
+        "executionId": "gr_test:1",
+        "state": "fenced",
+        "fencedNow": true,
+        "signed": true
+      },
+      "state": null
+    },
+    {
+      "name": "other execution id",
+      "status": 200,
+      "body": {
+        "executionId": "other:1",
+        "state": "fenced",
+        "fencedNow": true,
+        "signed": false
+      },
+      "state": null
+    },
+    {
+      "name": "503 store error",
+      "status": 503,
+      "body": {
+        "error": "subsidy cancel-or-read failed: x",
+        "code": "SUBSIDY_STORE_ERROR",
+        "signed": false
+      },
+      "state": null
+    },
+    {
+      "name": "400 bad id",
+      "status": 400,
+      "body": {
+        "error": "subsidy_cancel_or_read must be an execution id",
+        "signed": false
+      },
+      "state": null
+    },
+    {
+      "name": "403 not admin",
+      "status": 403,
+      "body": {
+        "error": "subsidy_cancel_or_read is admin-only",
+        "signed": false
+      },
+      "state": null
+    },
+    {
+      "name": "unparsed",
+      "status": 200,
+      "body": null,
+      "state": null
+    }
+  ]
+}

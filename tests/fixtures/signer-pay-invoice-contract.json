@@ -1,0 +1,53 @@
+{
+  "source": "rozoskills/shawn-local-skills, worktree referral-b3-signer, commit e8f556b (request fields unchanged since da2a8d6; subsidy_voucher_chain added per REFERRAL_SUBSIDY_PATHS.md at e8f556b)",
+  "copiedFrom": [
+    "supabase/functions/pay-invoice/index.ts PayRequest (subsidy_voucher, subsidy_exec_token, subsidy_execution_id) and the voucherPresent guard",
+    "supabase/functions/pay-invoice/subsidy_test.ts 'index.ts: vouchers (any field) are refused ...' (asserts body.subsidy_voucher, body.subsidy_exec_token, subsidy_execution_id refused, execToken: body.subsidy_exec_token)",
+    "supabase/functions/pay-invoice/order-destination.ts REFERRAL_SUBSIDY_MARKER_FIELD, REFERRAL_CREDIT_PRICING_FIELD"
+  ],
+  "voucherField": "subsidy_voucher",
+  "execTokenField": "subsidy_exec_token",
+  "refusedFields": [
+    "subsidy_execution_id"
+  ],
+  "requiredWith": [
+    "payment_id",
+    "expected_funder",
+    "rozo_payment_id"
+  ],
+  "forbiddenWith": [
+    "payment_kind",
+    "no_order_source",
+    "expected_binding",
+    "provider"
+  ],
+  "transportMembers": [
+    "payload",
+    "signatureHex"
+  ],
+  "orderMarkers": {
+    "voucher": "referralSubsidy",
+    "credit": "referralGiftCreditAtomic"
+  },
+  "voucherChainField": "subsidy_voucher_chain",
+  "voucherChainNote": "REFERRAL_SUBSIDY_PATHS.md at e8f556b: optional; ordered full vouchers from V0 = metadata.referralVoucher to the one before the effective voucher; absent/null/[] = no replacement; at most 2 entries (REFERRAL_SUBSIDY_MAX_CHAIN default 2); equal across the chain: env, intentsOrderId, rewardsOrderId, creditId, creditAtomic, principalAtomic, feeAtomic, dueAtomic, payChainId, payToken, settleChainId, settleToken, funder, merchant, serviceKey, upstreamKind; upstreamRef may differ (replace-invoice).",
+  "chainInvariantFields": [
+    "env",
+    "intentsOrderId",
+    "rewardsOrderId",
+    "creditId",
+    "creditAtomic",
+    "principalAtomic",
+    "feeAtomic",
+    "dueAtomic",
+    "payChainId",
+    "payToken",
+    "settleChainId",
+    "settleToken",
+    "funder",
+    "merchant",
+    "serviceKey",
+    "upstreamKind"
+  ],
+  "maxChain": 2
+}

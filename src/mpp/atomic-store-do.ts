@@ -67,6 +67,8 @@
  * version bump and value write either both persist or neither does).
  */
 
+import { doAuth401, doCreateUnknown, doListCreateUnknown, doAbandonPending, doListAbandons, doListForHuman, doClearStep, doRedriveDone, doListHeld, doMarkSigned, doOutcomeRecorded, doReadChain, doReadCounters, doReadGrant, doReadListed, doRelease, doReplaceCommit, doReserve } from '../referral/subsidy-reservation'
+
 export class AtomicStoreDO implements DurableObject {
   private readonly storage: DurableObjectStorage
 
@@ -106,6 +108,64 @@ export class AtomicStoreDO implements DurableObject {
 
     if (url.pathname === '/gate') {
       return this.handleGate(body)
+    }
+
+    // ROZO Referral B3 subsidy caps + voucher single use
+    // (src/referral/subsidy-reservation.ts). Additive routes on the same class:
+    // no new Durable Object class or migration.
+    if (url.pathname === '/referral-subsidy/reserve') {
+      return Response.json(await doReserve(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/release') {
+      return Response.json(await doRelease(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/auth401') {
+      return Response.json(await doAuth401(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/create-unknown') {
+      return Response.json(await doCreateUnknown(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/create-unknowns') {
+      return Response.json(await doListCreateUnknown(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/list') {
+      return Response.json(await doListForHuman(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/abandon-pending') {
+      return Response.json(await doAbandonPending(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/abandons') {
+      return Response.json(await doListAbandons(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/redrive-done') {
+      return Response.json(await doRedriveDone(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/replace-commit') {
+      return Response.json(await doReplaceCommit(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/chain') {
+      return Response.json(await doReadChain(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/clear-step') {
+      return Response.json(await doClearStep(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/listed') {
+      return Response.json(await doReadListed(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/outcome-recorded') {
+      return Response.json(await doOutcomeRecorded(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/held') {
+      return Response.json(await doListHeld(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/mark-signed') {
+      return Response.json(await doMarkSigned(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/grant') {
+      return Response.json(await doReadGrant(this.storage, body))
+    }
+    if (url.pathname === '/referral-subsidy/read') {
+      return Response.json(await doReadCounters(this.storage, body))
     }
 
     return new Response('Not Found', { status: 404 })

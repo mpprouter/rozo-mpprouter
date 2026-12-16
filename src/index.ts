@@ -1,4 +1,6 @@
 import { giftRoute, scheduleGiftCards } from './gift-cards/ledger'
+import { referralSubsidyEnabled } from './referral/subsidy-config'
+import { sweepHeldSubsidyReservations } from './routes/webhook'
 import { purchaseRoute } from './gift-cards/purchase-route'
 import type { GiftEnv } from './gift-cards/auth'
 export { GiftCardLedger } from './gift-cards/ledger'
@@ -497,6 +499,13 @@ export interface Env extends GiftEnv {
   // (missing or unknown = "off"): see xmrBetaMode in routes/xmr-beta-store.ts
   // and the README operating rule. Low-risk config, lives in ROUTER_CONFIG_JSON.
   XMR_BETA_MODE?: string
+  // ROZO Referral B3 gift-credit orders (src/referral/). The Coinbase order
+  // binding gate relaxes "invoice <= order destination" by a voucher's
+  // creditAtomic only when this is exactly "true" AND
+  // REFERRAL_SUBSIDY_CONFIG_JSON parses (keys, env, caps; every cap defaults
+  // to 0 = refuse). Missing / anything else: no voucher is ever read.
+  REFERRAL_SUBSIDY_PAY_ENABLED?: string
+  REFERRAL_SUBSIDY_CONFIG_JSON?: string
   // Memo-free Stellar USDC on create-invoice (routes/stellar-dedicated-create.ts).
   // "on" (exactly) lets a caller ask for a dedicated deposit address with the
   // top-level body field stellarPayinMode: "dedicated_address"; anything else
@@ -901,6 +910,9 @@ export default {
     // alert on payouts that never reached pay-invoice, and report delivery to
     // Rozo. Reads Coinbase only; never calls pay-invoice.
     ctx.waitUntil(sweepCoinbaseFulfillments(env))
+    // ROZO Referral B3: held subsidy reservations and pending record-outcome.
+    // Pay flag off (the default): nothing runs, no outbound call.
+    if (referralSubsidyEnabled(env)) ctx.waitUntil(sweepHeldSubsidyReservations(env, { olderThanMs: 15 * 60_000, limit: 20 }))
     // Bitrefill funder model: resolve `paying` / `pay_invoice_unknown` (and
     // re-read manual_review records that came from an unknown outcome) from
     // USDC.authorizationState(funder, nonce), and report delivery. Never sends

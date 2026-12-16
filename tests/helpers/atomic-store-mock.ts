@@ -148,10 +148,13 @@ class InMemoryStorage {
   }
 
   // Unused stubs required by the type
-  async list<T>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>> {
+  async list<T>(options?: { prefix?: string; limit?: number; startAfter?: string }): Promise<Map<string, T>> {
     const out = new Map<string, T>()
-    for (const [key, value] of this.store) {
+    // Real DO storage lists in key order and supports startAfter (used by paged listings).
+    for (const key of [...this.store.keys()].sort()) {
+      const value = this.store.get(key)
       if (options?.prefix && !key.startsWith(options.prefix)) continue
+      if (options?.startAfter !== undefined && key <= options.startAfter) continue
       out.set(key, value as T)
       if (out.size >= (options?.limit ?? Number.POSITIVE_INFINITY)) break
     }

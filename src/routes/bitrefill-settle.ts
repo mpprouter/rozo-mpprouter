@@ -21,6 +21,7 @@
  *     The nonce is deterministic per invoice, so even a manual re-pay (direct
  *     admin call to pay-invoice, private ops runbook) can never execute twice.
  */
+import { orderCarriesReferralMarker } from '../referral/subsidy-gate'
 import type { Env } from '../index'
 import { alertSinkConfigured, sendAlert } from '../utils/alert'
 import { redactForAlert } from '../utils/alert-redaction'
@@ -485,6 +486,11 @@ export async function settleBitrefillFunderEvent(
   }
 
   const check = await verifyBitrefillOrder(env, plId, rozoPaymentId)
+  // ROZO Referral B3: an order carrying a referral marker is paid only through
+  // the Coinbase voucher path; gift cards are deferred. Refused before any call.
+  if (check.ok && orderCarriesReferralMarker(check.order)) {
+    return refuse({ ok: false, kind: 'managed_not_attested', reason: 'SUBSIDY_REQUIRED' })
+  }
   if (check.ok) {
     // The verified order decides: marker present = attestation mandatory
     // (allowlisted or not); it must be the same marker as any seen earlier.

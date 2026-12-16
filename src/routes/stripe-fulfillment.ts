@@ -17,6 +17,7 @@
 // `invoice-fulfillment:<plId>` and its own state machine. Stripe records use a
 // separate provider-qualified namespace so the two never collide.
 
+import { orderCarriesReferralMarker } from '../referral/subsidy-gate'
 import type { Env } from '../index'
 import {
   BASE_FUNDER_ADDRESS,
@@ -1099,6 +1100,15 @@ export async function handleStripeWebhookEvent(
       return { ok: true, provider: 'stripe_crypto', deferred: 'funder_tier_order_unreadable', retryable: true }
     }
     tierOrder = order
+    // ROZO Referral B3: an order carrying a referral marker is paid only
+    // through the Coinbase voucher path. Nothing claimed or signed.
+    if (orderCarriesReferralMarker(order)) {
+      await finalizeClaim(env, invoiceKey, orderId, nowIso, 'manual_review', {
+        failureReason: 'SUBSIDY_REQUIRED: order carries a referral marker (nothing signed)',
+        event: { kind: 'referral_marker_refused', detail: { reason: 'SUBSIDY_REQUIRED' } },
+      })
+      return { ok: true, provider: 'stripe_crypto', status: 'manual_review' }
+    }
   }
   const funder = resolvePayingFunder(env, 'stripe', invoiceAtomic, receiver)
   if (!funder.ok) {
