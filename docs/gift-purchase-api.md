@@ -447,9 +447,10 @@ The order is the ordinary one: the supplier bill is opened first and one Intents
 order `bitrefill_<bill>` pays the funder wallet. The TRON/TON option then gives
 that order one address and one exact amount (`src/gift-cards/alpha-coins.ts`).
 
-- On TRON a `network_fee` is added on the paying side and shown on the quote and
-  on the order: 1%, at least 0.30 USD. USDT on TON has none, and the field is
-  absent. A USDT amount is rounded up to the next cent. The order shows the fee
+- For USDT on TRON a `network_fee` is added on the paying side and shown on the
+  quote and on the order: 1%, at least 0.30 USD. USDT on TON and TRX have none,
+  and the field is absent. TRX carries 1% in the exchange rate, like every
+  native coin. A USDT amount is rounded up to the next cent. The order shows the fee
   the payment rail charges. If that is more than the quote said, the order is
   closed before an address is shown.
 - `pay_by` is at least 10 minutes before the bill expires; after it the address

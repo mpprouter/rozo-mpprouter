@@ -19,7 +19,7 @@ type Source = { chainId: string; tokenSymbol: string }
 type AlphaCoin = Source & { network: 'tron' | 'ton'; flag: 'GIFT_TRON_USDT_ENABLED' | 'GIFT_TRX_ENABLED' | 'GIFT_TON_USDT_ENABLED'; feeBps: bigint; minFee: bigint }
 export const ALPHA_COINS: readonly AlphaCoin[] = [
   { chainId: '728126428', tokenSymbol: 'USDT', network: 'tron', flag: 'GIFT_TRON_USDT_ENABLED', feeBps: 100n, minFee: 300_000n },
-  { chainId: '728126428', tokenSymbol: 'TRX', network: 'tron', flag: 'GIFT_TRX_ENABLED', feeBps: 100n, minFee: 300_000n },
+  { chainId: '728126428', tokenSymbol: 'TRX', network: 'tron', flag: 'GIFT_TRX_ENABLED', feeBps: 0n, minFee: 0n },
   { chainId: '1600', tokenSymbol: 'USDT', network: 'ton', flag: 'GIFT_TON_USDT_ENABLED', feeBps: 0n, minFee: 0n },
 ]
 export const alphaCoin = (s: Source): AlphaCoin | undefined => ALPHA_COINS.find(c => c.chainId === s.chainId && c.tokenSymbol === s.tokenSymbol)
@@ -69,7 +69,12 @@ export async function holdTron(tx: DurableObjectTransaction, s: Source, t: numbe
   return held.length >= GIFT_TRON_HELD_MAX
 }
 
-/** Added on the paying side: on TRON 1%, at least 0.30 USD. USDT on TON adds nothing, like every other stablecoin (the OpenRouter checkout keeps its own rule). */
+/**
+ * Added on the paying side: for USDT on TRON 1%, at least 0.30 USD. USDT on TON
+ * adds nothing, like every other stablecoin. TRX adds nothing either: like every
+ * native coin it carries 1% in the exchange rate. (The OpenRouter checkout keeps
+ * its own rule for all three.)
+ */
 export function alphaNetworkFee(coin: AlphaCoin, total: bigint): bigint {
   const fee = (total * coin.feeBps + 9_999n) / 10_000n
   return fee > coin.minFee ? fee : coin.minFee
@@ -108,9 +113,9 @@ export async function openAlphaPayment(env: GiftEnv, o: { source: Source; intent
   if (data.expired === true || expiresAt <= t) return { kind: 'refused', reason: 'OPTION_EXPIRED' }
   // Never more than the quote said. grossUsd is the amount to pay, rounded up:
   // USDT to the next cent. For TRX it is the coin amount at the low price, so it
-  // also carries the price margin every native coin has (1%) and up to one 0.1
-  // TRX step.
-  const asked = total + fee, most = coin.tokenSymbol === 'TRX' ? asked + asked / 50n + 100_000n : (asked + 9_999n) / 10_000n * 10_000n
+  // carries the price margin every native coin has (1%) and up to one 0.1 TRX
+  // step (allowed here as 0.10 USD). A fee on top of that closes the order.
+  const asked = total + fee, most = coin.tokenSymbol === 'TRX' ? asked + asked / 100n + 100_000n : (asked + 9_999n) / 10_000n * 10_000n
   const gross = typeof data.grossUsd === 'number' && Number.isFinite(data.grossUsd) ? BigInt(Math.round(data.grossUsd * 1e6)) : null
   if (gross === null || gross < total || gross > most) return { kind: 'refused', reason: 'FEE_CHANGED' }
   const charged = (gross < asked ? gross : asked) - total
