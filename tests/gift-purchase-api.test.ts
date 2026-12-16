@@ -2114,6 +2114,14 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
     expect(await run('200', '20.78580098')).toEqual(paid)
     expect(await run('200', '20.78580097')).toEqual(review)
     expect(await run('52', '20.79')).toEqual(review)
+    // ZEC without its own floor upstream still needs the full amount.
+    const z = await open({ ...ON, GIFT_SHORTFALL_BPS: '200' })
+    z.intents.zecRow = { amount: '0.05', minAcceptedAmount: undefined }
+    const q = await ask(z, { chainId: '9133', tokenSymbol: 'ZEC' })
+    const o = await z.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    const row = z.rowOf(o.json.order_id)
+    payin(row, { received: '0.0499' })
+    expect((await z.api('GET', '/v1/orders/' + o.json.order_id)).json.case_reason).toBe('UNDERPAID')
   })
 
   it('a Lightning order shows its invoice in BTC, and only an invoice for exactly that amount', async () => {
