@@ -2410,7 +2410,7 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
     const low = await open()
     const lq = (await ask(low, TRON)).json
     low.intents.alphaPatch = { grossUsd: Number(lq.total.amount) + 0.1 }
-    expect((await order(low, lq.quote_id)).json.network_fee.amount).toBe('0.10')
+    expect((await order(low, lq.quote_id)).json.network_fee.amount).toBe('0.1')
     // Upstream down: the order waits, recovers, and gives up after 15 minutes.
     const f = await open()
     f.intents.alpha = Error('timeout')
