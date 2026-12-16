@@ -45,11 +45,21 @@ export function giftXlmOpen(env: GiftEnv): boolean {
 export function giftXlmRequested(env: GiftEnv, url: URL): boolean {
   return giftXlmOpen(env) && betaParamSymbols(url).has('xlm')
 }
-/** Transparent ZEC is open for gift cards on this deployment. Custody rail only: the near rail needs a longer-lived invoice than Bitrefill issues. */
+/**
+ * Transparent ZEC can be ordered on this deployment. Custody rail only: the near
+ * rail needs a longer-lived invoice than Bitrefill issues. GIFT_ZEC_ENABLED:
+ * "true" = offered to everyone, "beta" = offered only to requests that carry
+ * ?beta=zec (the chat backend adds it for test pages), anything else = off.
+ */
 export function giftZecOpen(env: GiftEnv): boolean {
   const e = env as { NATIVE_SOURCES_BETA?: string; ZEC_RAIL?: string }
-  return env.GIFT_ZEC_ENABLED === 'true' && parseBetaNativeSources(e.NATIVE_SOURCES_BETA).has(ZEC_KEY) && parseZecRail(e.ZEC_RAIL) === 'custody'
+  return (env.GIFT_ZEC_ENABLED === 'true' || env.GIFT_ZEC_ENABLED === 'beta') && parseBetaNativeSources(e.NATIVE_SOURCES_BETA).has(ZEC_KEY) && parseZecRail(e.ZEC_RAIL) === 'custody'
 }
+/** ... and this request is offered it. */
+export function giftZecOffered(env: GiftEnv, marked: boolean): boolean {
+  return giftZecOpen(env) && (env.GIFT_ZEC_ENABLED === 'true' || marked)
+}
+export const giftZecMarked = (url: URL): boolean => betaParamSymbols(url).has('zec')
 /** Approved catalog products (browse), any brand. Empty on invalid config. */
 export function catalogProducts(env: GiftEnv): ApprovedProduct[] {
   return approvedCatalogProducts(env.GIFT_BITREFILL_PRODUCTS_JSON) ?? []

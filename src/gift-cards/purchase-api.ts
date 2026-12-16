@@ -39,7 +39,7 @@ import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
   pilotConfig, type PilotInvoice, type PilotSupplier,
 } from './pilot'
-import { catalogProducts, catalogPublic, funderPrecheck, giftXlmOpen, giftXlmRequested, giftZecOpen, purchaseProductIds } from './purchase-config'
+import { catalogProducts, catalogPublic, funderPrecheck, giftZecMarked, giftXlmOpen, giftXlmRequested, giftZecOffered, giftZecOpen, purchaseProductIds } from './purchase-config'
 import {
   DELEGATION_RATE_LIMIT, DELEGATION_RATE_WINDOW_MS, createDelegation, delegationView, listDelegations,
   parseDelegationBody, resolveDelegation, revokeDelegation, type DelegationRecord, type DelegationScope,
@@ -165,20 +165,21 @@ function solanaDecimals(symbol: string, mint: unknown): number | undefined {
 const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase()
 const absent = (v: unknown) => v === undefined || v === null || v === ''
 
-/** Open native coins for a gift purchase: NATIVE_SOURCES, ZEC while giftZecOpen, plus XLM when the caller established giftXlmRequested / giftXlmOpen. */
-const giftNatives = (env: { NATIVE_SOURCES?: string }, xlm: boolean) => {
+/** Open native coins for a gift purchase: NATIVE_SOURCES, plus the coins this request is offered. */
+type Offer = { xlm: boolean; zec: boolean }
+const giftNatives = (env: { NATIVE_SOURCES?: string }, offer: Offer) => {
   const out = parseNativeSources(env.NATIVE_SOURCES)
-  if (xlm) out.add(XLM_KEY)
-  if (giftZecOpen(env as GiftEnv)) out.add(ZEC_KEY)
+  if (offer.xlm) out.add(XLM_KEY)
+  if (offer.zec) out.add(ZEC_KEY)
   return out
 }
-/** Sources this merchant accepts: the funder model's restrictions (no Celo, on-chain BTC, OpenRouter-only LTC / DOGE / BCH; ZEC only while giftZecOpen). */
-export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, xlm = false): Record<string, string[]> {
-  const all = supportedSources(STABLE_SOURCES, giftNatives(env, xlm))
+/** Sources this merchant accepts: the funder model's restrictions (no Celo, on-chain BTC, OpenRouter-only LTC / DOGE / BCH; ZEC only while offered). */
+export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, offer: Offer = { xlm: false, zec: false }): Record<string, string[]> {
+  const all = supportedSources(STABLE_SOURCES, giftNatives(env, offer))
   const out: Record<string, string[]> = {}
   for (const [chain, tokens] of Object.entries(all)) {
     if (chain === CELO_CHAIN) continue
-    const t = tokens.filter(s => (s !== 'ZEC' || giftZecOpen(env)) && !isBtcOnchain(chain, s) && !isOpenRouterOnlyNativeSource(chain, s))
+    const t = tokens.filter(s => (s !== 'ZEC' || offer.zec) && !isBtcOnchain(chain, s) && !isOpenRouterOnlyNativeSource(chain, s))
     if (t.length) out[chain] = t
   }
   out.lightning = ['BTC']
@@ -192,10 +193,12 @@ const ZEC_ORDER_WINDOW_MS = 5 * 60_000
 const ZEC_SEEN_GRACE_MS = 3 * 60_000
 /** The custody rail refuses less than 5 USD; say so before an order exists. */
 const ZEC_MIN_ATOMIC = 5_000_000n
-/** The smallest ZEC amount upstream settles for this order (its stated tolerance), bounded to 3% below the shown amount. */
+/** The smallest ZEC amount a card is delivered for: upstream's stated tolerance, never more than 2% below the shown amount (upstream allows about 1 USD, 5% of a 20 USD card). */
 export function zecMinAmount(row: any): string | undefined {
   const want = exactDecimal(row?.source?.amount), least = exactDecimal(row?.source?.minAcceptedAmount)
-  return want !== null && least !== null && least <= want && least * 100n >= want * 97n ? String(row.source.minAcceptedAmount) : undefined
+  if (want === null || least === null || least <= 0n || least > want) return undefined
+  const floor = (want * 98n + 99n) / 100n
+  return decimalString(least > floor ? least : floor)
 }
 
 /** Buyer-visible stages from the order record (four separately evidenced stages). */
@@ -261,9 +264,9 @@ export class PurchaseLedger {
     const url = new URL(req.url)
     if (route === '/catalog' && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalog(ctx, url.searchParams))
     const detail = route.match(/^\/catalog\/([a-z0-9][a-z0-9_-]{0,127})$/)
-    if (detail && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalogDetail(ctx, detail[1], giftXlmRequested(this.env, url)))
+    if (detail && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalogDetail(ctx, detail[1], this.offer(url)))
     if (ctx.kind === 'anon') return perr(401, 'UNAUTHENTICATED')
-    if (route === '/quotes' && method === 'POST') return this.scoped(ctx, 'quote', () => this.quote(ctx, body, giftXlmRequested(this.env, url)))
+    if (route === '/quotes' && method === 'POST') return this.scoped(ctx, 'quote', () => this.quote(ctx, body, this.offer(url)))
     if (route === '/orders' && method === 'POST') return this.scoped(ctx, 'order:create', () => this.createOrder(ctx, req.headers.get('idempotency-key') ?? '', body))
     if (route === '/orders' && method === 'GET') return this.scoped(ctx, 'order:read', () => this.listOrders(ctx))
     const one = route.match(/^\/orders\/([a-f0-9-]{36})$/)
@@ -603,7 +606,11 @@ export class PurchaseLedger {
     const next = start + items.length
     return pjson({ items, total, next_cursor: next < total ? String(next) : null })
   }
-  private async catalogDetail(ctx: Ctx, productId: string, xlm: boolean): Promise<Response> {
+  private offer(url: URL): Offer {
+    return { xlm: giftXlmRequested(this.env, url), zec: giftZecOffered(this.env, giftZecMarked(url)) }
+  }
+
+  private async catalogDetail(ctx: Ctx, productId: string, offer: Offer): Promise<Response> {
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
     let p = catalogProducts(this.env).find(x => x.product_id === productId)
@@ -613,7 +620,7 @@ export class PurchaseLedger {
     const packages = d?.detail.packages ?? []
     const max = pilotConfig(this.env)?.maxFaceAtomic
     const purchasable = packages.filter(x => p.face_currency !== 'USD' || max === undefined || parseUsdcAtomic(x.face_amount) <= max)
-    const sources = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, xlm)
+    const sources = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, offer)
     const source = {
       type: 'object', required: ['chainId', 'tokenSymbol'], additionalProperties: false,
       properties: { chainId: { type: 'string', enum: Object.keys(sources) }, tokenSymbol: { type: 'string' }, intent: { const: 'stellar_payin_contracts', description: 'Only for Stellar USDC contract payments.' } },
@@ -661,13 +668,13 @@ export class PurchaseLedger {
   }
 
   // ── Quotes ─────────────────────────────────────────────────────────────────
-  private async checkSource(raw: unknown, xlm: boolean): Promise<{ ok: true; source: Source } | { ok: false }> {
+  private async checkSource(raw: unknown, offer: Offer): Promise<{ ok: true; source: Source } | { ok: false }> {
     const s = raw as Record<string, unknown> | undefined
     if (!s || typeof s !== 'object' || typeof s.chainId !== 'string' || typeof s.tokenSymbol !== 'string') return { ok: false }
     const { resolveSource } = await import('../routes/create-invoice')
-    const r = resolveSource({ chainId: s.chainId, tokenSymbol: s.tokenSymbol }, giftNatives(this.env as { NATIVE_SOURCES?: string }, xlm))
+    const r = resolveSource({ chainId: s.chainId, tokenSymbol: s.tokenSymbol }, giftNatives(this.env as { NATIVE_SOURCES?: string }, offer))
     if (!r.resolved) return { ok: false }
-    const allowed = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, xlm)
+    const allowed = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, offer)
     const chainId = r.resolved.chainId, tokenSymbol = r.resolved.tokenSymbol
     if (!allowed[chainId]?.includes(tokenSymbol)) return { ok: false }
     if (s.intent !== undefined) {
@@ -696,7 +703,7 @@ export class PurchaseLedger {
     })
   }
 
-  private async quote(ctx: Ctx, b: Record<string, unknown>, xlm: boolean): Promise<Response> {
+  private async quote(ctx: Ctx, b: Record<string, unknown>, offer: Offer): Promise<Response> {
     // Custom amounts on: exactly one of package_id and face_amount. Off: the
     // request rules are exactly as before (face_amount is an unknown field).
     const custom = customAmountEnabled(this.env)
@@ -715,8 +722,8 @@ export class PurchaseLedger {
     let product = products.find(p => p.product_id === b.product_id)
     if (!product) { const o = await this.openListed(b.product_id); if (o) product = openProductOf(o) }
     if (!product) return perr(422, 'INPUT_REQUIRED', { fields: ['product_id'], allowed: { product_id: products.map(p => p.product_id) } })
-    const src = await this.checkSource(b.source, xlm)
-    if (!src.ok) return perr(422, 'UNSUPPORTED_SOURCE', { fields: ['source'], allowed: allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, xlm) })
+    const src = await this.checkSource(b.source, offer)
+    if (!src.ok) return perr(422, 'UNSUPPORTED_SOURCE', { fields: ['source'], allowed: allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, offer) })
     const source = src.source, packageId = byFace ? '' : b.package_id as string
     const requestedFace = byFace ? canonicalFace(b.face_amount, '') : null
     // Funder-only precheck BEFORE any eligibility call, slot, invoice or
@@ -1151,7 +1158,7 @@ export class PurchaseLedger {
     const zec = isZec(o.source)
     const lock = xlm || zec ? Date.parse(String(row?.quoteExpiresAt ?? '')) : NaN
     // Transparent ZEC: one t1 address per order, 8 decimals, never a memo.
-    if (zec && (!(absent(src.tokenAddress) || src.tokenAddress === 'native') || !/^t1[1-9A-HJ-NP-Za-km-z]{33}$/.test(src.receiverAddress) ||
+    if (zec && (!(absent(src.tokenAddress) || src.tokenAddress === 'native' || src.tokenAddress === 'ZEC') || !/^t1[1-9A-HJ-NP-Za-km-z]{33}$/.test(src.receiverAddress) ||
         memo || !/^\d+(?:\.\d{1,8})?$/.test(String(src.amount)) || !Number.isFinite(lock)))
       return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     if (xlm && (!(absent(src.tokenAddress) || src.tokenAddress === 'native' || src.tokenAddress === 'XLM') || !StrKey.isValidEd25519PublicKey(src.receiverAddress) ||
