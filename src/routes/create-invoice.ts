@@ -1,5 +1,6 @@
 import { SOLANA_STABLE_MINTS } from './native-sources'
 import type { Env } from '../index'
+import { dedicatedCreateRegion, probeRegion, withRegion } from './intents-region'
 import { dedicatedFallbackReason, STELLAR_PAYIN_MODE_DEDICATED, wantsStellarDedicated, withoutDedicated } from './stellar-dedicated-create'
 import {
   BASE_FUNDER_ADDRESS,
@@ -2352,6 +2353,9 @@ async function handleCreateInvoiceTimed(
       source,
       payinIntent,
     )
+  // Dedicated creates only, default off (routes/intents-region.ts). Started
+  // here so it runs while the quote is fetched; never rejects.
+  const createRegionProbe = stellarDedicated ? probeRegion(dedicatedCreateRegion(env)) : null
 
   // Optional `keepExistingSource`. Only the literal boolean `true` turns it on;
   // any other value (absent, false, "true", 1, null) is ignored, like the other
@@ -3729,13 +3733,16 @@ async function handleCreateInvoiceTimed(
         },
   }
 
+  // Before the fence, so the write still starts right after its check.
+  const createUrl = withRegion(ROZO_INTENTS_URL, createRegionProbe ? await createRegionProbe : null)
+
   // XMR fencing (modes on / draining only; no fence otherwise).
   const createSignal = fence ? await fenceBeforeWrite(env, fence) : undefined
   if (createSignal === null) return writeFenceLostResponse(linkId)
 
   let intentsResp: Response
   try {
-    intentsResp = await fetch(ROZO_INTENTS_URL, {
+    intentsResp = await fetch(createUrl, {
       method: 'POST',
       headers: withForwardedClientHint(
         {

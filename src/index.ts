@@ -502,6 +502,10 @@ export interface Env extends GiftEnv {
   // top-level body field stellarPayinMode: "dedicated_address"; anything else
   // ignores that field. Low-risk config, lives in ROUTER_CONFIG_JSON.
   STELLAR_DEDICATED_CREATE_INVOICE?: string
+  // Region id for that dedicated create only (routes/intents-region.ts), used
+  // after a live probe. "off", missing or malformed = no region. Low-risk
+  // config, lives in ROUTER_CONFIG_JSON.
+  STELLAR_DEDICATED_CREATE_REGION?: string
   // ChangeNOW partner API key (Worker secret of exactly this name). Absent =
   // ChangeNOW is simply unavailable and Wagyu alone is quoted.
   CHANGENOWAPI_KEY?: string

@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { dedicatedFallbackReason, PRE_ROW_DEDICATED_REFUSALS, wantsStellarDedicated, withoutDedicated } from '../src/routes/stellar-dedicated-create'
+import { dedicatedCreateRegion, probeRegion, withRegion } from '../src/routes/intents-region'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 
@@ -32,11 +33,17 @@ function makeEnv(extra: Record<string, string> = {}): Env {
 let creates: any[] = []
 let createSignals: boolean[] = []
 let createAnswers: Array<() => Response> = []
+let createUrls: string[] = []
+let probes: Array<{ url: string; init: any }> = []
+let probeAnswer: () => Response | Promise<Response> = () => new Response(null, { status: 204 })
 
 function installFetchMock() {
   creates = []
   createSignals = []
   createAnswers = []
+  createUrls = []
+  probes = []
+  probeAnswer = () => new Response(null, { status: 204 })
   vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
     const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     if (u.includes('/quote-invoice')) {
@@ -45,7 +52,12 @@ function installFetchMock() {
     if (u.includes('/payments/order/')) {
       return new Response('{"error":{"code":"paymentNotFound","message":"Payment not found"}}', { status: 404 })
     }
+    if (u.includes('/payment-api') && init?.method === 'OPTIONS') {
+      probes.push({ url: u, init })
+      return probeAnswer()
+    }
     if (u.includes('/payment-api') && init?.method === 'POST') {
+      createUrls.push(u)
       creates.push(JSON.parse(String(init?.body ?? '{}')))
       createSignals.push(!!init?.signal)
       const next = createAnswers.shift()
@@ -194,5 +206,93 @@ describe('create-invoice', () => {
     const r = await create({ ...base, stellarPayinMode: 'dedicated_address' }, ON)
     expect(creates).toHaveLength(1)
     expect(r.status).not.toBe(200)
+  })
+})
+
+describe('STELLAR_DEDICATED_CREATE_REGION', () => {
+  const R = 'us-east-1'
+  const PINNED = { ...ON, STELLAR_DEDICATED_CREATE_REGION: R }
+  const from = (region: string, status = 204) => () => new Response(null, { status, headers: { 'x-sb-edge-region': region } })
+  const dedicated = { ...base, stellarPayinMode: 'dedicated_address' }
+  const PLAIN = 'https://intentapiv4.rozo.ai/functions/v1/payment-api/'
+
+  it('reads a region id; off, unset and malformed values mean no region', () => {
+    expect(dedicatedCreateRegion({ STELLAR_DEDICATED_CREATE_REGION: ' us-east-1 ' })).toBe(R)
+    for (const v of [undefined, '', 'off', 'on', 'true', 'US-EAST-1', 'us-east-1&x=1', 'us-east']) {
+      expect(dedicatedCreateRegion({ STELLAR_DEDICATED_CREATE_REGION: v })).toBeNull()
+    }
+    expect(withRegion(PLAIN, null)).toBe(PLAIN)
+    expect(withRegion(PLAIN, R)).toBe(`${PLAIN}?forceFunctionRegion=us-east-1`)
+  })
+
+  it('off: no probe, the create URL is unchanged', async () => {
+    for (const env of [ON, { ...ON, STELLAR_DEDICATED_CREATE_REGION: 'off' }]) await create(dedicated, env)
+    expect(probes).toHaveLength(0)
+    expect(createUrls).toEqual([PLAIN, PLAIN])
+  })
+
+  it('on and the region answers: the dedicated create carries it; the probe is a keyless OPTIONS', async () => {
+    probeAnswer = from(R)
+    const r = await create(dedicated, PINNED)
+    expect(r.status).toBe(200)
+    expect(createUrls).toEqual([`${PLAIN}?forceFunctionRegion=us-east-1`])
+    expect(probes).toHaveLength(1)
+    expect(probes[0].url).toContain('forceFunctionRegion=us-east-1')
+    expect(probes[0].init.headers).toBeUndefined()
+    expect(probes[0].init.body).toBeUndefined()
+  })
+
+  it('any other create: no probe and no region', async () => {
+    probeAnswer = from(R)
+    await create(base, PINNED)
+    await create({ payment_id: 'paymentSession_ded_test', source: { chainId: '8453', tokenSymbol: 'USDC' }, stellarPayinMode: 'dedicated_address' }, PINNED)
+    expect(probes).toHaveLength(0)
+    expect(createUrls).toEqual([PLAIN, PLAIN])
+  })
+
+  it.each([
+    ['another region answered', from('eu-west-1')],
+    ['no region header', () => new Response(null, { status: 204 })],
+    ['region error', from(R, 503)],
+    ['network error', () => Promise.reject(new Error('down'))],
+    ['probe timeout', () => Promise.reject(new DOMException('t', 'TimeoutError'))],
+  ])('region not usable (%s): one create without a region, order created', async (_n, answer) => {
+    probeAnswer = answer
+    const r = await create(dedicated, PINNED)
+    expect(r.status).toBe(200)
+    expect(createUrls).toEqual([PLAIN])
+    expect(creates[0].source.stellarPayinMode).toBe('dedicated_address')
+  })
+
+  it('a hanging probe is cut by its own timeout', async () => {
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(AbortSignal.abort(new DOMException('t', 'TimeoutError')))
+    const seen: any[] = []
+    const hang = ((_u: string, init: any) => {
+      seen.push(init.signal)
+      return init.signal.aborted ? Promise.reject(init.signal.reason) : new Promise(() => {})
+    }) as unknown as typeof fetch
+    expect(await probeRegion(R, hang)).toBeNull()
+    expect(seen).toHaveLength(1)
+  })
+
+  it.each([
+    ['network error', {}, () => { throw new Error('reset') }, 502],
+    ['timeout under the checkout lock', { XMR_BETA_MODE: 'on' }, () => { throw new DOMException('t', 'TimeoutError') }, 503],
+    ['gateway error', {}, () => new Response('bad gateway', { status: 502 }), 502],
+  ])('unknown outcome of a create with a region (%s): never sent again', async (_n, extra, answer, status) => {
+    probeAnswer = from(R)
+    createAnswers.push(answer as () => Response)
+    const r = await create(dedicated, { ...PINNED, ...extra })
+    expect(r.status).toBe(status)
+    expect(creates).toHaveLength(1)
+  })
+
+  it('a proven refusal before any order: the shared-address retry carries no region', async () => {
+    probeAnswer = from(R)
+    createAnswers.push(refusal('stellarDedicatedAddressCapacity'))
+    const r = await create(dedicated, PINNED)
+    expect(r.status).toBe(200)
+    expect(createUrls).toEqual([`${PLAIN}?forceFunctionRegion=us-east-1`, PLAIN])
+    expect(creates[1].source.stellarPayinMode).toBeUndefined()
   })
 })

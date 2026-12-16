@@ -54,6 +54,8 @@ const MOVED: Record<string, string> = {
   PLAYGROUND_CHANNEL_WASM_HASH: 'd6717aa80e0a1e6f5e6e6b5a8a4c00219ecbd1d3c5be61a44134324dd56e7df2',
   // Added 2026-12-16 directly in ROUTER_CONFIG_JSON (#455).
   STELLAR_DEDICATED_CREATE_INVOICE: 'on',
+  // Added 2026-12-16 directly in ROUTER_CONFIG_JSON, default off.
+  STELLAR_DEDICATED_CREATE_REGION: 'off',
 }
 
 // Money caps and the fee in these groups stay individual [vars] on purpose.
