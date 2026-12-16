@@ -50,7 +50,7 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_OPEN_CATALOG_DENYLIST` | Comma-separated product ids never listed or sold from the open catalog. Empty by default. Pinned products are not affected. |
 | `GIFT_CUSTOM_AMOUNT_ENABLED` | Exactly `"true"`: custom face amounts on supplier ranges (below). Anything else: fixed packages only, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 | `GIFT_XLM_ENABLED` | Exactly `"true"`: native Stellar XLM may pay a gift card (below). Anything else: XLM is refused and never listed. On in `wrangler.toml` since 2026-12-16 (founder). |
-| `GIFT_ZEC_ENABLED` | Exactly `"true"`: transparent ZEC may pay a gift card (below). Anything else: ZEC is refused and never listed. |
+| `GIFT_ZEC_ENABLED` | `"true"`: transparent ZEC may pay a gift card (below). `"beta"`: only for requests with `beta=zec`, which the chat backend adds for test pages. Anything else: ZEC is refused and never listed. |
 
 Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `brand: "STEAM"` with US/USD; Steam is NOT in the production list),
@@ -226,7 +226,7 @@ and claim as before.
 ## Transparent ZEC
 
 Same order ledger and settlement as the other coins. Offered, without a query
-flag, only when all three hold: `GIFT_ZEC_ENABLED` is `"true"`, `ZEC@9133` is
+flag, only when all three hold: `GIFT_ZEC_ENABLED` is `"true"` (or `"beta"` on a marked request), `ZEC@9133` is
 listed in `NATIVE_SOURCES_BETA`, and `ZEC_RAIL` is `"custody"`. The public
 Bitrefill create never accepts ZEC.
 
@@ -238,8 +238,8 @@ Bitrefill create never accepts ZEC.
   second payment while one is on its way, and waits 3 minutes after `pay_by`
   for a payment sent at the last moment. A payment first seen before the lock
   ends is accepted if it confirms at least 10 minutes before the bill expires.
-- Amount: accepted from the order's own `minAcceptedAmount` (ignored when more
-  than 2% below the shown amount). Below 5 USD the quote is `indicative` with
+- Amount: accepted from the order's own `minAcceptedAmount`, but never more
+  than 2% below the shown amount. Below 5 USD the quote is `indicative` with
   reason `below_source_minimum`.
 - Short, late or unmatched payments go to review; the bill is not paid and
   nothing is refunded automatically. No refund address is collected.

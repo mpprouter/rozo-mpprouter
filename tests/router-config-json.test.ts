@@ -43,7 +43,7 @@ const MOVED: Record<string, string> = {
   // Added 2026-12-15: custom face amounts on supplier ranges (founder).
   GIFT_CUSTOM_AMOUNT_ENABLED: 'true',
   GIFT_XLM_ENABLED: 'true',
-  GIFT_ZEC_ENABLED: 'false',
+  GIFT_ZEC_ENABLED: 'beta',
   // Added 2026-12-09: XMR Beta mode switch, off until the launch is approved.
   XMR_BETA_MODE: 'on',
   PLAYGROUND_ENABLED: 'true',

@@ -2030,6 +2030,38 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
     expect((await ask(f, { chainId: '9000', tokenSymbol: 'BTC' })).status).toBe(422)
   })
 
+  it('"beta" offers ZEC only to marked requests; the order itself needs no marker', async () => {
+    const f = await open({ ...ON, GIFT_ZEC_ENABLED: 'beta' })
+    const pairs = async (q: string) => JSON.stringify((await f.api('GET', '/v1/catalog/' + b.product + q)).json.purchase_schema)
+    expect(await pairs('')).not.toContain('9133')
+    expect(await pairs('?beta=xlm')).not.toContain('9133')
+    expect(await pairs('?beta=xlm,zec')).toContain('9133')
+    expect(await ask(f)).toMatchObject({ status: 422, json: { error: 'UNSUPPORTED_SOURCE' } })
+    const q = await f.api('POST', '/v1/quotes?beta=xlm,zec', { body: quoteBody(b, ZEC) })
+    expect(q.json.status).toBe('payable')
+    const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    expect(o.json).toMatchObject({ payment_status: 'awaiting_funds', next_action: { type: 'pay', payment: { tokenSymbol: 'ZEC', tokenAddress: 'ZEC' } } })
+  })
+
+  // tokenAddress, amount and receiver form as payment-api returned them for real unpaid orders (read 2026-12-16; receivers replaced).
+  it('every offered coin opens a payable order from the live response shape', async () => {
+    const evm = '0x' + '00'.repeat(20)
+    const live: [string, string, string, string, string | undefined][] = [
+      ['1', 'ETH', evm, '0.0162', undefined], ['8453', 'ETH', evm, '0.0162', undefined], ['42161', 'ETH', evm, '0.0162', undefined],
+      ['56', 'BNB', evm, '0.0465', undefined], ['137', 'POL', evm, '349.32', undefined],
+      ['900', 'SOL', 'native', '0.3611', '4Nd1mYVv8ok3Y2rVYbqBWAfJ8Tj6C1W3QeZ5r3n9wXyK'],
+      ['lightning', 'BTC', '', '35336', 'lnbc' + '1'.repeat(300)],
+    ]
+    for (const [chainId, tokenSymbol, tokenAddress, amount, receiver] of live) {
+      const f = await open({ ...ON, NATIVE_SOURCES: 'ETH@1,ETH@8453,ETH@42161,BNB@56,POL@137,SOL@900' })
+      Object.assign(f.intents, { sourceTokenAddress: tokenAddress, sourceAmount: amount, sourceReceiver: receiver })
+      const q = await ask(f, { chainId, tokenSymbol })
+      expect(q.json.status, tokenSymbol + chainId).toBe('payable')
+      const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+      expect(o.json, tokenSymbol + chainId).toMatchObject({ payment_status: 'awaiting_funds', next_action: { type: 'pay', payment: { chainId, tokenSymbol, amount } } })
+    }
+  })
+
   it('the estimate carries a bill expiry, without which upstream prices no ZEC', async () => {
     const f = await open()
     f.intents.dryrun = Response.json({ status: 'dryrun', source: { tokenSymbol: 'ZEC', amount: '0.07869693' } })
