@@ -529,7 +529,7 @@ export async function estimateNativeSource(env: Env, source: { chainId: string; 
         // ZEC is priced only with a bill expiry; a fresh bill lives 60 minutes.
         ...(source.tokenSymbol === 'ZEC' && { metadata: { merchant_link_expires_at: new Date(Date.now() + 60 * 60_000).toISOString() } }),
       }),
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(6000),
     })
     const d = await r.json() as { status?: unknown; source?: { tokenSymbol?: unknown; amount?: unknown } } | null
     const amount = d?.source?.amount
