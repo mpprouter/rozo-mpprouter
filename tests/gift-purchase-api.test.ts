@@ -2093,6 +2093,8 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
       ['UNDERPAID', r => block(r, { payinState: 'underpaid', receivedZat: '100' })],
       ['LATE_PAYIN', (r, t) => { at(t + 60_000); block(r, { payinState: 'late_review', receivedZat: '7869693' }) }],
       ['LATE_PAYIN', (r, t) => { at(t + 21 * 60_000); payin(r); payoutCompleted(r) }],
+      // Still unconfirmed when the bill can no longer be paid: never an endless wait.
+      ['LATE_PAYIN', (r, t) => { at(t + 21 * 60_000); block(r, { payinState: 'confirming', receivedZat: '7869693' }) }],
     ]
     for (const [reason, act] of cases) {
       const g = await open(), o = await buyZec(g), r = g.rowOf(o.order_id)

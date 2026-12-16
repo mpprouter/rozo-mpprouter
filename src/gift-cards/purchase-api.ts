@@ -1187,6 +1187,11 @@ export class PurchaseLedger {
         return
       }
       const seen = !!z && (['seen', 'confirming', 'eligible', 'reorged'].includes(z.payinState) || BigInt(z.receivedZat) > 0n)
+      if (seen && now() > (o.settle_by ?? o.pay_by)) {
+        // Too late to pay this bill even if it confirms now: a person decides.
+        await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'LATE_PAYIN', funding_verified: false, payin_seen: undefined })
+        return
+      }
       if (seen) {
         if (!o.payin_seen || o.state === 'expired') await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'awaiting_payment', payin_seen: true })
         return
