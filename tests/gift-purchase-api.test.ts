@@ -1,3 +1,5 @@
+import { tonRawToFriendly } from '../src/routes/tron-ton-alpha'
+import { GIFT_TRON_DAILY_ORDERS } from '../src/gift-cards/alpha-coins'
 import { StrKey } from '@stellar/stellar-sdk'
 import { zecMinAmount } from '../src/gift-cards/purchase-api'
 import { SOLANA_STABLE_MINTS } from '../src/routes/native-sources'
@@ -107,6 +109,7 @@ function makeKv() {
   }
 }
 
+const TRON_ADDRESS = 'T' + 'A'.repeat(33), TON_RAW = '0:' + 'ab'.repeat(32)
 async function fixture(over: Record<string, unknown> = {}) {
   const calls: Record<string, number> = {}
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
@@ -115,7 +118,7 @@ async function fixture(over: Record<string, unknown> = {}) {
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
     range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
-  const intents = { zecRefusal: undefined as string | undefined, zecRow: {} as Record<string, unknown>, lnRow: undefined as Record<string, unknown> | undefined, dryrun: undefined as Response | Error | undefined, dryruns: [] as any[], xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
+  const intents = { alpha: undefined as Response | Error | undefined, alphaPatch: {} as Record<string, unknown>, alphaBodies: [] as any[], zecRefusal: undefined as string | undefined, zecRow: {} as Record<string, unknown>, lnRow: undefined as Record<string, unknown> | undefined, dryrun: undefined as Response | Error | undefined, dryruns: [] as any[], xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -166,6 +169,19 @@ async function fixture(over: Record<string, unknown> = {}) {
         count('intents:read')
         const row = intents.rows.get(decodeURIComponent(byOrder[2]))
         return row && row.appId === decodeURIComponent(byOrder[1]) ? Response.json(structuredClone(row)) : Response.json({ error: { code: 'paymentNotFound' } }, { status: 404 })
+      }
+      if (url.pathname.endsWith('/functions/v1/tron-ton-alpha')) {
+        count('intents:alpha')
+        intents.alphaBodies.push(body)
+        if (intents.alpha instanceof Error) throw intents.alpha
+        if (intents.alpha instanceof Response) return intents.alpha.clone()
+        // Live answer shape (handler.ts optionResponse); addresses are synthetic.
+        const ton = body.network === 'ton', gross = body.baseServiceUsd + body.existingAppFeeUsd
+        const expected = body.token === 'TRX' ? (gross * 3.5).toFixed(1) : (Math.ceil(gross * 100 - 1e-6) / 100).toFixed(2)
+        return Response.json({ alpha: true, network: body.network, tokenSymbol: body.token, expectedAmount: expected, expectedAmountAtomic: String(Math.round(Number(expected) * 1e6)), grossUsd: Math.round(gross * 1e6) / 1e6,
+          tokenIdentity: ton ? '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe' : body.token === 'TRX' ? 'native' : 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
+          ...ton ? { receivingAddressRaw: TON_RAW, receivingAddressDisplay: tonRawToFriendly(TON_RAW), receivingAddress: tonRawToFriendly(TON_RAW), paymentReference: '100228', addressPerOrder: true } : { receivingAddress: TRON_ADDRESS, paymentReference: null },
+          expiresAt: new Date(Date.now() + 3600000).toISOString(), ...intents.alphaPatch })
       }
       if (url.pathname.endsWith('/delivered')) { count('intents:delivered'); return Response.json({ ok: true }) }
       const byId = url.pathname.match(/\/payments\/([0-9a-f-]{36})$/)
@@ -2276,5 +2292,143 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
     const h = await open(), q = await ask(h)
     h.env.GIFT_ZEC_ENABLED = 'false'
     expect(await h.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-zec-off01' })).toMatchObject({ status: 409, json: { reason: 'source_unavailable' } })
+  })
+})
+
+describe('USDT and TRX on TRON, USDT on TON', () => {
+  const b = BRANDS[0]
+  const TRON = { chainId: '728126428', tokenSymbol: 'USDT' }, TRX = { chainId: '728126428', tokenSymbol: 'TRX' }, TON = { chainId: '1600', tokenSymbol: 'USDT' }
+  const FLAG = { GIFT_TRON_USDT_ENABLED: TRON, GIFT_TRX_ENABLED: TRX, GIFT_TON_USDT_ENABLED: TON }
+  const ON = { GIFT_TRON_USDT_ENABLED: 'true', GIFT_TRX_ENABLED: 'true', GIFT_TON_USDT_ENABLED: 'true', GIFT_SHORTFALL_BPS: '200' }
+  async function open(env: Record<string, unknown> = ON) { const f = await fixture(env); await f.bind(); return f }
+  const ask = (f: F, source: typeof TRON, q = '') => f.api('POST', '/v1/quotes' + q, { body: quoteBody(b, source) })
+  const order = (f: F, quote: string) => f.api('POST', '/v1/orders', { body: orderBody(quote), idem: 'idem-' + crypto.randomUUID() })
+  async function bought(f: F, source: typeof TRON) {
+    const q = (await ask(f, source)).json
+    expect(q.status).toBe('payable')
+    const o = await order(f, q.quote_id)
+    expect(o.status).toBe(201)
+    return { q, o: o.json, row: f.rowOf(o.json.order_id) }
+  }
+  const read = async (f: F, id: string) => { step(); return (await f.api('GET', '/v1/orders/' + id)).json }
+  /** The paid row as the live API returns it: Base USDC source, no received amount, the evidence in source.alpha. */
+  const paid = (row: any, o: any, source: typeof TRON, patch: Record<string, unknown> = {}, when = Date.now()) => {
+    const atomic = String(Math.round(Number(o.next_action.payment.amount) * 1e6)), ton = source.chainId === '1600'
+    row.status = 'payment_payin_completed'
+    row.source.confirmedAt = new Date(when).toISOString()
+    row.source.alpha = { network: ton ? 'ton' : 'tron', chainId: source.chainId, token: source.tokenSymbol, receivingAddress: ton ? TON_RAW : TRON_ADDRESS, txHash: 'synthetic', eventIndex: '0',
+      amountAtomic: atomic, reservedAmountAtomic: atomic, paymentReference: ton ? '100228' : null, matchStatus: 'matched', ...patch }
+  }
+
+  it('each coin has its own switch, and beta is for marked pages only', async () => {
+    for (const [flag, source] of Object.entries(FLAG)) {
+      const f = await open({ [flag]: 'beta' })
+      for (const other of Object.values(FLAG)) expect((await ask(f, other)).status).toBe(422)
+      const pairs = async (q: string) => (await f.api('GET', '/v1/catalog/' + b.product + q)).json.purchase_schema.properties.source['x-allowed-pairs']
+      expect(await pairs('')).not.toContainEqual(source)
+      expect((await pairs('?beta=xlm,zec')).filter((p: any) => ['1600', '728126428'].includes(p.chainId))).toEqual([source])
+      expect((await ask(f, source, '?beta=zec')).json.status).toBe('payable')
+    }
+    const off = await open({ GIFT_TRX_ENABLED: 'TRUE' })
+    expect((await ask(off, TRX)).status).toBe(422)
+  })
+
+  it('shows the fee on the quote, and only the option address on the order; pays the bill once', async () => {
+    for (const source of Object.values(FLAG)) {
+      const f = await open(), { q, o, row } = await bought(f, source)
+      const ton = source.chainId === '1600', total = Number(q.total.amount)
+      const fee = ton ? total / 100 : Math.max(total / 100, 0.3)
+      expect(Number(q.network_fee.amount)).toBeCloseTo(fee, 5)
+      expect(o.network_fee).toEqual(q.network_fee)
+      const p = o.next_action.payment
+      expect(p).toMatchObject({ ...source, decimals: 6, receiverAddress: ton ? tonRawToFriendly(TON_RAW) : TRON_ADDRESS })
+      expect(p.memo).toBeUndefined()
+      if (source.tokenSymbol === 'USDT') expect(Number(p.amount) - total - fee).toBeGreaterThanOrEqual(-1e-6)
+      expect(JSON.stringify(o)).not.toContain(DEPOSIT_BASE)
+      expect(Date.parse(o.next_action.pay_by)).toBeLessThanOrEqual(Date.parse(f.order(o.order_id).invoice.expires_at) - 600_000)
+      expect(f.intents.alphaBodies[0]).toMatchObject({ merchantOrderId: row.orderId, providerInvoiceKey: row.orderId, baseServiceUsd: Number(row.metadata.original), token: source.tokenSymbol })
+      paid(row, o, source); payoutCompleted(row)
+      await f.webhook(row); await f.webhook(row)
+      expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'received', supplier_settlement: { status: 'paid' }, paid: { currency: source.tokenSymbol } })
+      expect(f.calls.pay).toBe(1)
+    }
+  })
+
+  it('short, over, topped up, late and foreign payments', async () => {
+    const run = async (patch: (atomic: number) => Record<string, unknown>, after = 60_000, source = TON) => {
+      const f = await open(), { o, row } = await bought(f, source)
+      const n = Math.round(Number(o.next_action.payment.amount) * 1e6)
+      step(after)
+      paid(row, o, source, patch(n)); payoutCompleted(row)
+      await f.webhook(row)
+      const j = await read(f, o.order_id)
+      return [j.payment_status, j.case_reason ?? null, f.calls.pay ?? 0]
+    }
+    const ok = ['received', null, 1], review = (r: string) => ['review_required', r, 0]
+    expect(await run(n => ({ amountAtomic: String(Math.ceil(n * 0.99)) }))).toEqual(ok)
+    expect(await run(n => ({ amountAtomic: String(Math.floor(n * 1.05)) }))).toEqual(ok)
+    expect(await run(n => ({ amountAtomic: '2000000', topUp: { totalAtomic: String(n), legs: [] } }))).toEqual(ok)
+    expect(await run(n => ({ amountAtomic: String(Math.floor(n * 0.97)) }))).toEqual(review('UNDERPAID'))
+    expect(await run(() => ({ receivingAddress: '0:' + 'cd'.repeat(32) }))).toEqual(review('PAYIN_EVIDENCE_MISMATCH'))
+    expect(await run(() => ({ reservedAmountAtomic: '1' }))).toEqual(review('PAYIN_EVIDENCE_MISMATCH'))
+    expect(await run(() => ({ token: 'TON' }))).toEqual(review('PAYIN_EVIDENCE_MISMATCH'))
+    expect(await run(() => ({}), 60_000, TRX)).toEqual(ok)
+    // After pay_by (50 minutes) but well before the bill ends: still delivered.
+    expect(await run(() => ({}), 52 * 60_000)).toEqual(ok)
+    expect(await run(() => ({}), 56 * 60_000)).toEqual(review('LATE_PAYIN'))
+  })
+
+  it('hides the address at pay_by, waits for a payment on its way, then asks for a new quote', async () => {
+    const f = await open(), { o } = await bought(f, TRON)
+    step(Date.parse(o.next_action.pay_by) - Date.now() + 1000)
+    const late = await read(f, o.order_id)
+    expect(late).toMatchObject({ payment_status: 'awaiting_funds', next_action: { type: 'wait' } })
+    expect(JSON.stringify(late)).not.toContain(TRON_ADDRESS)
+    step(6 * 60_000)
+    expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'expired', next_action: { type: 'requote' } })
+  })
+
+  it('a shortfall that is not credited goes to review instead of asking for the full amount again', async () => {
+    const f = await open(), { o, row } = await bought(f, TRON)
+    row.amountMismatch = { direction: 'underpay', receivedAmount: '5', canTopUp: true }
+    expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'review_required', case_reason: 'UNDERPAID' })
+    expect(f.calls.pay ?? 0).toBe(0)
+  })
+
+  it('a refused, changed or unreadable option never shows an address', async () => {
+    const refuse: [Response | Error | undefined, Record<string, unknown>, string][] = [
+      [Response.json({ error: 'pool_exhausted' }, { status: 503 }), {}, 'POOL_EXHAUSTED'], [Response.json({ error: 'daily_budget_exhausted' }, { status: 422 }), {}, 'DAILY_BUDGET_EXHAUSTED'],
+      [undefined, { grossUsd: 99 }, 'FEE_CHANGED'], [undefined, { expectedAmountAtomic: '1' }, 'OPTION_INVALID'], [undefined, { expired: true }, 'OPTION_EXPIRED'],
+    ]
+    for (const [answer, patch, reason] of refuse) {
+      const f = await open()
+      f.intents.alpha = answer; f.intents.alphaPatch = patch
+      const q = await ask(f, TRON), o = await order(f, q.json.quote_id)
+      expect(o.json).toMatchObject({ payment_status: 'expired', case_reason: 'PAYMENT_OPEN_REFUSED:' + reason, next_action: { type: 'requote' } })
+    }
+    // Upstream down: the order waits, recovers, and gives up after 15 minutes.
+    const f = await open()
+    f.intents.alpha = Error('timeout')
+    const q = await ask(f, TRON), o = await order(f, q.json.quote_id)
+    expect(o.json).toMatchObject({ payment_status: 'awaiting_funds', next_action: { type: 'wait' } })
+    f.intents.alpha = undefined
+    expect((await read(f, o.json.order_id)).next_action.type).toBe('pay')
+    const g = await open()
+    g.intents.alpha = Response.json({}, { status: 502 })
+    const p = await order(g, (await ask(g, TON)).json.quote_id)
+    step(16 * 60_000)
+    expect((await read(g, p.json.order_id)).case_reason).toBe('PAYMENT_OPEN_REFUSED:OPTION_TIMEOUT')
+  })
+
+  it('TRON orders stop at the daily limit; TON and other coins go on', async () => {
+    const f = await open(), q = await ask(f, TRX)
+    const day = new Date().toISOString().slice(0, 10)
+    await f.store.put('gift-tron-day-v1', { day, n: GIFT_TRON_DAILY_ORDERS })
+    expect((await ask(f, TRON)).json).toMatchObject({ status: 'indicative', reason: 'source_busy' })
+    expect(await order(f, q.json.quote_id)).toMatchObject({ status: 409, json: { error: 'REQUOTE_REQUIRED' } })
+    expect((await ask(f, TON)).json.status).toBe('payable')
+    await f.store.put('gift-tron-day-v1', { day: '2026-12-07', n: GIFT_TRON_DAILY_ORDERS })
+    expect((await order(f, q.json.quote_id)).status).toBe(201)
+    expect(await f.store.get('gift-tron-day-v1')).toEqual({ day, n: 1 })
   })
 })
