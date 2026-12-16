@@ -1,5 +1,5 @@
 import { tonRawToFriendly } from '../src/routes/tron-ton-alpha'
-import { GIFT_TRON_DAILY_ORDERS } from '../src/gift-cards/alpha-coins'
+import { GIFT_TRON_HELD_MAX } from '../src/gift-cards/alpha-coins'
 import { StrKey } from '@stellar/stellar-sdk'
 import { zecMinAmount } from '../src/gift-cards/purchase-api'
 import { SOLANA_STABLE_MINTS } from '../src/routes/native-sources'
@@ -16,6 +16,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 vi.mock('../src/routes/relink-solana', () => ({ checkSolanaDepositUnfunded: async () => false, isSolanaLegRow: () => false, solanaDepositAddressOf: () => null, SOLANA_CHAIN_ID: '900' }))
 
 import { GiftCardLedger, giftRoute } from '../src/gift-cards/ledger'
+import { PurchaseLedger } from '../src/gift-cards/purchase-api'
 import { SimulationStorage } from '../src/gift-cards/simulation-harness'
 import { hash } from '../src/gift-cards/auth'
 import { purchaseRoute, PURCHASE_API_ROUTES } from '../src/gift-cards/purchase-route'
@@ -2430,15 +2431,22 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
     expect((await read(g, p.json.order_id)).case_reason).toBe('PAYMENT_OPEN_REFUSED:OPTION_TIMEOUT')
   })
 
-  it('TRON orders stop at the daily limit; TON and other coins go on', async () => {
-    const f = await open(), q = await ask(f, TRX)
-    const day = new Date().toISOString().slice(0, 10)
-    await f.store.put('gift-tron-day-v1', { day, n: GIFT_TRON_DAILY_ORDERS })
+  it('TRON orders stop while gift orders hold their share of addresses; TON goes on', async () => {
+    const f = await open(), q = await ask(f, TRX), p = await ask(f, TRON), t = Date.now(), H = 3600_000
+    const held = (n: number, age: number) => Array.from({ length: n }, () => t - age)
+    await f.store.put('gift-tron-held-v1', held(GIFT_TRON_HELD_MAX, 48 * H))
     expect((await ask(f, TRON)).json).toMatchObject({ status: 'indicative', reason: 'source_busy' })
     expect(await order(f, q.json.quote_id)).toMatchObject({ status: 409, json: { error: 'REQUOTE_REQUIRED' } })
     expect((await ask(f, TON)).json.status).toBe('payable')
-    await f.store.put('gift-tron-day-v1', { day: '2026-12-07', n: GIFT_TRON_DAILY_ORDERS })
+    // An address rested for two days counts no more; this order takes the last place.
+    const tell = vi.spyOn(PurchaseLedger.prototype as any, 'tell').mockResolvedValue(undefined)
+    await f.store.put('gift-tron-held-v1', [...held(5, 50 * H), ...held(GIFT_TRON_HELD_MAX - 1, 47 * H)])
     expect((await order(f, q.json.quote_id)).status).toBe(201)
-    expect(await f.store.get('gift-tron-day-v1')).toEqual({ day, n: 1 })
+    expect(await f.store.get('gift-tron-held-v1')).toHaveLength(GIFT_TRON_HELD_MAX)
+    expect(tell).toHaveBeenCalledTimes(1)
+    expect(tell.mock.calls[0]![0]).toContain('at their limit')
+    expect((await order(f, p.json.quote_id)).status).toBe(409)
+    expect(tell).toHaveBeenCalledTimes(1)
+    tell.mockRestore()
   })
 })

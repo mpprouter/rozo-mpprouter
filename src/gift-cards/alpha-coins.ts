@@ -30,25 +30,26 @@ export const alphaOpen = (env: GiftEnv, s: Source): boolean => { const c = alpha
 
 /**
  * TRON lends one of a few dozen receiving addresses per order and rests it for
- * two days. Gift cards take at most this many a UTC day, so they can never
- * use up the addresses the OpenRouter checkout needs. TON makes a new address
- * for every order and has no such limit.
+ * two days, paid or not. Gift cards hold at most this many at once, so the
+ * OpenRouter checkout always finds one. An order counts from its creation
+ * until its address can be lent again. TON makes a new address for every order
+ * and has no such limit.
  */
-export const GIFT_TRON_DAILY_ORDERS = 10
-const TRON_DAY_KEY = 'gift-tron-day-v1'
+export const GIFT_TRON_HELD_MAX = 20
+/** Longest life of an order's address (one hour) plus the two days it rests. */
+const TRON_HOLD_MS = 49 * 3600_000
+const HELD_SINCE = 'gift-tron-held-v1'
 type Reader = { get<T>(key: string): Promise<T | undefined> }
-export async function tronDayFull(store: Reader, s: Source, t: number): Promise<boolean> {
-  if (alphaCoin(s)?.network !== 'tron') return false
-  const c = await store.get<{ day: string; n: number }>(TRON_DAY_KEY)
-  return c?.day === new Date(t).toISOString().slice(0, 10) && c.n >= GIFT_TRON_DAILY_ORDERS
+const tronHeld = async (store: Reader, t: number) => (await store.get<number[]>(HELD_SINCE) ?? []).filter(x => t - x < TRON_HOLD_MS)
+export async function tronFull(store: Reader, s: Source, t: number): Promise<boolean> {
+  return alphaCoin(s)?.network === 'tron' && (await tronHeld(store, t)).length >= GIFT_TRON_HELD_MAX
 }
-/** Called in the order write transaction, after every other admission check. */
-export async function admitTronOrder(tx: DurableObjectTransaction, s: Source, t: number): Promise<boolean> {
-  if (alphaCoin(s)?.network !== 'tron') return true
-  if (await tronDayFull(tx, s, t)) return false
-  const day = new Date(t).toISOString().slice(0, 10), c = await tx.get<{ day: string; n: number }>(TRON_DAY_KEY)
-  await tx.put(TRON_DAY_KEY, { day, n: c?.day === day ? c.n + 1 : 1 })
-  return true
+/** Called in the order write transaction after `tronFull` and every other admission check. True: this order took the last place. */
+export async function holdTron(tx: DurableObjectTransaction, s: Source, t: number): Promise<boolean> {
+  if (alphaCoin(s)?.network !== 'tron') return false
+  const held = [...await tronHeld(tx, t), t]
+  await tx.put(HELD_SINCE, held)
+  return held.length >= GIFT_TRON_HELD_MAX
 }
 
 /** Added on the paying side: 1%, on TRON at least 0.30 USD (the OpenRouter checkout's rule). */
