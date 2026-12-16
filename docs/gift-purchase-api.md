@@ -239,7 +239,7 @@ Bitrefill create never accepts ZEC.
   for a payment sent at the last moment. A payment first seen before the lock
   ends is accepted if it confirms at least 10 minutes before the bill expires.
 - Amount: accepted from the order's own `minAcceptedAmount` (ignored when more
-  than 3% below the shown amount). Below 5 USD the quote is `indicative` with
+  than 2% below the shown amount). Below 5 USD the quote is `indicative` with
   reason `below_source_minimum`.
 - Short, late or unmatched payments go to review; the bill is not paid and
   nothing is refunded automatically. No refund address is collected.

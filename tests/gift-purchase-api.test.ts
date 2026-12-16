@@ -196,7 +196,8 @@ async function fixture(over: Record<string, unknown> = {}) {
             return Response.json({ error: { code: intents.zecRefusal, message: 'stated' } }, { status: 400 })
           }
           const lock = intents.quoteExpiresAt ?? new Date(Date.now() + 30 * 60_000).toISOString()
-          Object.assign(row.source, { tokenAddress: 'native', receiverAddress: 't1' + 'a'.repeat(33), receiverMemo: null, amount: '0.07869693', minAcceptedAmount: '0.07715847',
+          // Field values as the live API returns them (read from a real unpaid order, 2026-12-16).
+          Object.assign(row.source, { tokenAddress: 'ZEC', receiverAddress: 't1' + 'a'.repeat(33), receiverMemo: null, amount: '0.07869693', minAcceptedAmount: '0.07715847',
             zec: { rail: 'zec_custody', receive: 'transparent', requiredConfirmations: 1, confirmations: 0, requiredZat: '7869693', receivedZat: '0', payinState: 'awaiting', quoteExpiresAt: lock }, ...intents.zecRow })
           row.quoteExpiresAt = lock
           row.expiresAt = new Date(Date.now() + 12.5 * 3600000).toISOString()
@@ -2105,9 +2106,12 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
     }
   })
 
-  it('an unsafe upstream tolerance is ignored', () => {
+  it('the upstream tolerance is capped at 2%', () => {
     expect(zecMinAmount({ source: { amount: '1', minAcceptedAmount: '0.98' } })).toBe('0.98')
-    for (const bad of ['0.5', '1.1', undefined, 'x']) expect(zecMinAmount({ source: { amount: '1', minAcceptedAmount: bad } })).toBeUndefined()
+    expect(zecMinAmount({ source: { amount: '1', minAcceptedAmount: '0.995' } })).toBe('0.995')
+    // A real 20 USD order: upstream takes 5% less, a card is delivered for at most 2% less.
+    expect(zecMinAmount({ source: { amount: '0.03214002', minAcceptedAmount: '0.03054894' } })).toBe('0.0314972196')
+    for (const bad of ['0', '1.1', undefined, 'x']) expect(zecMinAmount({ source: { amount: '1', minAcceptedAmount: bad } })).toBeUndefined()
   })
 
   it('an older open bill is replaced for ZEC, and still shared by the other coins', async () => {

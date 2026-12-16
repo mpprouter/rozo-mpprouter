@@ -192,10 +192,12 @@ const ZEC_ORDER_WINDOW_MS = 5 * 60_000
 const ZEC_SEEN_GRACE_MS = 3 * 60_000
 /** The custody rail refuses less than 5 USD; say so before an order exists. */
 const ZEC_MIN_ATOMIC = 5_000_000n
-/** The smallest ZEC amount upstream settles for this order (its stated tolerance), bounded to 3% below the shown amount. */
+/** The smallest ZEC amount a card is delivered for: upstream's stated tolerance, never more than 2% below the shown amount (upstream allows about 1 USD, 5% of a 20 USD card). */
 export function zecMinAmount(row: any): string | undefined {
   const want = exactDecimal(row?.source?.amount), least = exactDecimal(row?.source?.minAcceptedAmount)
-  return want !== null && least !== null && least <= want && least * 100n >= want * 97n ? String(row.source.minAcceptedAmount) : undefined
+  if (want === null || least === null || least <= 0n || least > want) return undefined
+  const floor = (want * 98n + 99n) / 100n
+  return decimalString(least > floor ? least : floor)
 }
 
 /** Buyer-visible stages from the order record (four separately evidenced stages). */
@@ -1151,7 +1153,7 @@ export class PurchaseLedger {
     const zec = isZec(o.source)
     const lock = xlm || zec ? Date.parse(String(row?.quoteExpiresAt ?? '')) : NaN
     // Transparent ZEC: one t1 address per order, 8 decimals, never a memo.
-    if (zec && (!(absent(src.tokenAddress) || src.tokenAddress === 'native') || !/^t1[1-9A-HJ-NP-Za-km-z]{33}$/.test(src.receiverAddress) ||
+    if (zec && (!(absent(src.tokenAddress) || src.tokenAddress === 'native' || src.tokenAddress === 'ZEC') || !/^t1[1-9A-HJ-NP-Za-km-z]{33}$/.test(src.receiverAddress) ||
         memo || !/^\d+(?:\.\d{1,8})?$/.test(String(src.amount)) || !Number.isFinite(lock)))
       return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     if (xlm && (!(absent(src.tokenAddress) || src.tokenAddress === 'native' || src.tokenAddress === 'XLM') || !StrKey.isValidEd25519PublicKey(src.receiverAddress) ||
