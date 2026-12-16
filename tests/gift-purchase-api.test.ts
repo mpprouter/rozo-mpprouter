@@ -178,7 +178,8 @@ async function fixture(over: Record<string, unknown> = {}) {
         // Live answer shape (handler.ts optionResponse); addresses are synthetic.
         const ton = body.network === 'ton', gross = body.baseServiceUsd + body.existingAppFeeUsd
         const expected = body.token === 'TRX' ? (gross * 3.5).toFixed(1) : (Math.ceil(gross * 100 - 1e-6) / 100).toFixed(2)
-        return Response.json({ alpha: true, network: body.network, tokenSymbol: body.token, expectedAmount: expected, expectedAmountAtomic: String(Math.round(Number(expected) * 1e6)), grossUsd: Math.round(gross * 1e6) / 1e6,
+        return Response.json({ alpha: true, network: body.network, tokenSymbol: body.token, expectedAmount: expected, expectedAmountAtomic: String(Math.round(Number(expected) * 1e6)), // TRX as read live 2026-12-16: 20.30 asked, 72.9 TRX, grossUsd 20.507487.
+          grossUsd: Math.round((body.token === 'TRX' ? gross * 1.01022 : gross) * 1e6) / 1e6,
           tokenIdentity: ton ? '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe' : body.token === 'TRX' ? 'native' : 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
           ...ton ? { receivingAddressRaw: TON_RAW, receivingAddressDisplay: tonRawToFriendly(TON_RAW), receivingAddress: tonRawToFriendly(TON_RAW), paymentReference: '100228', addressPerOrder: true } : { receivingAddress: TRON_ADDRESS, paymentReference: null },
           expiresAt: new Date(Date.now() + 3600000).toISOString(), ...intents.alphaPatch })
@@ -2406,6 +2407,10 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
       const q = await ask(f, TRON), o = await order(f, q.json.quote_id)
       expect(o.json).toMatchObject({ payment_status: 'expired', case_reason: 'PAYMENT_OPEN_REFUSED:' + reason, next_action: { type: 'requote' } })
     }
+    const high = await open()
+    const hq = (await ask(high, TRX)).json
+    high.intents.alphaPatch = { grossUsd: Number(hq.total.amount) * 1.05 + 0.5 }
+    expect((await order(high, hq.quote_id)).json.case_reason).toBe('PAYMENT_OPEN_REFUSED:FEE_CHANGED')
     // A lower fee upstream is the one shown.
     const low = await open()
     const lq = (await ask(low, TRON)).json

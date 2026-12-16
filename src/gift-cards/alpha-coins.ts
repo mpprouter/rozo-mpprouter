@@ -88,11 +88,14 @@ export async function openAlphaPayment(env: GiftEnv, o: { source: Source; intent
   if (!shown) return { kind: 'refused', reason: 'OPTION_INVALID' }
   const expiresAt = Date.parse(shown.expiresAt)
   if (data.expired === true || expiresAt <= t) return { kind: 'refused', reason: 'OPTION_EXPIRED' }
-  // The fee is upstream's own figure, and never more than the quote said.
+  // Never more than the quote said. For TRX, grossUsd is the rounded-up coin
+  // amount at the low price, so it also carries the price margin every native
+  // coin has (1%) and up to one 0.1 TRX step.
+  const asked = total + fee, most = coin.tokenSymbol === 'TRX' ? asked + asked / 50n + 100_000n : asked
   const gross = typeof data.grossUsd === 'number' && Number.isFinite(data.grossUsd) ? BigInt(Math.round(data.grossUsd * 1e6)) : null
-  if (gross === null || gross < total || gross > total + fee) return { kind: 'refused', reason: 'FEE_CHANGED' }
+  if (gross === null || gross < total || gross > most) return { kind: 'refused', reason: 'FEE_CHANGED' }
   return {
-    kind: 'ok', expiresAt, networkFee: formatUsdcAtomic(gross - total),
+    kind: 'ok', expiresAt, networkFee: formatUsdcAtomic((gross < asked ? gross : asked) - total),
     payment: {
       rozoPaymentId, chainId: coin.chainId, tokenSymbol: coin.tokenSymbol, tokenAddress: shown.tokenIdentityDisplay ?? shown.tokenIdentity,
       amount: shown.expected, receiverAddress: shown.addressDisplay, decimals: 6,
