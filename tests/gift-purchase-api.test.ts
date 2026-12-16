@@ -1,4 +1,5 @@
 import { StrKey } from '@stellar/stellar-sdk'
+import { zecMinAmount } from '../src/gift-cards/purchase-api'
 import { SOLANA_STABLE_MINTS } from '../src/routes/native-sources'
 /* Gift purchase API (src/gift-cards/purchase-*.ts): hermetic tests. Fake
  * Bitrefill (US Netflix and US Steam, sanitized), fake Rozo Intents
@@ -114,7 +115,7 @@ async function fixture(over: Record<string, unknown> = {}) {
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
     range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
-  const intents = { xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
+  const intents = { zecRefusal: undefined as string | undefined, zecRow: {} as Record<string, unknown>, xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -183,6 +184,17 @@ async function fixture(over: Record<string, unknown> = {}) {
           source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: intents.sourceTokenAddress ?? (stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC), receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar && (!dedicated || intents.dedicated === 'memo') ? 'memo-7731' : null,
             ...(dedicated && { stellarPayin: { mode: 'dedicated_address', status: intents.dedicated === 'pending' ? 'pending' : 'ready' } }), amount, amountReceived: null, confirmedAt: null, txHash: null },
           destination: { chainId: body.destination.chainId, tokenSymbol: body.destination.tokenSymbol, tokenAddress: body.destination.tokenAddress, receiverAddress: intents.createMode === 'wrongDestination' ? '0x' + '77'.repeat(20) : body.destination.receiverAddress, amount: body.destination.amount, txHash: null, confirmedAt: null } }
+        if (body.source.chainId === '9133') {
+          if (intents.zecRefusal) {
+            if (intents.leaveRow) intents.rows.set(body.orderId, row)
+            return Response.json({ error: { code: intents.zecRefusal, message: 'stated' } }, { status: 400 })
+          }
+          const lock = intents.quoteExpiresAt ?? new Date(Date.now() + 30 * 60_000).toISOString()
+          Object.assign(row.source, { tokenAddress: 'native', receiverAddress: 't1' + 'a'.repeat(33), receiverMemo: null, amount: '0.07869693', minAcceptedAmount: '0.07715847',
+            zec: { rail: 'zec_custody', receive: 'transparent', requiredConfirmations: 1, confirmations: 0, requiredZat: '7869693', receivedZat: '0', payinState: 'awaiting', quoteExpiresAt: lock }, ...intents.zecRow })
+          row.quoteExpiresAt = lock
+          row.expiresAt = new Date(Date.now() + 12.5 * 3600000).toISOString()
+        }
         if (xlm) {
           Object.assign(row.source, { tokenAddress: 'native', receiverMemo: 'rz0123456789ABCDEFGHJKMN', ...intents.xlmRow })
           // Price lock 60 minutes, the order itself stays open 12 hours longer.
@@ -1955,5 +1967,141 @@ describe('native XLM for gift cards (GIFT_XLM_ENABLED, ?beta=xlm)', () => {
     payin(row); payoutCompleted(row)
     await f.webhook(row)
     expect(f.calls.pay).toBe(1)
+  })
+})
+
+describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () => {
+  const b = BRANDS[0], ZEC = { chainId: '9133', tokenSymbol: 'ZEC' }
+  const ON = { GIFT_ZEC_ENABLED: 'true', NATIVE_SOURCES: 'ETH@8453,SOL@900', NATIVE_SOURCES_BETA: 'ZEC@9133,BTC@9000', ZEC_RAIL: 'custody' }
+  const ask = (f: F, source: Record<string, string> = ZEC) => f.api('POST', '/v1/quotes', { body: quoteBody(b, source as typeof ZEC) })
+  async function open(env: Record<string, unknown> = ON) { const f = await fixture(env); await f.bind(); return f }
+  async function buyZec(f: F) {
+    const q = await ask(f)
+    expect(q.json.status).toBe('payable')
+    const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    expect(o.status).toBe(201)
+    return o.json
+  }
+  const read = async (f: F, id: string) => { step(); return (await f.api('GET', '/v1/orders/' + id)).json }
+  const block = (row: any, patch: Record<string, unknown>) => { row.source.zec = { ...row.source.zec, ...patch } }
+
+  it('closed unless the switch, the Beta entry and the custody rail are all present', async () => {
+    for (const env of [{ ...ON, GIFT_ZEC_ENABLED: undefined }, { ...ON, GIFT_ZEC_ENABLED: 'TRUE' }, { ...ON, NATIVE_SOURCES_BETA: '' }, { ...ON, ZEC_RAIL: 'near' }, { ...ON, ZEC_RAIL: undefined }]) {
+      const f = await open(env), r = await ask(f)
+      expect(r).toMatchObject({ status: 422, json: { error: 'UNSUPPORTED_SOURCE' } })
+      expect(JSON.stringify(r.json.allowed)).not.toContain('ZEC')
+      expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)
+    }
+    const f = await open()
+    const pairs = (await f.api('GET', '/v1/catalog/' + b.product)).json.purchase_schema.properties.source['x-allowed-pairs']
+    expect(pairs).toContainEqual(ZEC)
+    expect(pairs.some((p: any) => p.chainId === '9000')).toBe(false)
+    expect((await ask(f, { chainId: '9000', tokenSymbol: 'BTC' })).status).toBe(422)
+  })
+
+  it('the public Bitrefill create never opens ZEC', async () => {
+    const f = await fixture({ ...ON, BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    const r = await handleCreateInvoice(new Request(ORIGIN + '/v1/services/rozo-agent-api/create-invoice?beta=zec', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'bitrefill', bitrefill: { invoiceId: crypto.randomUUID(), address: SINK, amount: '30.5', expiresAt: new Date(Date.now() + 55 * 60_000).toISOString() }, source: ZEC }) }), f.env)
+    expect(r.status).toBe(400)
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+  })
+
+  it('shows one t1 address, pay_by is the 30 minute price lock, and settles once', async () => {
+    const f = await open(), o = await buyZec(f), row = f.rowOf(o.order_id)
+    expect(row.metadata).toMatchObject({ zec_refund_address_none: true, merchant_link_expires_at: row.metadata.bitrefillExpiresAt })
+    expect(o.next_action).toMatchObject({ type: 'pay', payment: { ...ZEC, amount: '0.07869693', decimals: 8, receiverAddress: 't1' + 'a'.repeat(33) } })
+    expect(o.next_action.pay_by).toBe(row.quoteExpiresAt)
+    payin(row); payoutCompleted(row)
+    await f.webhook(row); await f.webhook(row)
+    expect(f.calls.pay).toBe(1)
+    expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'received', supplier_settlement: { status: 'paid' } })
+  })
+
+  it('a payment seen before the lock ends is never answered with requote, and settles when it confirms after it', async () => {
+    const f = await open(), o = await buyZec(f), row = f.rowOf(o.order_id), payBy = Date.parse(o.next_action.pay_by)
+    at(payBy - 30_000)
+    block(row, { payinState: 'seen', receivedZat: '7869693' })
+    expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'awaiting_funds', payment_detected: true, next_action: { type: 'wait' } })
+    at(payBy + 3 * 60_000)
+    expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'awaiting_funds', next_action: { type: 'wait' } })
+    payin(row); payoutCompleted(row)
+    await f.webhook(row)
+    expect(f.calls.pay).toBe(1)
+  })
+
+  it('a payment first read after the order expired reopens the wait; one that vanishes expires again', async () => {
+    const f = await open(), o = await buyZec(f), row = f.rowOf(o.order_id), payBy = Date.parse(o.next_action.pay_by)
+    at(payBy + 1000)
+    expect((await read(f, o.order_id)).next_action.type).toBe('requote')
+    block(row, { payinState: 'confirming', receivedZat: '7869693' })
+    at(payBy + 60_000)
+    expect((await read(f, o.order_id)).next_action.type).toBe('wait')
+    block(row, { payinState: 'expired', receivedZat: '0' })
+    at(payBy + 120_000)
+    const gone = await read(f, o.order_id)
+    expect(gone).toMatchObject({ payment_status: 'expired', next_action: { type: 'requote' } })
+    expect(gone.payment_detected).toBeUndefined()
+  })
+
+  it('short within the stated tolerance settles; below it, late or too late for the bill goes to review unpaid', async () => {
+    const f = await open(), ok = await buyZec(f), row = f.rowOf(ok.order_id)
+    payin(row, { received: '0.07715847' }); payoutCompleted(row)
+    await f.webhook(row)
+    expect(f.calls.pay).toBe(1)
+    const cases: [string, (row: any, payBy: number) => void][] = [
+      ['UNDERPAID', r => { payin(r, { received: '0.07715846' }); payoutCompleted(r) }],
+      ['UNDERPAID', r => block(r, { payinState: 'underpaid', receivedZat: '100' })],
+      ['LATE_PAYIN', (r, t) => { at(t + 60_000); block(r, { payinState: 'late_review', receivedZat: '7869693' }) }],
+      ['LATE_PAYIN', (r, t) => { at(t + 21 * 60_000); payin(r); payoutCompleted(r) }],
+    ]
+    for (const [reason, act] of cases) {
+      const g = await open(), o = await buyZec(g), r = g.rowOf(o.order_id)
+      act(r, Date.parse(o.next_action.pay_by))
+      expect(await read(g, o.order_id)).toMatchObject({ payment_status: 'review_required', case_reason: reason })
+      await g.webhook(r)
+      expect(g.calls.pay ?? 0).toBe(0)
+    }
+  })
+
+  it('an unsafe upstream tolerance is ignored', () => {
+    expect(zecMinAmount({ source: { amount: '1', minAcceptedAmount: '0.98' } })).toBe('0.98')
+    for (const bad of ['0.5', '1.1', undefined, 'x']) expect(zecMinAmount({ source: { amount: '1', minAcceptedAmount: bad } })).toBeUndefined()
+  })
+
+  it('an older open bill is replaced for ZEC, and still shared by the other coins', async () => {
+    const f = await open(), USDC = { chainId: '8453', tokenSymbol: 'USDC' }
+    expect((await ask(f, USDC)).json.status).toBe('payable')
+    at(Date.now() + 10 * 60_000)
+    expect((await ask(f, USDC)).json.status).toBe('payable')
+    expect(f.calls['bitrefill:invoice']).toBe(1)
+    at(Date.now() + 3 * 60_000)
+    expect((await ask(f)).json).toMatchObject({ status: 'payable' })
+    expect(f.calls['bitrefill:invoice']).toBe(2)
+    expect((await ask(f)).json.status).toBe('payable')
+    expect(f.calls['bitrefill:invoice']).toBe(2)
+  })
+
+  it('a wrong address, memo, precision or missing lock shows no payment instructions', async () => {
+    for (const zecRow of [{ receiverAddress: 'u1' + 'a'.repeat(60) }, { receiverMemo: 'x' }, { amount: '0.123456789' }, { tokenAddress: '0x' + '1'.repeat(40) }]) {
+      const f = await open()
+      f.intents.zecRow = zecRow
+      expect(await buyZec(f)).toMatchObject({ payment_status: 'review_required', case_reason: 'PAYMENT_EVIDENCE_MISMATCH' })
+    }
+    const f = await open()
+    f.intents.quoteExpiresAt = ''
+    expect((await buyZec(f)).payment_status).toBe('review_required')
+  })
+
+  it('a stated refusal closes the order only when no order was left behind; switched off means requote', async () => {
+    const f = await open()
+    f.intents.zecRefusal = 'ZEC_NOT_ENABLED'
+    expect(await buyZec(f)).toMatchObject({ case_reason: 'PAYMENT_OPEN_REFUSED:ZEC_NOT_ENABLED', next_action: { type: 'requote' } })
+    const g = await open()
+    Object.assign(g.intents, { zecRefusal: 'ZEC_NOT_ENABLED', leaveRow: true })
+    expect((await buyZec(g)).case_reason).toBeUndefined()
+    const h = await open(), q = await ask(h)
+    h.env.GIFT_ZEC_ENABLED = 'false'
+    expect(await h.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-zec-off01' })).toMatchObject({ status: 409, json: { reason: 'source_unavailable' } })
   })
 })

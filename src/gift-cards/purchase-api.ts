@@ -39,14 +39,14 @@ import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
   pilotConfig, type PilotInvoice, type PilotSupplier,
 } from './pilot'
-import { catalogProducts, catalogPublic, funderPrecheck, giftXlmOpen, giftXlmRequested, purchaseProductIds } from './purchase-config'
+import { catalogProducts, catalogPublic, funderPrecheck, giftXlmOpen, giftXlmRequested, giftZecOpen, purchaseProductIds } from './purchase-config'
 import {
   DELEGATION_RATE_LIMIT, DELEGATION_RATE_WINDOW_MS, createDelegation, delegationView, listDelegations,
   parseDelegationBody, resolveDelegation, revokeDelegation, type DelegationRecord, type DelegationScope,
 } from './delegations'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
-import { STABLE_SOURCES, XLM_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
+import { STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
@@ -112,6 +112,10 @@ export type FunderOrder = {
   supplier_settlement?: 'none' | 'paying' | 'paid' | 'unknown'
   case_reason?: string; reconcile_stage?: 'payment_open' | 'settlement' | 'delivery'
   evidence_since?: number
+  // ZEC only: last moment a confirmation is accepted (pay_by is the last moment
+  // to send), the smallest amount upstream settles, and a payment seen but not
+  // confirmed yet.
+  settle_by?: number; min_amount?: string; payin_seen?: boolean
   delivery?: { iv: number[]; cipher: number[] }; claim_until?: number; claim_acknowledged?: boolean; passkey_ack_hash?: string
 }
 export type Ctx = { kind: 'jws' | 'guest' | 'delegation' | 'anon'; guestDigest?: string; owner: string; wallet: string; delegation?: DelegationRecord }
@@ -161,23 +165,35 @@ function solanaDecimals(symbol: string, mint: unknown): number | undefined {
 const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase()
 const absent = (v: unknown) => v === undefined || v === null || v === ''
 
-/** Open native coins for a gift purchase: NATIVE_SOURCES, plus XLM when the caller established giftXlmRequested / giftXlmOpen. */
+/** Open native coins for a gift purchase: NATIVE_SOURCES, ZEC while giftZecOpen, plus XLM when the caller established giftXlmRequested / giftXlmOpen. */
 const giftNatives = (env: { NATIVE_SOURCES?: string }, xlm: boolean) => {
   const out = parseNativeSources(env.NATIVE_SOURCES)
   if (xlm) out.add(XLM_KEY)
+  if (giftZecOpen(env as GiftEnv)) out.add(ZEC_KEY)
   return out
 }
-/** Sources this merchant accepts: the funder model's restrictions (no Celo, ZEC, on-chain BTC, OpenRouter-only LTC / DOGE / BCH). */
+/** Sources this merchant accepts: the funder model's restrictions (no Celo, on-chain BTC, OpenRouter-only LTC / DOGE / BCH; ZEC only while giftZecOpen). */
 export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, xlm = false): Record<string, string[]> {
   const all = supportedSources(STABLE_SOURCES, giftNatives(env, xlm))
   const out: Record<string, string[]> = {}
   for (const [chain, tokens] of Object.entries(all)) {
     if (chain === CELO_CHAIN) continue
-    const t = tokens.filter(s => s !== 'ZEC' && !isBtcOnchain(chain, s) && !isOpenRouterOnlyNativeSource(chain, s))
+    const t = tokens.filter(s => (s !== 'ZEC' || giftZecOpen(env)) && !isBtcOnchain(chain, s) && !isOpenRouterOnlyNativeSource(chain, s))
     if (t.length) out[chain] = t
   }
   out.lightning = ['BTC']
   return out
+}
+
+const isZec = (s: { chainId: string; tokenSymbol: string }) => s.chainId === '9133' && s.tokenSymbol.toUpperCase() === 'ZEC'
+/** Time a fresh ZEC quote must stay orderable before its bill gets too short. */
+const ZEC_ORDER_WINDOW_MS = 5 * 60_000
+/** The custody rail refuses less than 5 USD; say so before an order exists. */
+const ZEC_MIN_ATOMIC = 5_000_000n
+/** The smallest ZEC amount upstream settles for this order (its stated tolerance), bounded to 3% below the shown amount. */
+export function zecMinAmount(row: any): string | undefined {
+  const want = exactDecimal(row?.source?.amount), least = exactDecimal(row?.source?.minAcceptedAmount)
+  return want !== null && least !== null && least <= want && least * 100n >= want * 97n ? String(row.source.minAcceptedAmount) : undefined
 }
 
 /** Buyer-visible stages from the order record (four separately evidenced stages). */
@@ -737,7 +753,11 @@ export class PurchaseLedger {
       pick = pkg
     }
     const isCustom = pick.custom === true, pickId = pick.package_id
-    const attempt = await this.openInvoice(ctx.owner, buyer.wallet, product, pick)
+    // ZEC: the bill must outlive the price lock plus confirmations, so an older
+    // open bill is replaced instead of shared.
+    const zec = isZec(source)
+    const minLife = zec ? (await import('../routes/create-invoice')).zecMinLinkLifeMs('custody') : PURCHASE_SETTLEMENT_MARGIN_MS + PURCHASE_MIN_PAY_WINDOW_MS
+    const attempt = await this.openInvoice(ctx.owner, buyer.wallet, product, pick, zec ? minLife + ZEC_ORDER_WINDOW_MS : minLife)
     if (attempt === 'rate') return perr(429, 'RATE_LIMITED', {}, { 'Retry-After': '3600' })
     if (attempt === 'limit') return this.indicative(product, pickId, pick.face_amount, source, 'order_limit_reached', isCustom)
     if (!attempt || !attempt.invoice) return this.indicative(product, pickId, pick.face_amount, source, 'supplier_unavailable', isCustom)
@@ -754,6 +774,8 @@ export class PurchaseLedger {
     // XLM's own per-order cap also binds (the lower of it and the gift caps).
     if (isStellarXlm(source.chainId, source.tokenSymbol) && invAtomic + fee > BigInt(XLM_MAX_USD) * 1_000_000n)
       return this.indicative(product, pickId, pick.face_amount, source, 'limit_exceeded', isCustom)
+    if (zec && invAtomic + fee < ZEC_MIN_ATOMIC)
+      return this.indicative(product, pickId, pick.face_amount, source, 'below_source_minimum', isCustom)
     const payBy = Date.parse(inv.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS
     const payable = payBy - now() >= PURCHASE_MIN_PAY_WINDOW_MS
     const dedupe = 'pq-src:' + ctx.owner + ':' + attempt.id + ':' + source.chainId + ':' + source.tokenSymbol + (source.intent ? ':' + source.intent : '')
@@ -766,7 +788,7 @@ export class PurchaseLedger {
       const q: Quote = {
         quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: attempt.package_id,
         face: { amount: attempt.face, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
-        pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, payBy - PURCHASE_MIN_PAY_WINDOW_MS)), funder: pricedFunder.funder,
+        pay_by: payBy, expires_at: Math.max(now(), Math.min(now() + PURCHASE_QUOTE_TTL_MS, Date.parse(inv.expires_at) - minLife)), funder: pricedFunder.funder,
         ...product.brand === 'OPEN' && { open: { country: product.billing_country, currency: product.face_currency, name: brandLabel(product) } },
         ...attempt.custom && { custom: true as const },
       }
@@ -783,14 +805,14 @@ export class PurchaseLedger {
    * Each open invoice holds one pilot slot until it is ordered (the slot then
    * belongs to the order) or it can no longer be ordered (released).
    */
-  private async openInvoice(owner: string, wallet: string, p: ApprovedProduct, pkg: { package_id: string; face_amount: string; custom?: true }): Promise<Attempt | null | 'rate' | 'limit'> {
+  private async openInvoice(owner: string, wallet: string, p: ApprovedProduct, pkg: { package_id: string; face_amount: string; custom?: true }, minLife: number): Promise<Attempt | null | 'rate' | 'limit'> {
     // Custom amounts key on the canonical face value ('=' never starts a package id).
     const key = owner + '|' + p.product_id + '|' + (pkg.custom ? '=' + pkg.face_amount : pkg.package_id)
     const reuse = async () => {
       const id = await this.store.get<string>('pinv-active:' + key)
       const a = id ? await this.store.get<Attempt>('pinv:' + id) : undefined
       return a && a.state === 'created' && !a.order_id && a.invoice &&
-        Date.parse(a.invoice.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS - now() >= PURCHASE_MIN_PAY_WINDOW_MS ? a : undefined
+        Date.parse(a.invoice.expires_at) - now() >= minLife ? a : undefined
     }
     const hit = await reuse()
     if (hit) return hit
@@ -905,7 +927,7 @@ export class PurchaseLedger {
     if (q.expires_at <= now()) return requote('quote_expired')
     // An XLM quote (asked with ?beta=xlm) is ordered only while XLM is still open.
     const xlm = isStellarXlm(q.source.chainId, q.source.tokenSymbol)
-    if (xlm && !giftXlmOpen(this.env)) return requote('source_unavailable')
+    if ((xlm && !giftXlmOpen(this.env)) || (isZec(q.source) && !giftZecOpen(this.env))) return requote('source_unavailable')
     if (!attempt || attempt.state !== 'created' || !attempt.invoice || attempt.order_id || attempt.invoice.invoice_id !== q.invoice_id ||
       attempt.invoice.amount !== q.invoice_amount || q.pay_by - now() < PURCHASE_MIN_PAY_WINDOW_MS) return requote('quote_not_payable')
     if (pre.funder.toLowerCase() !== q.funder.toLowerCase()) return requote('settlement_changed')
@@ -1022,7 +1044,8 @@ export class PurchaseLedger {
       const r = await handleBitrefillFunderCreate(new Request('https://gift-purchase.internal/create-invoice', { method: 'POST' }), this.env as never,
         { provider: 'bitrefill', bitrefill: { invoiceId: o.invoice.invoice_id, address: o.invoice.address, amount: o.invoice.amount, expiresAt: o.invoice.expires_at }, source: { ...o.source } },
         resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), payinIntent: o.source.intent, dedicatedStellar: o.dedicatedStellar,
-          ...isStellarXlm(o.source.chainId, o.source.tokenSymbol) && { nativeXlm: true as const }, progress })
+          ...isStellarXlm(o.source.chainId, o.source.tokenSymbol) && { nativeXlm: true as const },
+          ...isZec(o.source) && { nativeZec: true as const }, progress })
       status = r.status
       body = await r.json().catch(() => null)
     } catch { status = 0 }
@@ -1070,6 +1093,7 @@ export class PurchaseLedger {
       const payBy = Math.min(Date.parse(o.invoice.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS, v.expiresAt ?? Infinity, v.lockedUntil ?? Infinity)
       await this.update(o.order_id, ['opening', 'manual_review'], {
         state: payBy > now() ? 'awaiting_payment' : 'expired', rozo_payment_id: v.payment.rozoPaymentId, payment: v.payment, pay_by: payBy,
+        ...isZec(o.source) && { settle_by: Date.parse(o.invoice.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS, min_amount: zecMinAmount(read.row) },
         case_reason: undefined, reconcile_stage: undefined,
       }, x => x.state === 'opening' || x.reconcile_stage === 'payment_open')
       return
@@ -1119,16 +1143,21 @@ export class PurchaseLedger {
     // 28 bytes) tells the payment apart, so without one nothing is payable. Its
     // price is locked until quoteExpiresAt; never ask for a payment past it.
     const xlm = isStellarXlm(o.source.chainId, o.source.tokenSymbol)
-    const lock = xlm ? Date.parse(String(row?.quoteExpiresAt ?? '')) : NaN
+    const zec = isZec(o.source)
+    const lock = xlm || zec ? Date.parse(String(row?.quoteExpiresAt ?? '')) : NaN
+    // Transparent ZEC: one t1 address per order, 8 decimals, never a memo.
+    if (zec && (!(absent(src.tokenAddress) || src.tokenAddress === 'native') || !/^t1[1-9A-HJ-NP-Za-km-z]{33}$/.test(src.receiverAddress) ||
+        memo || !/^\d+(?:\.\d{1,8})?$/.test(String(src.amount)) || !Number.isFinite(lock)))
+      return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     if (xlm && (!(absent(src.tokenAddress) || src.tokenAddress === 'native' || src.tokenAddress === 'XLM') || !StrKey.isValidEd25519PublicKey(src.receiverAddress) ||
         !memo || new TextEncoder().encode(memo).length > 28 || !/^\d+(?:\.\d{1,7})?$/.test(String(src.amount)) || !Number.isFinite(lock)))
       return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const solana = o.source.chainId === '900'
     const solanaScale = solana ? solanaDecimals(sym, src.tokenAddress) : undefined
     if (solana && solanaScale === undefined) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
-    const decimals = solana ? solanaScale : xlm ? 7 : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
+    const decimals = solana ? solanaScale : xlm ? 7 : zec ? 8 : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
     return {
-      ok: true, expiresAt: exp, ...xlm && { lockedUntil: lock },
+      ok: true, expiresAt: exp, ...(xlm || zec) && { lockedUntil: lock },
       payment: { rozoPaymentId: row.id, chainId: String(src.chainId), tokenSymbol: sym, tokenAddress: typeof src.tokenAddress === 'string' ? src.tokenAddress : '', amount: String(src.amount), receiverAddress: src.receiverAddress, ...memo && { memo },
         ...(decimals !== undefined && { decimals }), ...(contract && { receiverAddressContract: src.receiverAddressContract, receiverMemoContract: src.receiverMemoContract }) },
     }
@@ -1143,7 +1172,24 @@ export class PurchaseLedger {
     if (read.state === 'error') return
     if (read.state === 'missing') { await expireIfDue(); return }
     const row = read.row, status = String(row?.status ?? row?.payment_status ?? '')
-    if (INTENTS_PENDING.has(status) || INTENTS_EXPIRED.has(status)) { await expireIfDue(); return }
+    if (INTENTS_PENDING.has(status) || INTENTS_EXPIRED.has(status)) {
+      // ZEC is seen minutes before it confirms: never ask the buyer to pay
+      // again (requote) while a payment is on its way.
+      const z = isZec(o.source) ? (await import('../routes/webhook')).pickZecCustodyStatus(row?.source?.zec) : null
+      if (z && (z.payinState === 'underpaid' || z.payinState === 'late_review')) {
+        await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: z.payinState === 'underpaid' ? 'UNDERPAID' : 'LATE_PAYIN',
+          funding_verified: false, paid_amount: decimalString(BigInt(z.receivedZat) * 10n ** 10n), payin_seen: undefined })
+        return
+      }
+      const seen = !!z && (['seen', 'confirming', 'eligible', 'reorged'].includes(z.payinState) || BigInt(z.receivedZat) > 0n)
+      if (seen) {
+        if (!o.payin_seen || o.state === 'expired') await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'awaiting_payment', payin_seen: true })
+        return
+      }
+      if (z && o.payin_seen) await this.update(o.order_id, ['awaiting_payment'], { payin_seen: undefined })
+      await expireIfDue()
+      return
+    }
     if (INTENTS_RETURNED.has(status)) { await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'PAYIN_RETURNED_UPSTREAM' }); return }
     const paidOut = INTENTS_PAID_OUT.has(status)
     if (!paidOut && !INTENTS_PAYIN_DETECTED.has(status)) return
@@ -1164,11 +1210,12 @@ export class PurchaseLedger {
       return
     }
     const paid_amount = decimalString(got)
-    if (want === null || got < want) {
+    const least = o.min_amount === undefined ? want : exactDecimal(o.min_amount)
+    if (want === null || least === null || got < least) {
       await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'UNDERPAID', funding_verified: false, paid_amount })
       return
     }
-    if (confirmed > o.pay_by) {
+    if (confirmed > (o.settle_by ?? o.pay_by)) {
       await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'LATE_PAYIN', funding_verified: false, paid_amount })
       return
     }
@@ -1293,7 +1340,7 @@ export class PurchaseLedger {
       const decimals = solanaDecimals(payment.tokenSymbol, payment.tokenAddress)
       payment = decimals === undefined ? undefined : { ...payment, decimals }
     }
-    const payable = o.state === 'awaiting_payment' && !!payment && !!o.pay_by && o.pay_by > t
+    const payable = o.state === 'awaiting_payment' && !o.payin_seen && !!payment && !!o.pay_by && o.pay_by > t
     const next_action = payable ? { type: 'pay', payment, pay_by: iso(o.pay_by!) }
       : ready && o.claim_mode === 'guest' ? { type: 'claim_with_guest_session' }
       : ready && origin ? { type: 'open_owner_claim_page', url: origin + '/claim-pk/' + o.order_id }
@@ -1305,7 +1352,7 @@ export class PurchaseLedger {
       ...o.product.custom && { amount_type: 'custom' },
       face: { amount: o.product.face_amount, currency: o.product.face_currency },
       total: { amount: o.pricing.total, currency: 'USDC' }, service_fee: { amount: o.pricing.fee, currency: 'USDC', bps: o.pricing.fee_bps },
-      payment_status, ...o.funding_verified && o.paid_amount && { paid: { amount: o.paid_amount, currency: o.payment?.tokenSymbol ?? 'USDC' } },
+      payment_status, ...o.state === 'awaiting_payment' && o.payin_seen && { payment_detected: true }, ...o.funding_verified && o.paid_amount && { paid: { amount: o.paid_amount, currency: o.payment?.tokenSymbol ?? 'USDC' } },
       payout: { status: o.payout?.status ?? 'none', ...o.payout?.tx_hash && { tx_hash: o.payout.tx_hash } },
       supplier_settlement: { status: o.supplier_settlement ?? 'none' },
       fulfillment_status, ...o.case_reason && { case_reason: o.case_reason },

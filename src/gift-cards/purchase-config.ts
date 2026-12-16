@@ -14,9 +14,12 @@
  *  - GIFT_XLM_ENABLED           exactly "true": native Stellar XLM may pay a gift
  *    card, only for a quote asked with ?beta=xlm and only while XLM@1500 is
  *    listed in NATIVE_SOURCES_BETA.
+ *  - GIFT_ZEC_ENABLED           exactly "true": transparent ZEC may pay a gift
+ *    card, only while ZEC@9133 is listed in NATIVE_SOURCES_BETA and ZEC_RAIL is
+ *    "custody". No query flag: it is listed like any other coin.
  */
 import type { GiftEnv } from './auth'
-import { XLM_KEY, betaParamSymbols, parseBetaNativeSources } from '../routes/native-sources'
+import { XLM_KEY, ZEC_KEY, betaParamSymbols, parseBetaNativeSources, parseZecRail } from '../routes/native-sources'
 import { approvedCatalogProducts, type ApprovedProduct } from './bitrefill-catalog'
 import { pilotConfig } from './pilot'
 import { RETIRED_FUNDER_ADDRESS_20261124, resolveFunder } from '../funder-address'
@@ -41,6 +44,11 @@ export function giftXlmOpen(env: GiftEnv): boolean {
 /** ... and this request opted in with ?beta=xlm. */
 export function giftXlmRequested(env: GiftEnv, url: URL): boolean {
   return giftXlmOpen(env) && betaParamSymbols(url).has('xlm')
+}
+/** Transparent ZEC is open for gift cards on this deployment. Custody rail only: the near rail needs a longer-lived invoice than Bitrefill issues. */
+export function giftZecOpen(env: GiftEnv): boolean {
+  const e = env as { NATIVE_SOURCES_BETA?: string; ZEC_RAIL?: string }
+  return env.GIFT_ZEC_ENABLED === 'true' && parseBetaNativeSources(e.NATIVE_SOURCES_BETA).has(ZEC_KEY) && parseZecRail(e.ZEC_RAIL) === 'custody'
 }
 /** Approved catalog products (browse), any brand. Empty on invalid config. */
 export function catalogProducts(env: GiftEnv): ApprovedProduct[] {
