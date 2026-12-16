@@ -758,6 +758,12 @@ export async function handleRozoWebhook(
     })
   }
 
+  // Gift orders still waiting for their supplier bill (gift-cards/late-invoice.ts)
+  // are not a payable invoice of any provider. The gift ledger reads them itself.
+  if (plId.startsWith('giftlate_')) {
+    return json(200, { ok: true, ignored: 'gift order without a supplier bill yet', eventId, eventType, plId })
+  }
+
   // 5a. Legacy Bitrefill orders (wallet_bitrefillpay, created before the
   // funder model) settle directly: Rozo pays the Bitrefill address and there
   // is nothing for the router to pay. Funder-model orders live under

@@ -13,6 +13,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 vi.mock('../src/routes/relink-solana', () => ({ checkSolanaDepositUnfunded: async () => false, isSolanaLegRow: () => false, solanaDepositAddressOf: () => null, SOLANA_CHAIN_ID: '900' }))
 
+const alerts: string[] = []
+vi.mock('../src/utils/alert', async orig => ({ ...await orig<object>(), sendAlert: async (_: unknown, t: string) => void alerts.push(t) }))
+
 import { GiftCardLedger, giftRoute } from '../src/gift-cards/ledger'
 import { SimulationStorage } from '../src/gift-cards/simulation-harness'
 import { hash } from '../src/gift-cards/auth'
@@ -48,6 +51,7 @@ const FAKE_CODE = 'TEST-PLACEHOLDER-CODE-7731'
 const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 const b64 = (x: Uint8Array) => Buffer.from(x).toString('base64url')
 let clock = 0
+const BIND_KEY = 'b'.repeat(64)
 const at = (ms: number) => { clock = ms; vi.setSystemTime(ms) }
 
 const BRANDS = [
@@ -114,7 +118,9 @@ async function fixture(over: Record<string, unknown> = {}) {
     // Open catalog: list pages by country (gift card filter / exclusion filter), dynamic product details, supplier USDC amounts.
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
-    range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
+    range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined, amount: undefined as string | undefined }
+  // Pay-first coins: the payment rail's option answer and the endpoint that puts the bill on the Intents order.
+  const late = { option: {} as Record<string, unknown>, optionStatus: 200, bodies: [] as any[], bind: 'ok' as 'ok' | 'lost' | number | { status: number, reason: string }, binds: [] as string[] }
   const intents = { zecRefusal: undefined as string | undefined, zecRow: {} as Record<string, unknown>, lnRow: undefined as Record<string, unknown> | undefined, dryrun: undefined as Response | Error | undefined, dryruns: [] as any[], xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
@@ -150,7 +156,7 @@ async function fixture(over: Record<string, unknown> = {}) {
         bitrefill.invoiceLines.push(structuredClone(p))
         const value = bitrefill.lineValue ?? (p.package_id !== undefined ? String(b2.packages.find(([id]) => id === p.package_id)![1]) : String(p.value))
         const id = crypto.randomUUID()
-        const supplierAmount = d ? bitrefill.dynamicAmount[d.id] ?? value + '.5' : b2 === VIETNAM ? '4.25' : value + '.5'
+        const supplierAmount = bitrefill.amount ?? (d ? bitrefill.dynamicAmount[d.id] ?? value + '.5' : b2 === VIETNAM ? '4.25' : value + '.5')
         const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: d ? d.currency : b2 === VIETNAM ? 'VND' : 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: supplierAmount, amount_base: Number(supplierAmount) * 1e6, decimals: 6, expires_at: new Date(Date.now() + 3600000).toISOString(), status: 'unpaid', address: SINK } }
         bitrefill.invoices.set(id, inv)
         return Response.json({ data: inv })
@@ -161,6 +167,35 @@ async function fixture(over: Record<string, unknown> = {}) {
       return new Response(null, { status: 404 })
     }
     if (url.origin === 'https://intentapiv4.rozo.ai') {
+      if (url.pathname === '/functions/v1/tron-ton-alpha') {
+        count('rail:option')
+        late.bodies.push(body)
+        if (late.optionStatus !== 200) return Response.json({ error: 'synthetic' }, { status: late.optionStatus })
+        const ton = body.network === 'ton', trx = body.token === 'TRX', gross = body.baseServiceUsd + body.existingAppFeeUsd
+        const amount = trx ? (gross * 4).toFixed(1) : gross.toFixed(2)
+        return Response.json({ alpha: true, network: body.network, tokenSymbol: body.token, grossUsd: String(gross), expectedAmount: amount, expectedAmountAtomic: String(Math.round(Number(amount) * 1e6)),
+          tokenIdentity: ton ? '0:' + 'b1'.repeat(32) : trx ? 'native' : 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', receivingAddress: ton ? '0:' + 'c2'.repeat(32) : 'T' + 'a'.repeat(33), paymentReference: ton ? '123456' : null,
+          expiresAt: new Date(Date.now() + 3600000).toISOString(), expired: false, ...late.option })
+      }
+      if (url.pathname === '/functions/v1/gift-bill-bind') {
+        count('intents:bind')
+        const h = new Headers(init?.headers)
+        expect(h.get('x-gift-bind-signature')).toBe(createHmac('sha256', BIND_KEY).update('gift-bill-bind:v1\n' + h.get('x-gift-bind-ts') + '\n' + h.get('x-gift-bind-nonce') + '\n' + raw).digest('hex'))
+        late.binds.push(body.bill.invoiceId)
+        if (typeof late.bind === 'object') return Response.json({ error: 'synthetic', reason: late.bind.reason }, { status: late.bind.status })
+        if (typeof late.bind === 'number') return Response.json({ error: 'synthetic' }, { status: late.bind })
+        const id = 'bitrefill_' + body.bill.invoiceId, row = [...intents.rows.values()].find(r => r.id === body.payment_id)!
+        const already = row.orderId === id
+        if (!already) {
+          expect(row.orderId).toBe('giftlate_' + body.gift_order_id)
+          expect(row.status).toBe('payment_payout_completed')
+          intents.rows.delete(row.orderId)
+          Object.assign(row, { orderId: id, metadata: { ...row.metadata, bitrefill: body.bill } })
+          intents.rows.set(id, row)
+        }
+        if (late.bind === 'lost') throw Error('synthetic bind answer lost')
+        return Response.json({ ok: true, order_id: id, already })
+      }
       const byOrder = url.pathname.match(/\/payments\/order\/([^/]+)\/([^/]+)$/)
       if (byOrder) {
         count('intents:read')
@@ -337,7 +372,7 @@ async function fixture(over: Record<string, unknown> = {}) {
   const order = (id: string) => store.data.get('o:' + id) as any
   const rowOf = (id: string) => intents.rows.get('bitrefill_' + order(id).invoice.invoice_id)
   const fetches = () => net.mock.calls.length
-  return { api, bind, webhook, env, store, kv, ledger, calls, bitrefill, intents, authority, landing, pay, rpc, order, rowOf, fetches, responses, net }
+  return { late, api, bind, webhook, env, store, kv, ledger, calls, bitrefill, intents, authority, landing, pay, rpc, order, rowOf, fetches, responses, net }
 }
 type F = Awaited<ReturnType<typeof fixture>>
 
@@ -2276,5 +2311,190 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
     const h = await open(), q = await ask(h)
     h.env.GIFT_ZEC_ENABLED = 'false'
     expect(await h.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-zec-off01' })).toMatchObject({ status: 409, json: { reason: 'source_unavailable' } })
+  })
+})
+
+describe('coins paid before the supplier bill exists (TRON, TON)', () => {
+  const LATE = { GIFT_LATE_COINS: 'USDT@728126428,TRX@728126428,USDT@1600', GIFT_LATE_PRODUCTS: 'netflix-usa', GIFT_LATE_MAX_OPEN_USD: '500', GIFT_BILL_BIND_HMAC_SECRET: BIND_KEY }
+  const TRON = { chainId: '728126428', tokenSymbol: 'USDT' }
+  const NETFLIX = BRANDS[0], price = NETFLIX.face
+  const open = async (over: Record<string, unknown> = {}) => { const f = await fixture({ ...LATE, ...over }); await f.bind(); f.bitrefill.amount = price; return f }
+  const row = (f: F, id: string) => f.intents.rows.get(f.order(id).intents_order_id) as any
+  const poll = async (f: F, id: string, ms = 11_000) => { step(ms); return (await f.api('GET', '/v1/orders/' + id)).json }
+  const pay = (r: any) => { payin(r); r.source.amountReceived = null; payoutCompleted(r) }
+  async function paidUpTo(f: F, stage: string, source = TRON) {
+    const { o } = await buy(f, NETFLIX, { source })
+    pay(row(f, o.order_id))
+    for (let i = 0; i < 5 && f.order(o.order_id).late.stage !== stage; i++) await poll(f, o.order_id)
+    expect(f.order(o.order_id).late.stage).toBe(stage)
+    return o.order_id as string
+  }
+
+  it('is offered only when every setting is present, only on listed products, and beta needs the marker', async () => {
+    const pairs = async (f: F, product = 'netflix-usa', q = '') => JSON.stringify((await f.api('GET', '/v1/catalog/' + product + q)).json.purchase_schema)
+    const f = await open()
+    expect(await pairs(f)).toContain('728126428')
+    expect(await pairs(f, 'steam-usa')).not.toContain('728126428')
+    for (const k of Object.keys(LATE)) {
+      const g = await open({ [k]: undefined })
+      expect(await pairs(g)).not.toContain('728126428')
+      expect((await g.api('POST', '/v1/quotes', { body: quoteBody(NETFLIX, TRON) })).json.error).toBe('UNSUPPORTED_SOURCE')
+    }
+    const b = await open({ GIFT_LATE_COINS: undefined, GIFT_LATE_COINS_BETA: 'USDT@728126428' })
+    expect(await pairs(b)).not.toContain('728126428')
+    expect(await pairs(b, 'netflix-usa', '?beta=zec')).toContain('728126428')
+    expect(f.calls['rail:option']).toBeUndefined()
+  })
+
+  it('takes the payment, then opens one bill, binds it, pays it once and delivers the card', async () => {
+    const f = await open()
+    const { q, o } = await buy(f, NETFLIX, { source: TRON })
+    expect(q).toMatchObject({ total: { amount: q.supplier.amount }, network_fee: { currency: 'USDC' } })
+    expect(Number(q.network_fee.amount)).toBeCloseTo(Math.max(0.3, Number(price) / 100), 6)
+    expect(o).toMatchObject({ payment_status: 'awaiting_funds', network_fee: q.network_fee, next_action: { type: 'pay', payment: { chainId: '728126428', tokenSymbol: 'USDT', decimals: 6 } } })
+    expect(f.calls['bitrefill:invoice']).toBeUndefined()
+    expect(f.late.bodies[0]).toMatchObject({ merchantOrderId: 'giftlate_' + o.order_id, providerInvoiceKey: 'giftlate_' + o.order_id, baseServiceUsd: Number(price), network: 'tron', token: 'USDT' })
+    const r = row(f, o.order_id)
+    expect(r.metadata).toMatchObject({ provider: 'bitrefill', original: q.supplier.amount, gift_managed: { v: 1, order_id: o.order_id } })
+    expect(r.metadata.bitrefill).toBeUndefined()
+    payin(r); r.source.amountReceived = null
+    expect(await poll(f, o.order_id)).toMatchObject({ payment_status: 'received', fulfillment_status: 'processing' })
+    await poll(f, o.order_id)
+    expect(f.calls['bitrefill:invoice']).toBeUndefined() // the payout is not complete yet
+    payoutCompleted(r)
+    expect(await f.webhook(r)).toMatchObject({ ignored: 'gift order without a supplier bill yet' })
+    for (let i = 0; i < 4; i++) await poll(f, o.order_id)
+    const x = f.order(o.order_id)
+    expect(x).toMatchObject({ late: { stage: 'bound' }, intents_order_id: 'bitrefill_' + x.invoice.invoice_id })
+    expect(f.calls).toMatchObject({ 'bitrefill:invoice': 1, 'intents:bind': 1 })
+    expect(f.calls.pay).toBeUndefined()
+    step(120_000)
+    await sweepBitrefillFulfillments(f.env)
+    await sweepBitrefillFulfillments(f.env)
+    expect(f.calls.pay).toBe(1)
+    f.bitrefill.delivered.add(x.invoice.invoice_id)
+    expect(await poll(f, o.order_id)).toMatchObject({ supplier_settlement: { status: 'paid' }, fulfillment_status: 'ready_to_claim' })
+  })
+
+  it('TRX and TON USDT show the amount, address and code of the payment rail', async () => {
+    const f = await open()
+    const trx = (await buy(f, NETFLIX, { source: { chainId: '728126428', tokenSymbol: 'TRX' } })).o
+    expect(trx.next_action.payment).toMatchObject({ tokenSymbol: 'TRX', receiverAddress: 'T' + 'a'.repeat(33) })
+    expect(trx.next_action.payment.memo).toBeUndefined()
+    const g = await open()
+    expect((await buy(g, NETFLIX, { source: { chainId: '1600', tokenSymbol: 'USDT' } })).o.next_action.payment).toMatchObject({ chainId: '1600', memo: '123456' })
+  })
+
+  it('a lost bind answer repeats the same bill; a bill never bound and too old is replaced', async () => {
+    const f = await open()
+    f.late.bind = 'lost'
+    const id = await paidUpTo(f, 'bind')
+    await poll(f, id)
+    f.late.bind = 'ok'
+    await poll(f, id)
+    expect(f.order(id).late.stage).toBe('bound')
+    expect(new Set(f.late.binds).size).toBe(1)
+    expect(f.calls['bitrefill:invoice']).toBe(1)
+
+    const g = await open()
+    g.late.bind = { status: 422, reason: 'expiry' }
+    const id2 = await paidUpTo(g, 'bind')
+    await poll(g, id2)
+    expect(g.order(id2).late.stage).toBe('bill')
+    g.late.bind = 'ok'
+    for (let i = 0; i < 3; i++) await poll(g, id2)
+    expect(g.order(id2).late.stage).toBe('bound')
+    expect(g.calls['bitrefill:invoice']).toBe(2)
+  })
+
+  it('refused binds go to a person, temporary ones wait', async () => {
+    for (const bind of [503, 429, { status: 409, reason: 'not_paid_out' }] as const) {
+      const f = await open()
+      f.late.bind = bind
+      const id = await paidUpTo(f, 'bind')
+      await poll(f, id)
+      expect(f.order(id)).toMatchObject({ state: 'payment_received', late: { stage: 'bind' } })
+    }
+    for (const bind of [{ status: 409, reason: 'marker' }, { status: 422, reason: 'pay_to' }, 404] as const) {
+      const f = await open()
+      f.late.bind = bind
+      const id = await paidUpTo(f, 'bind')
+      expect(await poll(f, id)).toMatchObject({ fulfillment_status: 'review_required' })
+      expect(f.order(id).case_reason).toMatch(/^BILL_BIND_REFUSED:/)
+      expect(f.calls.pay).toBeUndefined()
+    }
+  })
+
+  it('a dearer bill is never bound: retried for a day, then a person decides', async () => {
+    const f = await open()
+    f.bitrefill.amount = String(Number(price) + 0.01)
+    const id = await paidUpTo(f, 'bill')
+    expect(await poll(f, id)).toMatchObject({ fulfillment_status: 'processing', purchase_delay: 'PRICE_ROSE' })
+    await poll(f, id)
+    expect(f.calls['bitrefill:invoice']).toBe(1) // not again before 30 minutes
+    await poll(f, id, 31 * 60_000)
+    expect(f.calls['bitrefill:invoice']).toBe(2)
+    expect(await poll(f, id, 24 * 3_600_000)).toMatchObject({ fulfillment_status: 'review_required', case_reason: 'SUPPLIER_PRICE_ROSE' })
+    expect(f.calls['intents:bind']).toBeUndefined()
+    expect(alerts.filter(t => t.includes(id) && t.includes('SUPPLIER_PRICE_ROSE'))).toHaveLength(1)
+    // Back at the old price within the day: the card is bought.
+    const g = await open()
+    g.bitrefill.amount = String(Number(price) + 0.01)
+    const id2 = await paidUpTo(g, 'bill')
+    await poll(g, id2)
+    g.bitrefill.amount = price
+    for (let i = 0; i < 2; i++) await poll(g, id2, 31 * 60_000)
+    expect(g.order(id2).late.stage).toBe('bound')
+  })
+
+  it('late, returned and foreign payments never buy a card', async () => {
+    const cases: [string, (r: any, f: F) => void][] = [
+      ['LATE_PAYIN', r => { step(70 * 60_000); pay(r) }],
+      ['PAYIN_RETURNED_UPSTREAM', r => { r.status = 'payment_bounced' }],
+      ['FUNDER_DESTINATION_MISMATCH', r => { pay(r); r.destination.amount = '1' }],
+      ['GIFT_MARKER_MISMATCH', r => { pay(r); r.metadata = { ...r.metadata, gift_managed: { v: 1, order_id: crypto.randomUUID() } } }],
+    ]
+    for (const [reason, change] of cases) {
+      const f = await open(), { o } = await buy(f, NETFLIX, { source: TRON })
+      change(row(f, o.order_id), f)
+      expect(await poll(f, o.order_id)).toMatchObject({ case_reason: reason, fulfillment_status: 'review_required' })
+      expect(f.calls['bitrefill:invoice']).toBeUndefined()
+    }
+    // Paid in time, seen only after the deadline: still delivered.
+    const f = await open(), { o } = await buy(f, NETFLIX, { source: TRON })
+    const r = row(f, o.order_id), sent = Date.now() + 50 * 60_000
+    expect((await poll(f, o.order_id, 70 * 60_000)).payment_status).toBe('expired')
+    pay(r); r.source.confirmedAt = new Date(sent).toISOString()
+    expect((await poll(f, o.order_id)).payment_status).toBe('received')
+  })
+
+  it('a refused or broken option shows no address; a lost answer is asked again', async () => {
+    const f = await open()
+    f.late.optionStatus = 400
+    expect((await buy(f, NETFLIX, { source: TRON })).o).toMatchObject({ payment_status: 'expired', next_action: { type: 'requote' } })
+    const g = await open()
+    g.late.optionStatus = 502
+    const { o } = await buy(g, NETFLIX, { source: TRON })
+    expect(o.next_action.type).toBe('wait')
+    g.late.optionStatus = 200
+    expect((await poll(g, o.order_id)).next_action.type).toBe('pay')
+    expect(g.calls['intents:create']).toBe(1)
+  })
+
+  it('the total of cards not bought yet is capped; switched off means requote', async () => {
+    const f = await open({ GIFT_LATE_MAX_OPEN_USD: String(Math.ceil(Number(price) * 1.5)) })
+    await buy(f, NETFLIX, { source: TRON })
+    const ask = () => f.api('POST', '/v1/quotes', { body: quoteBody(NETFLIX, TRON) })
+    expect((await ask()).json).toMatchObject({ status: 'indicative', reason: 'limit_exceeded' })
+    step(65 * 60_000)
+    await f.ledger.alarm()
+    await f.bind()
+    expect((await ask()).json.reason).toBe('limit_exceeded') // expired, a payment may still turn up
+    step(60 * 60_000)
+    await f.bind()
+    expect((await ask()).json.status).toBe('payable')
+    const g = await open(), q = await g.api('POST', '/v1/quotes', { body: quoteBody(NETFLIX, TRON) })
+    g.env.GIFT_LATE_COINS = ''
+    expect(await g.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-late-off1' })).toMatchObject({ status: 409, json: { reason: 'source_unavailable' } })
   })
 })
