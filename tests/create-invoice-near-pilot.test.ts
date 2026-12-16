@@ -295,13 +295,18 @@ describe('pilot source table (N4, N6)', () => {
     expect([...parseBetaNativeSources(ALL_PILOT_BETA)].sort()).toEqual(['BCH@9004', 'BTC@9000', 'DOGE@9003', 'LTC@9001', 'ZEC@9133'])
   })
 
-  it('production NATIVE_SOURCES_BETA lists the pilot coins for internal testing (2026-12-13)', async () => {
+  it('production NATIVE_SOURCES_BETA lists the pilot coins and, last, the hidden XLM beta', async () => {
     const { readFileSync } = await import('node:fs')
     const toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8')
     const line = toml.split('\n').find((l) => /^NATIVE_SOURCES_BETA\s*=/.test(l))
-    expect(line).toBe(`NATIVE_SOURCES_BETA = "${ALL_PILOT_BETA}"`)
+    expect(line).toBe(`NATIVE_SOURCES_BETA = "${ALL_PILOT_BETA},XLM@1500"`)
     const value = line!.split('"')[1]
-    expect([...parseBetaNativeSources(value)].sort()).toEqual(['BCH@9004', 'BTC@9000', 'DOGE@9003', 'LTC@9001', 'ZEC@9133'])
+    expect([...parseBetaNativeSources(value)].sort()).toEqual(['BCH@9004', 'BTC@9000', 'DOGE@9003', 'LTC@9001', 'XLM@1500', 'ZEC@9133'])
+    // Listed is not public: XLM joins only a request that carries ?beta=xlm.
+    const base = parseNativeSources('ETH@8453')
+    expect(withBetaSources(base, value, 'https://x/q').has('XLM@1500')).toBe(false)
+    expect(withBetaSources(base, value, 'https://x/q?beta=zec').has('XLM@1500')).toBe(false)
+    expect(withBetaSources(base, value, 'https://x/q?beta=xlm').has('XLM@1500')).toBe(true)
   })
 
   it('sourceMeta: near rail metadata on either ZEC_RAIL, no confirmations, no min', () => {
