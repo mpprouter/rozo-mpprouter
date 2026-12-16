@@ -145,6 +145,8 @@ export interface XmrAttempt {
   estimatedAtomic: string
   creditsCents: string
   grossCents: string
+  /** Surcharge this attempt was priced with (absent on older attempts = XMR_LEGACY_PROVIDER_FEE_BPS). Display only. */
+  providerFeeBps?: number
   feeLabel: 'provider_fee' | 'estimated_provider_fee'
   quoteId: string | null
   merchant: string

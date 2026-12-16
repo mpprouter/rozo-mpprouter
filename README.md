@@ -271,7 +271,7 @@ Operating rule:
   empty state, the release deletes it) or 3 (a link with history: one
   conflict retry), plus 1 read per order write (the fence check).
 - Limits are code constants in `src/routes/xmr-beta-pricing.ts`: $30 credits
-  minimum (shown), $1,200 gross maximum (credits plus the 3% provider fee,
+  minimum (shown), $1,200 gross maximum (credits plus the 4% surcharge,
   never shown). `XMR_BETA_MIN_CREDITS_USD` / `XMR_BETA_MAX_GROSS_USD` may only
   make them stricter. The 10,700 / 3,500 caps above still apply underneath.
 - Daily cap during the Beta (founder 2026-12-09: "max 3k per day for xmr ...
