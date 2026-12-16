@@ -527,7 +527,7 @@ export async function estimateNativeSource(env: Env, source: { chainId: string; 
         source: { chainId: source.chainId, tokenSymbol: source.tokenSymbol },
         destination: { chainId: BASE_CHAIN_ID, receiverAddress, tokenSymbol: 'USDC', tokenAddress: BASE_USDC_TOKEN, amount: total },
       }),
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(6000),
     })
     const d = await r.json() as { status?: unknown; source?: { tokenSymbol?: unknown; amount?: unknown } } | null
     const amount = d?.source?.amount
