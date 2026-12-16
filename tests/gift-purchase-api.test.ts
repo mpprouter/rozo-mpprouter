@@ -114,7 +114,7 @@ async function fixture(over: Record<string, unknown> = {}) {
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
     range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
-  const intents = { xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
+  const intents = { dryrun: undefined as Response | Error | undefined, dryruns: [] as any[], xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -169,6 +169,12 @@ async function fixture(over: Record<string, unknown> = {}) {
       if (url.pathname.endsWith('/delivered')) { count('intents:delivered'); return Response.json({ ok: true }) }
       const byId = url.pathname.match(/\/payments\/([0-9a-f-]{36})$/)
       if (byId && method === 'GET') { count('intents:read-id'); const row = [...intents.rows.values()].find(r => r.id === byId[1]); return row ? Response.json(structuredClone(row)) : new Response(null, { status: 404 }) }
+      if (method === 'POST' && url.pathname.endsWith('/payment-api/') && url.search === '?dryrun=true') {
+        count('intents:dryrun')
+        intents.dryruns.push(body)
+        if (intents.dryrun instanceof Error) throw intents.dryrun
+        return intents.dryrun ?? Response.json({ error: { code: 'x' } }, { status: 503 })
+      }
       if (method === 'POST' && url.pathname.endsWith('/payment-api/')) {
         count('intents:create')
         if (intents.rows.has(body.orderId)) return Response.json({ error: { code: 'orderIdConflict' } }, { status: 409 })
@@ -1912,6 +1918,30 @@ describe('native XLM for gift cards (GIFT_XLM_ENABLED, ?beta=xlm)', () => {
       await sweepBitrefillFulfillments(f.env, Date.now())
       expect(f.calls.pay ?? 0).toBe(0)
     }
+  })
+
+  it('a native quote shows the estimated coin amount; any failure only leaves it out', async () => {
+    const dry = (tokenSymbol: string, amount: unknown, status = 200) => Response.json({ status: 'dryrun', source: { tokenSymbol, amount } }, { status })
+    for (const [source, query] of [[XLM, '?beta=xlm'], [{ chainId: '8453', tokenSymbol: 'ETH' }, '']] as const) {
+      const f = await fixture(ON)
+      await f.bind()
+      f.intents.dryrun = dry(source.tokenSymbol, '262.1234567')
+      const q = await ask(f, '/v1/quotes' + query, source)
+      expect(q.json).toMatchObject({ status: 'payable', source_estimate: { amount: '262.1234567', currency: source.tokenSymbol } })
+      expect(f.intents.dryruns[0]).toMatchObject({ type: 'exactOut', source, destination: { chainId: '8453', tokenSymbol: 'USDC', amount: q.json.total.amount } })
+      expect(f.intents.dryruns[0].orderId).toBeUndefined()
+      for (const bad of [new Error('timeout'), undefined, dry('USDC', '1'), dry(source.tokenSymbol, '0'), dry(source.tokenSymbol, 'x'), dry(source.tokenSymbol, '1', 500)]) {
+        f.intents.dryrun = bad
+        const r = await ask(f, '/v1/quotes' + query, source)
+        expect(r.json.status).toBe('payable')
+        expect(r.json.source_estimate).toBeUndefined()
+      }
+      expect(f.calls['intents:create'] ?? 0).toBe(0)
+    }
+    const f = await fixture(ON)
+    await f.bind()
+    await ask(f, '/v1/quotes', { chainId: '8453', tokenSymbol: 'USDC' })
+    expect(f.calls['intents:dryrun'] ?? 0).toBe(0)
   })
 
   it('unpaid until the bill ends: no payment instructions, the buyer is asked to requote', async () => {
