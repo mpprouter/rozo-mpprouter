@@ -2486,6 +2486,13 @@ describe('coins paid before the supplier bill exists (TRON, TON)', () => {
     await buy(f, NETFLIX, { source: TRON })
     const ask = () => f.api('POST', '/v1/quotes', { body: quoteBody(NETFLIX, TRON) })
     expect((await ask()).json).toMatchObject({ status: 'indicative', reason: 'limit_exceeded' })
+    step(65 * 60_000)
+    await f.ledger.alarm()
+    await f.bind()
+    expect((await ask()).json.reason).toBe('limit_exceeded') // expired, a payment may still turn up
+    step(60 * 60_000)
+    await f.bind()
+    expect((await ask()).json.status).toBe('payable')
     const g = await open(), q = await g.api('POST', '/v1/quotes', { body: quoteBody(NETFLIX, TRON) })
     g.env.GIFT_LATE_COINS = ''
     expect(await g.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-late-off1' })).toMatchObject({ status: 409, json: { reason: 'source_unavailable' } })

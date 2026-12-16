@@ -880,7 +880,10 @@ export class PurchaseLedger {
     }
     return sum
   }
-  private lateHolds(o: FunderOrder) { return ['opening', 'awaiting_payment', 'payment_received', 'manual_review'].includes(o.state) }
+  /** An unpaid order keeps its room for an hour after its deadline: a payment sent in time can be seen late. */
+  private lateHolds(o: FunderOrder) {
+    return ['opening', 'awaiting_payment', 'payment_received', 'manual_review'].includes(o.state) || (o.state === 'expired' && now() <= (o.pay_by ?? 0) + 3_600_000)
+  }
 
   /**
    * One open supplier invoice per buyer + package: concurrent identical
