@@ -51,6 +51,10 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_CUSTOM_AMOUNT_ENABLED` | Exactly `"true"`: custom face amounts on supplier ranges (below). Anything else: fixed packages only, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 | `GIFT_XLM_ENABLED` | Exactly `"true"`: native Stellar XLM may pay a gift card (below). Anything else: XLM is refused and never listed. On in `wrangler.toml` since 2026-12-16 (founder). |
 | `GIFT_ZEC_ENABLED` | `"true"`: transparent ZEC may pay a gift card (below). `"beta"`: only for requests with `beta=zec`, which the chat backend adds for test pages. Anything else: ZEC is refused and never listed. |
+| `GIFT_LATE_COINS`, `GIFT_LATE_COINS_BETA` | Comma-separated coins that are paid before the supplier bill exists (below): `USDT@728126428`, `TRX@728126428`, `USDT@1600`. The beta list applies only to requests with `beta=zec`. Absent = none. |
+| `GIFT_LATE_PRODUCTS` | Comma-separated product ids sold this way: USD cards the supplier bills at exactly their face value. Absent = none. |
+| `GIFT_LATE_MAX_OPEN_USD` | Whole USD, largest total of such orders that are open, paid but not bought yet, or held for a person. Absent = closed. |
+| `GIFT_BILL_BIND_HMAC_SECRET` | Secret (`wrangler secret`, at least 32 characters), shared with the Intents `gift-bill-bind` endpoint. Absent = closed. |
 
 Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `brand: "STEAM"` with US/USD; Steam is NOT in the production list),
@@ -439,3 +443,24 @@ Only the latest token acknowledges delivery. A lost reveal response can be
 retried through the same browser before the claim window ends. Removing entry
 eligibility stops new orders while retaining access to existing purchases.
 Losing the session requires a separate ownership recovery process.
+
+## Coins paid before the supplier bill exists
+
+TRON and TON payments can confirm after a supplier bill has expired, so for
+these coins the order takes the payment first and opens the bill afterwards
+(`src/gift-cards/late-invoice.ts`). All four settings above are needed; by
+default nothing is offered.
+
+1. Quote: no supplier call. Total = USD face value. `network_fee` is 1%, at
+   least 0.30 USD, and is added on the paying side.
+2. Order: one Intents order `giftlate_<order id>` paying the funder wallet, plus
+   the coin's payment instructions.
+3. After Intents has paid the funder wallet: one supplier bill. A bill above the
+   paid amount is never used; the order retries every 30 minutes for 24 hours
+   (`purchase_delay: PRICE_ROSE`), then goes to review.
+4. `gift-bill-bind` puts the bill on the Intents order once and renames it to
+   `bitrefill_<bill id>`. From there the normal settle path pays it, with all its
+   checks. A bill that was never bound is never paid.
+
+Rollback: empty `GIFT_LATE_COINS` and `GIFT_LATE_COINS_BETA`. Orders already paid
+still finish while the bind secret stays set.

@@ -64,6 +64,12 @@ export interface GiftEnv {
   GIFT_ZEC_ENABLED?: string
   GIFT_LIGHTNING_ENABLED?: string
   GIFT_SHORTFALL_BPS?: string
+  /** Coins taken before the supplier bill exists (late-invoice.ts). All five are needed, absent = off. */
+  GIFT_LATE_COINS?: string
+  GIFT_LATE_COINS_BETA?: string
+  GIFT_LATE_PRODUCTS?: string
+  GIFT_LATE_MAX_OPEN_USD?: string
+  GIFT_BILL_BIND_HMAC_SECRET?: string
 }
 export type GiftAuthMode='simulation'|'readonly-catalog'|'pilot'
 const enc = new TextEncoder()

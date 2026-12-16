@@ -496,7 +496,7 @@ function nativeShown(data: Record<string, any>): ShownOption | null {
 }
 
 /** TRON USDT, TRON TRX and TON USDT: the checks the route has always made. */
-function listedShown(option: AlphaOptionDef, data: Record<string, any>): ShownOption | null {
+export function listedShown(option: AlphaOptionDef, data: Record<string, any>): ShownOption | null {
   const expected = typeof data.expectedAmount === 'string' ? data.expectedAmount : ''
   const decimalsOk = new RegExp(`^\\d+\\.\\d{${option.displayDecimals}}$`).test(expected)
   // Atomic amount (6 decimals) for wallet links (TON QR). Must be the same

@@ -47,6 +47,7 @@ import {
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
 import { STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
+import { advanceLate, isLateCoin, lateCoins, lateNetworkFeeAtomic, lateOpenCapAtomic, lateProduct, LATE_ORDER_PREFIX, openLateOrder, placeholderInvoice, refreshLatePayment, type LateHost, type LateState } from './late-invoice'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
@@ -97,6 +98,8 @@ type Quote = {
   open?: { country: string; currency: string; name: string }
   /** Custom face amount: face.amount is the card value, package_id is ''. */
   custom?: true
+  /** Paid before a supplier bill exists: the card to buy then. invoice_id and attempt are ''. */
+  late?: { selection: BitrefillProductSelection }
 }
 export type PaymentInstructions = { rozoPaymentId: string; chainId: string; tokenSymbol: string; tokenAddress: string; amount: string; receiverAddress: string; memo?: string; receiverAddressContract?: string; receiverMemoContract?: string; decimals?: number }
 export type FunderOrder = {
@@ -112,6 +115,8 @@ export type FunderOrder = {
   supplier_settlement?: 'none' | 'paying' | 'paid' | 'unknown'
   case_reason?: string; reconcile_stage?: 'payment_open' | 'settlement' | 'delivery'
   evidence_since?: number
+  /** Payment first, supplier bill afterwards (late-invoice.ts). invoice is a stand-in until stage 'bound'. */
+  late?: LateState; late_since?: number; network_fee?: string
   // ZEC only: last moment a confirmation is accepted (pay_by is the last moment
   // to send), the smallest amount upstream settles, and a payment seen but not
   // confirmed yet.
@@ -179,7 +184,7 @@ const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase()
 const absent = (v: unknown) => v === undefined || v === null || v === ''
 
 /** Open native coins for a gift purchase: NATIVE_SOURCES, plus the coins this request is offered. */
-type Offer = { xlm: boolean; zec: boolean; ln: boolean }
+type Offer = { xlm: boolean; zec: boolean; ln: boolean; late?: { chainId: string; tokenSymbol: string }[] }
 const giftNatives = (env: { NATIVE_SOURCES?: string }, offer: Offer) => {
   const out = parseNativeSources(env.NATIVE_SOURCES)
   if (offer.xlm) out.add(XLM_KEY)
@@ -196,6 +201,7 @@ export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, offer
     if (t.length) out[chain] = t
   }
   if (offer.ln) out.lightning = ['BTC']
+  for (const c of offer.late ?? []) out[c.chainId] = [...out[c.chainId] ?? [], c.tokenSymbol]
   return out
 }
 
@@ -620,7 +626,11 @@ export class PurchaseLedger {
     return pjson({ items, total, next_cursor: next < total ? String(next) : null })
   }
   private offer(url: URL): Offer {
-    return { xlm: giftXlmRequested(this.env, url), zec: giftZecOffered(this.env, giftZecMarked(url)), ln: giftLightningOffered(this.env, giftZecMarked(url)) }
+    return { xlm: giftXlmRequested(this.env, url), zec: giftZecOffered(this.env, giftZecMarked(url)), ln: giftLightningOffered(this.env, giftZecMarked(url)), late: lateCoins(this.env, giftZecMarked(url)) }
+  }
+  /** The coins offered for this product: pay-first coins only for the products listed for them. */
+  private offerFor(offer: Offer, p: ApprovedProduct): Offer {
+    return lateProduct(this.env, p) ? offer : { ...offer, late: [] }
   }
 
   private async catalogDetail(ctx: Ctx, productId: string, offer: Offer): Promise<Response> {
@@ -629,6 +639,7 @@ export class PurchaseLedger {
     let p = catalogProducts(this.env).find(x => x.product_id === productId)
     if (!p) { const o = await this.openListed(productId); if (o) p = openProductOf(o) }
     if (!p) return perr(404, 'NOT_FOUND')
+    offer = this.offerFor(offer, p)
     const d = await this.detail(p)
     const packages = d?.detail.packages ?? []
     const max = pilotConfig(this.env)?.maxFaceAtomic
@@ -684,6 +695,8 @@ export class PurchaseLedger {
   private async checkSource(raw: unknown, offer: Offer): Promise<{ ok: true; source: Source } | { ok: false }> {
     const s = raw as Record<string, unknown> | undefined
     if (!s || typeof s !== 'object' || typeof s.chainId !== 'string' || typeof s.tokenSymbol !== 'string') return { ok: false }
+    const late = offer.late?.find(c => c.chainId === s.chainId && c.tokenSymbol === s.tokenSymbol)
+    if (late) return s.intent === undefined && s.stellarWallet === undefined ? { ok: true, source: { ...late } } : { ok: false }
     const { resolveSource } = await import('../routes/create-invoice')
     const r = resolveSource({ chainId: s.chainId, tokenSymbol: s.tokenSymbol }, giftNatives(this.env as { NATIVE_SOURCES?: string }, offer))
     if (!r.resolved) return { ok: false }
@@ -739,6 +752,7 @@ export class PurchaseLedger {
     let product = products.find(p => p.product_id === b.product_id)
     if (!product) { const o = await this.openListed(b.product_id); if (o) product = openProductOf(o) }
     if (!product) return perr(422, 'INPUT_REQUIRED', { fields: ['product_id'], allowed: { product_id: products.map(p => p.product_id) } })
+    offer = this.offerFor(offer, product)
     const src = await this.checkSource(b.source, offer)
     if (!src.ok) return perr(422, 'UNSUPPORTED_SOURCE', { fields: ['source'], allowed: allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, offer) })
     const source = src.source, packageId = byFace ? '' : b.package_id as string
@@ -779,6 +793,7 @@ export class PurchaseLedger {
       pick = pkg
     }
     const isCustom = pick.custom === true, pickId = pick.package_id
+    if (isLateCoin(source)) return this.lateQuote(ctx, product, pick, source, d.detail.status)
     // ZEC: the bill must outlive the price lock plus confirmations, so an older
     // open bill is replaced instead of shared.
     const zec = isZec(source)
@@ -826,6 +841,46 @@ export class PurchaseLedger {
       ? await (await import('../routes/bitrefill-invoice')).estimateNativeSource(this.env as never, source, quote.pricing.total, quote.funder) : null
     return pjson(this.quoteView(quote, payable && quote.expires_at > now() ? 'payable' : 'indicative', estimate ? { source_estimate: { amount: estimate, currency: source.tokenSymbol } } : {}))
   }
+
+  /**
+   * A quote without a supplier bill. The card costs its USD face value; the bill
+   * opened after the payment may be lower, never higher (late-invoice.ts).
+   */
+  private async lateQuote(ctx: Ctx, product: ApprovedProduct, pick: { package_id: string; face_amount: string; custom?: true }, source: Source, stock: string): Promise<Response> {
+    const no = (reason: string) => this.indicative(product, pick.package_id, pick.face_amount, source, reason, pick.custom === true)
+    if (stock !== 'available') return no('supplier_unavailable')
+    const price = parseUsdcAtomic(pick.face_amount), fee = computeServiceFeeAtomic(price, BITREFILL_FEE_BPS), total = price + fee
+    const funder = funderPrecheck(this.env, price)
+    if (!funder.ok) return no('purchase_paused')
+    if (await this.lateOpenTotal(this.store) + total > (lateOpenCapAtomic(this.env) ?? 0n)) return no('limit_exceeded')
+    const t = now(), dedupe = ['pq-late', ctx.owner, product.product_id, pick.custom ? '=' + pick.face_amount : pick.package_id, source.chainId, source.tokenSymbol].join(':')
+    const quote = await this.store.transaction(async tx => {
+      const prior = await tx.get<string>(dedupe), old = prior ? await tx.get<Quote>('pq:' + prior) : undefined
+      if (old && old.expires_at > t && old.pricing.fee_bps === BITREFILL_FEE_BPS && old.pricing.supplier === formatUsdcAtomic(price) && !await tx.get('po-quote:' + ctx.owner + ':' + old.quote_id)) return old
+      const q: Quote = {
+        quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: '', product_id: product.product_id, package_id: pick.package_id,
+        face: { amount: pick.face_amount, currency: product.face_currency }, source,
+        pricing: { supplier: formatUsdcAtomic(price), fee: formatUsdcAtomic(fee), fee_bps: BITREFILL_FEE_BPS, total: formatUsdcAtomic(total) },
+        invoice_id: '', invoice_amount: formatUsdcAtomic(price), pay_by: t + PURCHASE_QUOTE_TTL_MS + PURCHASE_MIN_PAY_WINDOW_MS, expires_at: t + PURCHASE_QUOTE_TTL_MS, funder: funder.funder,
+        ...product.brand === 'OPEN' && { open: { country: product.billing_country, currency: product.face_currency, name: brandLabel(product) } },
+        ...pick.custom && { custom: true as const },
+        late: { selection: { productId: product.product_id, faceValue: pick.face_amount, faceCurrency: product.face_currency, ...!pick.custom && { packageId: pick.package_id } } },
+      }
+      await tx.put({ ['pq:' + q.quote_id]: q, [dedupe]: q.quote_id })
+      return q
+    })
+    return pjson(this.quoteView(quote, 'payable', { network_fee: { amount: formatUsdcAtomic(lateNetworkFeeAtomic(total)), currency: 'USDC' } }))
+  }
+  /** Total of pay-first orders whose card is not bought yet: open, paid, or held for a person. */
+  private async lateOpenTotal(s: Pick<DurableObjectStorage, 'get'>): Promise<bigint> {
+    let sum = 0n
+    for (const id of await s.get<string[]>('late-open') ?? []) {
+      const o = await s.get<FunderOrder>('o:' + id)
+      if (o && this.lateHolds(o)) sum += parseUsdcAtomic(o.pricing.total)
+    }
+    return sum
+  }
+  private lateHolds(o: FunderOrder) { return ['opening', 'awaiting_payment', 'payment_received', 'manual_review'].includes(o.state) }
 
   /**
    * One open supplier invoice per buyer + package: concurrent identical
@@ -951,12 +1006,17 @@ export class PurchaseLedger {
     const pinnedProduct = catalogProducts(this.env).find(p => p.product_id === q.product_id)
     const openProduct: ApprovedProduct | undefined = !pinnedProduct && q.open ? { brand: 'OPEN', billing_country: q.open.country, face_currency: q.open.currency, product_id: q.product_id, display: q.open.name } : undefined
     if (openProduct ? !this.purchasable(openProduct) : !purchaseProductIds(this.env).has(q.product_id)) return perr(503, 'PURCHASE_PAUSED', { reason: 'browse_only' })
-    const attempt = await this.store.get<Attempt>('pinv:' + q.attempt)
+    // Pay-first quote: no supplier invoice exists, so there is no stored attempt either.
+    const stub: Attempt | undefined = q.late && { id: '', owner: q.owner, wallet: '', product_id: q.product_id, package_id: q.package_id, face: q.face.amount, face_currency: q.face.currency,
+      selection: q.late.selection, state: 'created', invoice: placeholderInvoice(q.invoice_amount, now()), created: now(), ...q.custom && { custom: true as const } }
+    const attempt = stub ?? await this.store.get<Attempt>('pinv:' + q.attempt)
     const requote = (reason: string) => perr(409, 'REQUOTE_REQUIRED', { reason })
     if (q.expires_at <= now()) return requote('quote_expired')
     // An XLM quote (asked with ?beta=xlm) is ordered only while XLM is still open.
     const xlm = isStellarXlm(q.source.chainId, q.source.tokenSymbol)
-    if ((xlm && !giftXlmOpen(this.env)) || (isZec(q.source) && !giftZecOpen(this.env))) return requote('source_unavailable')
+    if ((xlm && !giftXlmOpen(this.env)) || (isZec(q.source) && !giftZecOpen(this.env)) ||
+      (q.late && !(lateProduct(this.env, { product_id: q.product_id, face_currency: q.face.currency }) && lateCoins(this.env, true).some(c => c.chainId === q.source.chainId && c.tokenSymbol === q.source.tokenSymbol))))
+      return requote('source_unavailable')
     if (!attempt || attempt.state !== 'created' || !attempt.invoice || attempt.order_id || attempt.invoice.invoice_id !== q.invoice_id ||
       attempt.invoice.amount !== q.invoice_amount || q.pay_by - now() < PURCHASE_MIN_PAY_WINDOW_MS) return requote('quote_not_payable')
     if (pre.funder.toLowerCase() !== q.funder.toLowerCase()) return requote('settlement_changed')
@@ -993,9 +1053,10 @@ export class PurchaseLedger {
       // Concurrent confirmations (any entry point) serialize here.
       const byKey = await tx.get<{ fp: string; oid: string }>(idem), byQ = await tx.get<{ fp: string; oid: string }>(byQuote)
       if (byKey || byQ) return { existing: true as const }
-      const a = await tx.get<Attempt>('pinv:' + q.attempt)
+      const a = stub ?? await tx.get<Attempt>('pinv:' + q.attempt)
       if (!a || a.state !== 'created' || a.order_id || !a.invoice || a.invoice.invoice_id !== q.invoice_id || q.expires_at <= now()) return 'requote' as const
-      if (await tx.get('managed-invoice:' + q.invoice_id)) return 'requote' as const
+      if (!stub && await tx.get('managed-invoice:' + q.invoice_id)) return 'requote' as const
+      if (stub && await this.lateOpenTotal(s) + parseUsdcAtomic(q.pricing.total) > (lateOpenCapAtomic(this.env) ?? 0n)) return 'requote' as const
       let eligible = ctx.kind === 'guest' ? this.guestAdmitted(ctx) : allowlisted(this.env, buyer.wallet)
       if (!eligible && ctx.kind === 'jws' && publicGiftOrders(this.env) && passkeyClaimConfig(this.env)) {
         const binding = await tx.get<{ wallet: string; generation: string; expires: number }>('wallet:' + ctx.owner)
@@ -1017,11 +1078,17 @@ export class PurchaseLedger {
         ...(q.source.chainId === '1500' && q.source.tokenSymbol === 'USDC' && !q.source.intent && !q.source.stellarWallet && { dedicatedStellar: true as const }),
         intents_order_id: 'bitrefill_' + a.invoice.invoice_id, createAttempted: true, createAttemptedAt: t,
         payout: { status: 'none' }, supplier_settlement: 'none',
+        ...stub && { late: { stage: 'collect' as const } },
       }
+      if (stub) o.intents_order_id = LATE_ORDER_PREFIX + o.order_id
       const mineIds = await tx.get<string[]>('purchase-orders:' + ctx.owner) ?? []
+      const lateOpen = [o.order_id]
+      // Expired orders stay listed while a payment can still turn up.
+      if (stub) for (const id of await tx.get<string[]>('late-open') ?? []) { const x = await tx.get<FunderOrder>('o:' + id); if (x && (this.lateHolds(x) || (x.state === 'expired' && this.needsWork(x)))) lateOpen.push(id) }
       await tx.put({
-        ['o:' + o.order_id]: o, ['managed-invoice:' + a.invoice.invoice_id]: { order_id: o.order_id, owner: ctx.owner },
-        [idem]: { fp, oid: o.order_id }, [byQuote]: { fp, oid: o.order_id }, ['pinv:' + a.id]: { ...a, order_id: o.order_id },
+        ['o:' + o.order_id]: o,
+        [idem]: { fp, oid: o.order_id }, [byQuote]: { fp, oid: o.order_id },
+        ...stub ? { 'late-open': lateOpen } : { ['managed-invoice:' + a.invoice.invoice_id]: { order_id: o.order_id, owner: ctx.owner }, ['pinv:' + a.id]: { ...a, order_id: o.order_id } },
         ['purchase-orders:' + ctx.owner]: [...mineIds, o.order_id], 'purchase-active': [...(await tx.get<string[]>('purchase-active') ?? []), o.order_id],
         'pilot-slots': publicGiftOrders(this.env) ? nextSlots : [...nextSlots, o.order_id], 'pinv-open': (await tx.get<string[]>('pinv-open') ?? []).filter(x => x !== a.id),
       })
@@ -1032,7 +1099,8 @@ export class PurchaseLedger {
     if (outcome === 'paused') return perr(503, 'PURCHASE_PAUSED', { reason: 'new_orders_paused' })
     if (outcome === 'limit') return perr(409, 'ORDER_LIMIT_REACHED')
     if ('existing' in outcome) return (await this.recoverOrder(ctx, idem, byQuote, fp)) ?? perr(409, 'IDEMPOTENCY_CONFLICT')
-    await this.openFunderOrder(outcome.order)
+    if (outcome.order.late) await openLateOrder(this.lateHost(), outcome.order)
+    else await this.openFunderOrder(outcome.order)
     const o = (await this.store.get<FunderOrder>('o:' + outcome.order.order_id))!
     return pjson(this.orderView(o), 201)
   }
@@ -1064,6 +1132,25 @@ export class PurchaseLedger {
    * managed-invoice authorization (never the public allowlist). Then the
    * Intents READ is the source of truth for the payment instructions.
    */
+  private lateHost(): LateHost {
+    return {
+      env: this.env, now, supplier: () => this.host.supplier(), update: (oid, from, patch) => this.update(oid, from, patch),
+      cancel: (oid, reason) => this.store.transaction(async tx => {
+        const cur = await tx.get<FunderOrder>('o:' + oid)
+        if (!cur || cur.state !== 'opening') return
+        await tx.put('o:' + oid, { ...cur, state: 'cancelled', case_reason: reason, changed: now() })
+        await this.host.releaseSlot(tx as unknown as DurableObjectStorage, oid)
+      }),
+      adoptBill: (oid, bill) => this.store.transaction(async tx => {
+        const cur = await tx.get<FunderOrder>('o:' + oid), k = 'managed-invoice:' + bill.invoice_id
+        const held = await tx.get<{ order_id: string }>(k)
+        if (!cur || cur.state !== 'payment_received' || cur.late?.stage !== 'bind' || cur.late.bill?.invoice_id !== bill.invoice_id || (held && held.order_id !== oid)) return false
+        await tx.put({ [k]: { order_id: oid, owner: cur.owner }, ['o:' + oid]: { ...cur, invoice: bill, intents_order_id: 'bitrefill_' + bill.invoice_id, late: { stage: 'bound' }, changed: now() } })
+        return true
+      }),
+    }
+  }
+
   private async openFunderOrder(o: FunderOrder) {
     const { handleBitrefillFunderCreate, managedInvoiceAuthorization } = await import('../routes/bitrefill-invoice')
     const { resolveSource } = await import('../routes/create-invoice')
@@ -1198,6 +1285,7 @@ export class PurchaseLedger {
   /** Payin evaluation from the Intents read (also used by the settle attest). */
   async refreshPayment(o: FunderOrder) {
     if (!['awaiting_payment', 'expired'].includes(o.state) || !o.payment || !o.pay_by) return
+    if (o.late) return refreshLatePayment(this.lateHost(), o)
     const { lookupOrder } = await import('../routes/bitrefill-invoice')
     const read = await lookupOrder(this.env as never, OPENROUTER_APP_ID, (this.env as { ROZO_INTENTS_API_KEY?: string }).ROZO_INTENTS_API_KEY, o.intents_order_id)
     const expireIfDue = async () => { if (o.state === 'awaiting_payment' && now() > o.pay_by! + (isZec(o.source) ? ZEC_SEEN_GRACE_MS : 0)) await this.update(o.order_id, ['awaiting_payment'], { state: 'expired' }) }
@@ -1273,9 +1361,14 @@ export class PurchaseLedger {
 
   /** Bounded, idempotent progress of one funder order. Never pays anything. */
   async advance(o: FunderOrder) {
+    if (o.late && o.state === 'opening') { await openLateOrder(this.lateHost(), o); return }
     if (o.state === 'opening' || (o.state === 'manual_review' && o.reconcile_stage === 'payment_open')) { await this.adoptFromRead(o); return }
     if (o.state === 'awaiting_payment' || o.state === 'expired') {
       await this.refreshPayment(o)
+      o = (await this.store.get<FunderOrder>('o:' + o.order_id))!
+    }
+    if (o.late && o.state === 'payment_received') {
+      if (!await advanceLate(this.lateHost(), o)) return
       o = (await this.store.get<FunderOrder>('o:' + o.order_id))!
     }
     if (o.state === 'payment_received' || (o.state === 'manual_review' && o.reconcile_stage === 'settlement')) {
@@ -1396,6 +1489,7 @@ export class PurchaseLedger {
       ...o.product.custom && { amount_type: 'custom' },
       face: { amount: o.product.face_amount, currency: o.product.face_currency },
       total: { amount: o.pricing.total, currency: 'USDC' }, service_fee: { amount: o.pricing.fee, currency: 'USDC', bps: o.pricing.fee_bps },
+      ...o.network_fee && { network_fee: { amount: o.network_fee, currency: 'USDC' } }, ...o.state === 'payment_received' && o.late?.waiting && { purchase_delay: o.late.waiting },
       payment_status, ...o.state === 'awaiting_payment' && o.payin_seen && { payment_detected: true }, ...o.funding_verified && o.paid_amount && { paid: { amount: o.paid_amount, currency: o.payment?.tokenSymbol ?? 'USDC' } },
       payout: { status: o.payout?.status ?? 'none', ...o.payout?.tx_hash && { tx_hash: o.payout.tx_hash } },
       supplier_settlement: { status: o.supplier_settlement ?? 'none' },
