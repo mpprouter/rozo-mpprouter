@@ -16,11 +16,11 @@ import { formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricin
 import { findAlphaOption, buildAlphaUpstreamBody, listedShown, tonRawToFriendly, TRON_TON_ALPHA_URL } from '../routes/tron-ton-alpha'
 
 type Source = { chainId: string; tokenSymbol: string }
-type AlphaCoin = Source & { network: 'tron' | 'ton'; flag: 'GIFT_TRON_USDT_ENABLED' | 'GIFT_TRX_ENABLED' | 'GIFT_TON_USDT_ENABLED'; minFee: bigint }
+type AlphaCoin = Source & { network: 'tron' | 'ton'; flag: 'GIFT_TRON_USDT_ENABLED' | 'GIFT_TRX_ENABLED' | 'GIFT_TON_USDT_ENABLED'; feeBps: bigint; minFee: bigint }
 export const ALPHA_COINS: readonly AlphaCoin[] = [
-  { chainId: '728126428', tokenSymbol: 'USDT', network: 'tron', flag: 'GIFT_TRON_USDT_ENABLED', minFee: 300_000n },
-  { chainId: '728126428', tokenSymbol: 'TRX', network: 'tron', flag: 'GIFT_TRX_ENABLED', minFee: 300_000n },
-  { chainId: '1600', tokenSymbol: 'USDT', network: 'ton', flag: 'GIFT_TON_USDT_ENABLED', minFee: 0n },
+  { chainId: '728126428', tokenSymbol: 'USDT', network: 'tron', flag: 'GIFT_TRON_USDT_ENABLED', feeBps: 100n, minFee: 300_000n },
+  { chainId: '728126428', tokenSymbol: 'TRX', network: 'tron', flag: 'GIFT_TRX_ENABLED', feeBps: 100n, minFee: 300_000n },
+  { chainId: '1600', tokenSymbol: 'USDT', network: 'ton', flag: 'GIFT_TON_USDT_ENABLED', feeBps: 0n, minFee: 0n },
 ]
 export const alphaCoin = (s: Source): AlphaCoin | undefined => ALPHA_COINS.find(c => c.chainId === s.chainId && c.tokenSymbol === s.tokenSymbol)
 /** Coins this request is offered. */
@@ -69,9 +69,9 @@ export async function holdTron(tx: DurableObjectTransaction, s: Source, t: numbe
   return held.length >= GIFT_TRON_HELD_MAX
 }
 
-/** Added on the paying side: 1%, on TRON at least 0.30 USD (the OpenRouter checkout's rule). */
+/** Added on the paying side: on TRON 1%, at least 0.30 USD. USDT on TON adds nothing, like every other stablecoin (the OpenRouter checkout keeps its own rule). */
 export function alphaNetworkFee(coin: AlphaCoin, total: bigint): bigint {
-  const fee = (total + 99n) / 100n
+  const fee = (total * coin.feeBps + 9_999n) / 10_000n
   return fee > coin.minFee ? fee : coin.minFee
 }
 /** Smallest order total the rail takes. */
@@ -83,7 +83,7 @@ export const ALPHA_SEEN_GRACE_MS = 5 * 60_000
 /** A payment confirmed until this long before the bill expires still buys the card. */
 export const ALPHA_SETTLE_MARGIN_MS = 5 * 60_000
 
-export type AlphaOpen = { kind: 'ok'; payment: PaymentInstructions; expiresAt: number; networkFee: string } | { kind: 'refused'; reason: string } | { kind: 'retry' }
+export type AlphaOpen = { kind: 'ok'; payment: PaymentInstructions; expiresAt: number; networkFee?: string } | { kind: 'refused'; reason: string } | { kind: 'retry' }
 /** Ask for the order's payment address and amount. Idempotent upstream: one option per order and coin. */
 export async function openAlphaPayment(env: GiftEnv, o: { source: Source; intents_order_id: string; pricing: { supplier: string; total: string } }, rozoPaymentId: string, t: number): Promise<AlphaOpen> {
   const coin = alphaCoin(o.source), option = coin && findAlphaOption(coin.network, coin.tokenSymbol)
@@ -106,14 +106,16 @@ export async function openAlphaPayment(env: GiftEnv, o: { source: Source; intent
   if (!shown) return { kind: 'refused', reason: 'OPTION_INVALID' }
   const expiresAt = Date.parse(shown.expiresAt)
   if (data.expired === true || expiresAt <= t) return { kind: 'refused', reason: 'OPTION_EXPIRED' }
-  // Never more than the quote said. For TRX, grossUsd is the rounded-up coin
-  // amount at the low price, so it also carries the price margin every native
-  // coin has (1%) and up to one 0.1 TRX step.
-  const asked = total + fee, most = coin.tokenSymbol === 'TRX' ? asked + asked / 50n + 100_000n : asked
+  // Never more than the quote said. grossUsd is the amount to pay, rounded up:
+  // USDT to the next cent. For TRX it is the coin amount at the low price, so it
+  // also carries the price margin every native coin has (1%) and up to one 0.1
+  // TRX step.
+  const asked = total + fee, most = coin.tokenSymbol === 'TRX' ? asked + asked / 50n + 100_000n : (asked + 9_999n) / 10_000n * 10_000n
   const gross = typeof data.grossUsd === 'number' && Number.isFinite(data.grossUsd) ? BigInt(Math.round(data.grossUsd * 1e6)) : null
   if (gross === null || gross < total || gross > most) return { kind: 'refused', reason: 'FEE_CHANGED' }
+  const charged = (gross < asked ? gross : asked) - total
   return {
-    kind: 'ok', expiresAt, networkFee: formatUsdcAtomic((gross < asked ? gross : asked) - total),
+    kind: 'ok', expiresAt, ...charged > 0n && { networkFee: formatUsdcAtomic(charged) },
     payment: {
       rozoPaymentId, chainId: coin.chainId, tokenSymbol: coin.tokenSymbol, tokenAddress: shown.tokenIdentityDisplay ?? shown.tokenIdentity,
       amount: shown.expected, receiverAddress: shown.addressDisplay, decimals: 6,

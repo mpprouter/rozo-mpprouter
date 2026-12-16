@@ -710,12 +710,13 @@ export class PurchaseLedger {
   }
 
   private quoteView(q: Quote, status: 'payable' | 'indicative', extra: Record<string, unknown> = {}) {
+    const coin = alphaCoin(q.source), networkFee = coin ? alphaNetworkFee(coin, parseUsdcAtomic(q.pricing.total)) : 0n
     return {
       quote_id: q.quote_id, status, product_id: q.product_id, package_id: q.custom ? null : q.package_id, ...q.custom && { amount_type: 'custom' },
       face: q.face, supplier: { amount: q.pricing.supplier, currency: 'USDC' },
       service_fee: { amount: q.pricing.fee, currency: 'USDC', bps: q.pricing.fee_bps },
       total: { amount: q.pricing.total, currency: 'USDC' }, source: q.source,
-      ...alphaCoin(q.source) && { network_fee: { amount: formatUsdcAtomic(alphaNetworkFee(alphaCoin(q.source)!, parseUsdcAtomic(q.pricing.total))), currency: 'USDC' } },
+      ...networkFee > 0n && { network_fee: { amount: formatUsdcAtomic(networkFee), currency: 'USDC' } },
       network_fee_note: 'total is the Base USDC amount the order settles. The source network and bridge fee is added on the source side and shown in next_action.payment.amount after the order is created.',
       expires_at: iso(q.expires_at), ...extra,
     }

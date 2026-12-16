@@ -30,6 +30,7 @@ import { readBitrefillCapacityRecord } from '../src/routes/bitrefill-capacity'
 import { spec } from '../src/routes/openapi'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../src/routes/checkout-web-pricing'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
+import { openAlphaPayment } from '../src/gift-cards/alpha-coins'
 
 const WALLET = 'b'.repeat(64)
 const WALLET2 = 'e'.repeat(64)
@@ -180,7 +181,7 @@ async function fixture(over: Record<string, unknown> = {}) {
         const ton = body.network === 'ton', gross = body.baseServiceUsd + body.existingAppFeeUsd
         const expected = body.token === 'TRX' ? (gross * 3.5).toFixed(1) : (Math.ceil(gross * 100 - 1e-6) / 100).toFixed(2)
         return Response.json({ alpha: true, network: body.network, tokenSymbol: body.token, expectedAmount: expected, expectedAmountAtomic: String(Math.round(Number(expected) * 1e6)), // TRX as read live 2026-12-16: 20.30 asked, 72.9 TRX, grossUsd 20.507487.
-          grossUsd: Math.round((body.token === 'TRX' ? gross * 1.01022 : gross) * 1e6) / 1e6,
+          grossUsd: body.token === 'TRX' ? Math.round(gross * 1.01022 * 1e6) / 1e6 : Number(expected),
           tokenIdentity: ton ? '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe' : body.token === 'TRX' ? 'native' : 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
           ...ton ? { receivingAddressRaw: TON_RAW, receivingAddressDisplay: tonRawToFriendly(TON_RAW), receivingAddress: tonRawToFriendly(TON_RAW), paymentReference: '100228', addressPerOrder: true } : { receivingAddress: TRON_ADDRESS, paymentReference: null },
           expiresAt: new Date(Date.now() + 3600000).toISOString(), ...intents.alphaPatch })
@@ -2365,13 +2366,13 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
     for (const source of Object.values(FLAG)) {
       const f = await open(), { q, o, row } = await bought(f, source)
       const ton = source.chainId === '1600', total = Number(q.total.amount)
-      const fee = ton ? total / 100 : Math.max(total / 100, 0.3)
-      expect(Number(q.network_fee.amount)).toBeCloseTo(fee, 5)
+      const fee = ton ? 0 : Math.max(total / 100, 0.3)
+      if (ton) { expect(q).not.toHaveProperty('network_fee'); expect(o).not.toHaveProperty('network_fee') } else expect(Number(q.network_fee.amount)).toBeCloseTo(fee, 5)
       expect(o.network_fee).toEqual(q.network_fee)
       const p = o.next_action.payment
       expect(p).toMatchObject({ ...source, decimals: 6, receiverAddress: ton ? tonRawToFriendly(TON_RAW) : TRON_ADDRESS })
       expect(p.memo).toBeUndefined()
-      if (source.tokenSymbol === 'USDT') expect(Number(p.amount) - total - fee).toBeGreaterThanOrEqual(-1e-6)
+      if (source.tokenSymbol === 'USDT') { const extra = Number(p.amount) - total - fee; expect(extra).toBeGreaterThanOrEqual(-1e-6); expect(extra).toBeLessThan(0.01) }
       expect(JSON.stringify(o)).not.toContain(DEPOSIT_BASE)
       expect(Date.parse(o.next_action.pay_by)).toBeLessThanOrEqual(Date.parse(f.order(o.order_id).invoice.expires_at) - 600_000)
       expect(f.intents.alphaBodies[0]).toMatchObject({ merchantOrderId: row.orderId, providerInvoiceKey: row.orderId, baseServiceUsd: Number(row.metadata.original), token: source.tokenSymbol })
@@ -2379,6 +2380,18 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
       await f.webhook(row); await f.webhook(row)
       expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'received', supplier_settlement: { status: 'paid' }, paid: { currency: source.tokenSymbol } })
       expect(f.calls.pay).toBe(1)
+    }
+  })
+
+  it('a price with fractions of a cent is paid rounded up to the next cent, and not a cent more', async () => {
+    for (const [source, cents, networkFee] of [[TON, '20.13', undefined], [TRON, '20.43', '0.3']] as const) {
+      const f = await open()
+      const pay = () => openAlphaPayment({ ROZO_INTENTS_API_KEY: 'synthetic' } as any, { source, intents_order_id: 'bitrefill_x', pricing: { supplier: '20.123456', total: '20.123456' } }, 'pay', Date.now())
+      const r: any = await pay()
+      expect(r).toMatchObject({ kind: 'ok', payment: { amount: cents } })
+      expect(r.networkFee).toBe(networkFee)
+      f.intents.alphaPatch = { grossUsd: Number(cents) + 0.01 }
+      expect(await pay()).toEqual({ kind: 'refused', reason: 'FEE_CHANGED' })
     }
   })
 
