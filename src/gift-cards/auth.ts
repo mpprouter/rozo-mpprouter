@@ -58,6 +58,8 @@ export interface GiftEnv {
   GIFT_OPEN_CATALOG_DENYLIST?: string
   // Custom face amounts on supplier ranges (custom-amount.ts). Exactly "true" to enable.
   GIFT_CUSTOM_AMOUNT_ENABLED?: string
+  /** Native XLM as a gift card source (purchase-config.ts giftXlmOpen). Exactly "true" = on. */
+  GIFT_XLM_ENABLED?: string
 }
 export type GiftAuthMode='simulation'|'readonly-catalog'|'pilot'
 const enc = new TextEncoder()

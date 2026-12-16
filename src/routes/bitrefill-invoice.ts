@@ -18,7 +18,7 @@ import { forwardedClientHintHeader, withForwardedClientHint } from './client-hin
 import { relayUpstreamRateLimit } from './upstream-rate-limit'
 import { intentsReadBase, isIntentsPaymentNotFound } from './intents-base'
 import { deviceIdField } from './device-id-forward'
-import { isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, nativeMaxUsdFor, parseNativeSources } from './native-sources'
+import { XLM_KEY, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm, nativeMaxUsdFor, parseNativeSources } from './native-sources'
 import {
   CHECKOUT_PRICING_VERSION,
   type CheckoutPricing,
@@ -615,8 +615,9 @@ export async function handleBitrefillFunderCreate(
   deviceId: string | null = null,
   // Gift ledger only. managed: see ManagedInvoiceAuthorization. progress.posted
   // turns true right before the Intents create POST: a non-success while it
-  // is false means no order can exist upstream.
-  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; dedicatedStellar?: true; progress?: { posted: boolean } } = {},
+  // is false means no order can exist upstream. nativeXlm: the ledger quoted
+  // native XLM (Beta) for this managed invoice; nothing else opens it here.
+  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; dedicatedStellar?: true; nativeXlm?: true; progress?: { posted: boolean } } = {},
 ): Promise<Response> {
   const apiKey = env.ROZO_INTENTS_API_KEY
   if (!apiKey || !env.PAYINVOICE_ADMIN_SECRET) {
@@ -682,8 +683,11 @@ export async function handleBitrefillFunderCreate(
 
   // Same sources as the Coinbase line (USDC/USDT chains, Lightning, the native
   // coins NATIVE_SOURCES opens). Beta coins (ZEC) are not offered: their
-  // 1Click window outlives a 60-minute Bitrefill invoice.
-  const src = resolveSource(parsed.source, parseNativeSources(env.NATIVE_SOURCES))
+  // 1Click window outlives a 60-minute Bitrefill invoice. Native XLM only for
+  // a managed invoice whose ledger quote opened it (opts.nativeXlm).
+  const natives = parseNativeSources(env.NATIVE_SOURCES)
+  if (opts.nativeXlm && managedFor(opts.managed, invoiceId)) natives.add(XLM_KEY)
+  const src = resolveSource(parsed.source, natives)
   if (!src.resolved) {
     return fail(400, 'UNSUPPORTED_SOURCE', src.error?.message ?? 'Unsupported source.', { supported: src.error?.supported })
   }
@@ -869,6 +873,20 @@ export async function handleBitrefillFunderCreate(
     if (resp.status === 409 && /orderIdConflict/i.test(text)) {
       const raced = await lookupOrder(env, OPENROUTER_APP_ID, apiKey, orderId)
       return duplicate(raced.state === 'found' ? raced.row : null)
+    }
+    // Native XLM: a stated refusal (daily limit, pause) counts as "no order"
+    // only once the slot is read back empty, the same proof the OpenRouter
+    // XLM create uses. Otherwise the outcome stays unknown (502 below).
+    if (isStellarXlm(source.chainId, source.tokenSymbol)) {
+      const { xlmOrderNotLeft, xlmUpstreamRefusal } = await import('./create-invoice')
+      const refusal = xlmUpstreamRefusal(resp.status, text)
+      if (refusal) {
+        const left = await lookupOrder(env, OPENROUTER_APP_ID, apiKey, orderId)
+        if (left.state !== 'error' && xlmOrderNotLeft(left)) {
+          if (opts.progress) opts.progress.posted = false
+          return fail(400, refusal.code, refusal.message)
+        }
+      }
     }
     const upstream = upstreamError(text)
     if ((resp.status === 400 || resp.status === 422) && upstream && CALLER_ERROR_CODES.has(upstream.code)) {

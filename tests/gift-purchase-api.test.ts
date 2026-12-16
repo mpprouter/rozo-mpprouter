@@ -114,7 +114,7 @@ async function fixture(over: Record<string, unknown> = {}) {
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
     range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
-  const intents = { dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
+  const intents = { xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -173,6 +173,9 @@ async function fixture(over: Record<string, unknown> = {}) {
         count('intents:create')
         if (intents.rows.has(body.orderId)) return Response.json({ error: { code: 'orderIdConflict' } }, { status: 409 })
         const stellar = body.source.chainId === '1500'
+        const xlm = stellar && body.source.tokenSymbol === 'XLM'
+        // Native XLM refused (limit or pause): 503, nothing inserted.
+        if (xlm && intents.xlmRefusal && !intents.leaveRow) return Response.json({ error: { code: 'nativePayinPaused', message: intents.xlmRefusal } }, { status: 503 })
         const dedicated = body.source.stellarPayinMode === 'dedicated_address' && intents.dedicated !== 'legacy'
         if (body.intent || !stellar) expect(body.source.stellarPayinMode).toBeUndefined()
         const amount = intents.sourceAmount ?? (Number(body.destination.amount) + 0.05).toFixed(stellar ? 7 : 6).replace(/0+$/, '').replace(/\.$/, '')
@@ -180,7 +183,14 @@ async function fixture(over: Record<string, unknown> = {}) {
           source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: intents.sourceTokenAddress ?? (stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC), receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar && (!dedicated || intents.dedicated === 'memo') ? 'memo-7731' : null,
             ...(dedicated && { stellarPayin: { mode: 'dedicated_address', status: intents.dedicated === 'pending' ? 'pending' : 'ready' } }), amount, amountReceived: null, confirmedAt: null, txHash: null },
           destination: { chainId: body.destination.chainId, tokenSymbol: body.destination.tokenSymbol, tokenAddress: body.destination.tokenAddress, receiverAddress: intents.createMode === 'wrongDestination' ? '0x' + '77'.repeat(20) : body.destination.receiverAddress, amount: body.destination.amount, txHash: null, confirmedAt: null } }
+        if (xlm) {
+          Object.assign(row.source, { tokenAddress: 'native', receiverMemo: 'rz0123456789ABCDEFGHJKMN', ...intents.xlmRow })
+          // Price lock 60 minutes, the order itself stays open 12 hours longer.
+          row.quoteExpiresAt = intents.quoteExpiresAt ?? new Date(Date.now() + 3600000).toISOString()
+          row.expiresAt = new Date(Date.now() + 13 * 3600000).toISOString()
+        }
         intents.rows.set(body.orderId, row)
+        if (intents.xlmRefusal) return Response.json({ error: { code: 'nativePayinPaused', message: intents.xlmRefusal } }, { status: 503 })
         if (intents.createMode === 'lost') throw Error('synthetic intents response lost')
         return Response.json({ id: row.id, source: row.source, expiresAt: row.expiresAt, destination: { receiverAddress: row.destination.receiverAddress } })
       }
@@ -1787,5 +1797,163 @@ describe('custom face amounts (GIFT_CUSTOM_AMOUNT_ENABLED)', () => {
     g.bitrefill.list.US = [shop]
     await g.bind()
     expect((await g.api('GET', '/v1/catalog?country=US')).json.items.map((x: any) => x.product_id)).not.toContain('shop-usa')
+  })
+})
+
+describe('native XLM for gift cards (GIFT_XLM_ENABLED, ?beta=xlm)', () => {
+  const b = BRANDS[0], XLM = { chainId: '1500', tokenSymbol: 'XLM' }, MEMO = 'rz0123456789ABCDEFGHJKMN'
+  const ON = { GIFT_XLM_ENABLED: 'true', NATIVE_SOURCES: 'ETH@8453,SOL@900', NATIVE_SOURCES_BETA: 'ZEC@9133,XLM@1500' }
+  const ask = (f: F, path = '/v1/quotes?beta=xlm', source: Record<string, string> = XLM) => f.api('POST', path, { body: quoteBody(b, source as typeof XLM) })
+  async function buyXlm(f: F) {
+    const q = await ask(f)
+    expect(q.json.status).toBe('payable')
+    const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    expect(o.status).toBe(201)
+    return { q: q.json, o: o.json }
+  }
+  const read = async (f: F, id: string) => { step(); return (await f.api('GET', '/v1/orders/' + id)).json }
+
+  it('closed unless the switch, the router XLM Beta entry and ?beta=xlm are all present; nothing else changes', async () => {
+    const closed: [Record<string, unknown>, string][] = [
+      [{ ...ON, GIFT_XLM_ENABLED: undefined }, '?beta=xlm'], [{ ...ON, GIFT_XLM_ENABLED: 'TRUE' }, '?beta=xlm'],
+      [{ ...ON, NATIVE_SOURCES_BETA: 'ZEC@9133' }, '?beta=xlm'], [ON, ''], [ON, '?beta=zec'], [{ ...ON, NATIVE_SOURCES: 'XLM@1500' }, ''],
+    ]
+    for (const [env, query] of closed) {
+      const f = await fixture(env)
+      await f.bind()
+      const r = await ask(f, '/v1/quotes' + query)
+      expect(r).toMatchObject({ status: 422, json: { error: 'UNSUPPORTED_SOURCE' } })
+      expect(r.json.allowed['1500']).not.toContain('XLM')
+      expect((await f.api('GET', '/v1/catalog/' + b.product + query)).text).not.toContain('XLM')
+      expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)
+    }
+    const f = await fixture(ON)
+    await f.bind()
+    const pairs = (await f.api('GET', '/v1/catalog/' + b.product + '?beta=xlm')).json.purchase_schema.properties.source['x-allowed-pairs']
+    expect(pairs).toContainEqual(XLM)
+    expect(pairs.some((p: any) => ['ZEC', 'BTC'].includes(p.tokenSymbol) && p.chainId !== 'lightning')).toBe(false)
+    // The other Beta coins stay closed, and the other sources are as before.
+    expect((await ask(f, '/v1/quotes?beta=xlm,zec', { chainId: '9133', tokenSymbol: 'ZEC' })).status).toBe(422)
+    expect((await ask(f, '/v1/quotes?beta=xlm', { chainId: '1500', tokenSymbol: 'XLM', intent: 'stellar_payin_contracts' })).status).toBe(422)
+    expect((await ask(f, '/v1/quotes', { chainId: '900', tokenSymbol: 'SOL' })).json.status).toBe('payable')
+  })
+
+  it('the public Bitrefill create never opens XLM, switch on or not', async () => {
+    const f = await fixture({ ...ON, BITREFILL_FUNDER_ALLOWED_INVOICES: '*' })
+    const r = await handleCreateInvoice(new Request(ORIGIN + '/v1/services/rozo-agent-api/create-invoice?beta=xlm', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'bitrefill', bitrefill: { invoiceId: crypto.randomUUID(), address: SINK, amount: '30.5', expiresAt: new Date(Date.now() + 50 * 60_000).toISOString() }, source: XLM }) }), f.env)
+    expect(r.status).toBe(400)
+    expect(await r.text()).toContain('UNSUPPORTED_SOURCE')
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+  })
+
+  it('pays with the order memo, settles once and is never created twice', async () => {
+    const f = await fixture(ON)
+    await f.bind()
+    const q = await ask(f), idem = 'idem-xlm-0001', body = orderBody(q.json.quote_id)
+    const [a, c] = await Promise.all([f.api('POST', '/v1/orders', { body, idem }), f.api('POST', '/v1/orders', { body, idem: 'idem-xlm-0002' })])
+    const again = await f.api('POST', '/v1/orders', { body, idem })
+    expect(new Set([a, c, again].map(x => x.json.order_id)).size).toBe(1)
+    expect(f.calls['intents:create']).toBe(1)
+    const id = a.json.order_id, row = f.rowOf(id)
+    expect(row).toMatchObject({ appId: 'merchant_openrouter', source: { chainId: '1500', tokenSymbol: 'XLM' } })
+    const o = await read(f, id)
+    expect(o.next_action).toMatchObject({ type: 'pay', payment: { chainId: '1500', tokenSymbol: 'XLM', tokenAddress: 'native', receiverAddress: DEPOSIT_STELLAR, memo: MEMO, decimals: 7, amount: row.source.amount } })
+    // The Bitrefill bill (minus the settlement margin) ends before the 60 minute price lock.
+    expect(Date.parse(o.next_action.pay_by)).toBeLessThan(Date.parse(row.quoteExpiresAt))
+    payin(row); payoutCompleted(row)
+    await f.webhook(row); await f.webhook(row)
+    expect(f.calls.pay).toBe(1)
+    expect(await read(f, id)).toMatchObject({ payment_status: 'received', paid: { currency: 'XLM' }, supplier_settlement: { status: 'paid' } })
+  })
+
+  it('pay_by never passes the price lock', async () => {
+    const f = await fixture(ON)
+    await f.bind()
+    f.intents.quoteExpiresAt = new Date(Date.now() + 15 * 60_000).toISOString()
+    const { o } = await buyXlm(f)
+    expect(Date.parse(o.next_action.pay_by)).toBe(Date.parse(f.intents.quoteExpiresAt))
+  })
+
+  it('no memo, an unusable memo, address or amount, another token or no price lock -> review, no payment instructions', async () => {
+    const bad: [Record<string, unknown>, string | undefined][] = [
+      [{ receiverMemo: null }, undefined], [{ receiverMemo: 'x'.repeat(29) }, undefined], [{ receiverAddress: 'G' + 'A'.repeat(55) }, undefined],
+      [{ amount: '1.12345678' }, undefined], [{ tokenAddress: 'XLM:' + DEPOSIT_STELLAR }, undefined], [{}, ''],
+      [{ receiverMemo: null, stellarPayin: { mode: 'dedicated_address', status: 'ready' } }, undefined],
+    ]
+    for (const [xlmRow, lock] of bad) {
+      const f = await fixture(ON)
+      await f.bind()
+      Object.assign(f.intents, { xlmRow, quoteExpiresAt: lock })
+      const { o } = await buyXlm(f)
+      expect(o).toMatchObject({ payment_status: 'review_required', case_reason: 'PAYMENT_EVIDENCE_MISMATCH', next_action: { type: 'contact_support' } })
+      expect(JSON.stringify(o)).not.toContain('receiverAddress')
+    }
+  })
+
+  it('underpaid, late and changed-memo payins go to review and never pay the bill', async () => {
+    const cases: [string, (row: any, payBy: number) => void][] = [
+      ['UNDERPAID', row => payin(row, { received: (Number(row.source.amount) - 0.0000001).toFixed(7) })],
+      // The bill is over; the payment still arrived inside the order's own late window.
+      ['LATE_PAYIN', (row, payBy) => { at(payBy + 1000); payin(row) }],
+      ['LATE_PAYIN', (row, payBy) => { at(payBy + 3 * 3600_000); payin(row) }],
+      // A late pay-in repriced upstream no longer matches the shown instructions.
+      ['PAYIN_EVIDENCE_MISMATCH', (row, payBy) => { at(payBy + 3600_000); row.source.amount = '99.5'; payin(row) }],
+      ['PAYIN_EVIDENCE_MISMATCH', row => { row.source.receiverMemo = 'rzZZZZZZZZZZZZZZZZZZZZZZ'; payin(row) }],
+    ]
+    for (const [reason, act] of cases) {
+      const f = await fixture(ON)
+      await f.bind()
+      const { o } = await buyXlm(f), row = f.rowOf(o.order_id)
+      act(row, Date.parse(o.next_action.pay_by))
+      payoutCompleted(row)
+      expect(await f.webhook(row)).toMatchObject({ deferred: 'managed_not_attested', reason })
+      expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'review_required', case_reason: reason, next_action: { type: 'contact_support' } })
+      await sweepBitrefillFulfillments(f.env, Date.now())
+      expect(f.calls.pay ?? 0).toBe(0)
+    }
+  })
+
+  it('unpaid until the bill ends: no payment instructions, the buyer is asked to requote', async () => {
+    const f = await fixture(ON)
+    await f.bind()
+    const { o } = await buyXlm(f)
+    at(Date.parse(o.next_action.pay_by) + 1)
+    expect(await read(f, o.order_id)).toMatchObject({ payment_status: 'expired', next_action: { type: 'requote' } })
+  })
+
+  it('a stated XLM refusal closes the order only when the slot reads back empty', async () => {
+    const f = await fixture(ON)
+    await f.bind()
+    f.intents.xlmRefusal = "XLM has reached today's limit"
+    const { o } = await buyXlm(f)
+    expect(o).toMatchObject({ payment_status: 'expired', case_reason: 'PAYMENT_OPEN_REFUSED:XLM_LIMIT_REACHED', next_action: { type: 'requote' } })
+    f.intents.xlmRefusal = undefined
+    expect((await buy(f, b)).o.next_action.type).toBe('pay')
+    expect(f.calls['bitrefill:invoice']).toBe(2)
+
+    // The same answer with an order left behind is an unknown outcome: adopted read-only, never re-created.
+    const g = await fixture(ON)
+    await g.bind()
+    Object.assign(g.intents, { xlmRefusal: 'XLM is paused', leaveRow: true })
+    const left = (await buyXlm(g)).o
+    expect(left.case_reason).toBeUndefined()
+    g.intents.xlmRefusal = undefined
+    expect((await read(g, left.order_id)).next_action).toMatchObject({ type: 'pay', payment: { memo: MEMO } })
+    expect(g.calls['intents:create']).toBe(1)
+  })
+
+  it('switched off between quote and order: requote, no order; an order already created still settles', async () => {
+    const f = await fixture(ON)
+    await f.bind()
+    const { o } = await buyXlm(f)
+    const q = await ask(f)
+    f.env.GIFT_XLM_ENABLED = 'false'
+    expect(await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-xlm-off1' })).toMatchObject({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason: 'source_unavailable' } })
+    expect(f.calls['intents:create']).toBe(1)
+    const row = f.rowOf(o.order_id)
+    payin(row); payoutCompleted(row)
+    await f.webhook(row)
+    expect(f.calls.pay).toBe(1)
   })
 })

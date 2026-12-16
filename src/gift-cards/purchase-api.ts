@@ -39,14 +39,14 @@ import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
   pilotConfig, type PilotInvoice, type PilotSupplier,
 } from './pilot'
-import { catalogProducts, catalogPublic, funderPrecheck, purchaseProductIds } from './purchase-config'
+import { catalogProducts, catalogPublic, funderPrecheck, giftXlmOpen, giftXlmRequested, purchaseProductIds } from './purchase-config'
 import {
   DELEGATION_RATE_LIMIT, DELEGATION_RATE_WINDOW_MS, createDelegation, delegationView, listDelegations,
   parseDelegationBody, resolveDelegation, revokeDelegation, type DelegationRecord, type DelegationScope,
 } from './delegations'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
-import { STABLE_SOURCES, parseNativeSources, supportedSources, isBtcOnchain, isOpenRouterOnlyNativeSource } from '../routes/native-sources'
+import { STABLE_SOURCES, XLM_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
@@ -161,9 +161,15 @@ function solanaDecimals(symbol: string, mint: unknown): number | undefined {
 const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase()
 const absent = (v: unknown) => v === undefined || v === null || v === ''
 
+/** Open native coins for a gift purchase: NATIVE_SOURCES, plus XLM when the caller established giftXlmRequested / giftXlmOpen. */
+const giftNatives = (env: { NATIVE_SOURCES?: string }, xlm: boolean) => {
+  const out = parseNativeSources(env.NATIVE_SOURCES)
+  if (xlm) out.add(XLM_KEY)
+  return out
+}
 /** Sources this merchant accepts: the funder model's restrictions (no Celo, ZEC, on-chain BTC, OpenRouter-only LTC / DOGE / BCH). */
-export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }): Record<string, string[]> {
-  const all = supportedSources(STABLE_SOURCES, parseNativeSources(env.NATIVE_SOURCES))
+export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, xlm = false): Record<string, string[]> {
+  const all = supportedSources(STABLE_SOURCES, giftNatives(env, xlm))
   const out: Record<string, string[]> = {}
   for (const [chain, tokens] of Object.entries(all)) {
     if (chain === CELO_CHAIN) continue
@@ -237,9 +243,9 @@ export class PurchaseLedger {
     const url = new URL(req.url)
     if (route === '/catalog' && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalog(ctx, url.searchParams))
     const detail = route.match(/^\/catalog\/([a-z0-9][a-z0-9_-]{0,127})$/)
-    if (detail && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalogDetail(ctx, detail[1]))
+    if (detail && method === 'GET') return this.scoped(ctx, 'catalog', () => this.catalogDetail(ctx, detail[1], giftXlmRequested(this.env, url)))
     if (ctx.kind === 'anon') return perr(401, 'UNAUTHENTICATED')
-    if (route === '/quotes' && method === 'POST') return this.scoped(ctx, 'quote', () => this.quote(ctx, body))
+    if (route === '/quotes' && method === 'POST') return this.scoped(ctx, 'quote', () => this.quote(ctx, body, giftXlmRequested(this.env, url)))
     if (route === '/orders' && method === 'POST') return this.scoped(ctx, 'order:create', () => this.createOrder(ctx, req.headers.get('idempotency-key') ?? '', body))
     if (route === '/orders' && method === 'GET') return this.scoped(ctx, 'order:read', () => this.listOrders(ctx))
     const one = route.match(/^\/orders\/([a-f0-9-]{36})$/)
@@ -579,7 +585,7 @@ export class PurchaseLedger {
     const next = start + items.length
     return pjson({ items, total, next_cursor: next < total ? String(next) : null })
   }
-  private async catalogDetail(ctx: Ctx, productId: string): Promise<Response> {
+  private async catalogDetail(ctx: Ctx, productId: string, xlm: boolean): Promise<Response> {
     const denied = await this.catalogAllowed(ctx)
     if (denied) return denied
     let p = catalogProducts(this.env).find(x => x.product_id === productId)
@@ -589,7 +595,7 @@ export class PurchaseLedger {
     const packages = d?.detail.packages ?? []
     const max = pilotConfig(this.env)?.maxFaceAtomic
     const purchasable = packages.filter(x => p.face_currency !== 'USD' || max === undefined || parseUsdcAtomic(x.face_amount) <= max)
-    const sources = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string })
+    const sources = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, xlm)
     const source = {
       type: 'object', required: ['chainId', 'tokenSymbol'], additionalProperties: false,
       properties: { chainId: { type: 'string', enum: Object.keys(sources) }, tokenSymbol: { type: 'string' }, intent: { const: 'stellar_payin_contracts', description: 'Only for Stellar USDC contract payments.' } },
@@ -637,13 +643,13 @@ export class PurchaseLedger {
   }
 
   // ── Quotes ─────────────────────────────────────────────────────────────────
-  private async checkSource(raw: unknown): Promise<{ ok: true; source: Source } | { ok: false }> {
+  private async checkSource(raw: unknown, xlm: boolean): Promise<{ ok: true; source: Source } | { ok: false }> {
     const s = raw as Record<string, unknown> | undefined
     if (!s || typeof s !== 'object' || typeof s.chainId !== 'string' || typeof s.tokenSymbol !== 'string') return { ok: false }
     const { resolveSource } = await import('../routes/create-invoice')
-    const r = resolveSource({ chainId: s.chainId, tokenSymbol: s.tokenSymbol }, parseNativeSources((this.env as { NATIVE_SOURCES?: string }).NATIVE_SOURCES))
+    const r = resolveSource({ chainId: s.chainId, tokenSymbol: s.tokenSymbol }, giftNatives(this.env as { NATIVE_SOURCES?: string }, xlm))
     if (!r.resolved) return { ok: false }
-    const allowed = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string })
+    const allowed = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, xlm)
     const chainId = r.resolved.chainId, tokenSymbol = r.resolved.tokenSymbol
     if (!allowed[chainId]?.includes(tokenSymbol)) return { ok: false }
     if (s.intent !== undefined) {
@@ -672,7 +678,7 @@ export class PurchaseLedger {
     })
   }
 
-  private async quote(ctx: Ctx, b: Record<string, unknown>): Promise<Response> {
+  private async quote(ctx: Ctx, b: Record<string, unknown>, xlm: boolean): Promise<Response> {
     // Custom amounts on: exactly one of package_id and face_amount. Off: the
     // request rules are exactly as before (face_amount is an unknown field).
     const custom = customAmountEnabled(this.env)
@@ -691,8 +697,8 @@ export class PurchaseLedger {
     let product = products.find(p => p.product_id === b.product_id)
     if (!product) { const o = await this.openListed(b.product_id); if (o) product = openProductOf(o) }
     if (!product) return perr(422, 'INPUT_REQUIRED', { fields: ['product_id'], allowed: { product_id: products.map(p => p.product_id) } })
-    const src = await this.checkSource(b.source)
-    if (!src.ok) return perr(422, 'UNSUPPORTED_SOURCE', { fields: ['source'], allowed: allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }) })
+    const src = await this.checkSource(b.source, xlm)
+    if (!src.ok) return perr(422, 'UNSUPPORTED_SOURCE', { fields: ['source'], allowed: allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, xlm) })
     const source = src.source, packageId = byFace ? '' : b.package_id as string
     const requestedFace = byFace ? canonicalFace(b.face_amount, '') : null
     // Funder-only precheck BEFORE any eligibility call, slot, invoice or
@@ -745,6 +751,9 @@ export class PurchaseLedger {
     if (!pricedFunder.ok) return this.indicative(product, pickId, pick.face_amount, source, 'purchase_paused', isCustom)
     const fee = computeServiceFeeAtomic(invAtomic, BITREFILL_FEE_BPS)
     const pricing: Pricing = { supplier: formatUsdcAtomic(invAtomic), fee: formatUsdcAtomic(fee), fee_bps: BITREFILL_FEE_BPS, total: formatUsdcAtomic(invAtomic + fee) }
+    // XLM's own per-order cap also binds (the lower of it and the gift caps).
+    if (isStellarXlm(source.chainId, source.tokenSymbol) && invAtomic + fee > BigInt(XLM_MAX_USD) * 1_000_000n)
+      return this.indicative(product, pickId, pick.face_amount, source, 'limit_exceeded', isCustom)
     const payBy = Date.parse(inv.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS
     const payable = payBy - now() >= PURCHASE_MIN_PAY_WINDOW_MS
     const dedupe = 'pq-src:' + ctx.owner + ':' + attempt.id + ':' + source.chainId + ':' + source.tokenSymbol + (source.intent ? ':' + source.intent : '')
@@ -894,6 +903,9 @@ export class PurchaseLedger {
     const attempt = await this.store.get<Attempt>('pinv:' + q.attempt)
     const requote = (reason: string) => perr(409, 'REQUOTE_REQUIRED', { reason })
     if (q.expires_at <= now()) return requote('quote_expired')
+    // An XLM quote (asked with ?beta=xlm) is ordered only while XLM is still open.
+    const xlm = isStellarXlm(q.source.chainId, q.source.tokenSymbol)
+    if (xlm && !giftXlmOpen(this.env)) return requote('source_unavailable')
     if (!attempt || attempt.state !== 'created' || !attempt.invoice || attempt.order_id || attempt.invoice.invoice_id !== q.invoice_id ||
       attempt.invoice.amount !== q.invoice_amount || q.pay_by - now() < PURCHASE_MIN_PAY_WINDOW_MS) return requote('quote_not_payable')
     if (pre.funder.toLowerCase() !== q.funder.toLowerCase()) return requote('settlement_changed')
@@ -1009,7 +1021,8 @@ export class PurchaseLedger {
     try {
       const r = await handleBitrefillFunderCreate(new Request('https://gift-purchase.internal/create-invoice', { method: 'POST' }), this.env as never,
         { provider: 'bitrefill', bitrefill: { invoiceId: o.invoice.invoice_id, address: o.invoice.address, amount: o.invoice.amount, expiresAt: o.invoice.expires_at }, source: { ...o.source } },
-        resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), payinIntent: o.source.intent, dedicatedStellar: o.dedicatedStellar, progress })
+        resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), payinIntent: o.source.intent, dedicatedStellar: o.dedicatedStellar,
+          ...isStellarXlm(o.source.chainId, o.source.tokenSymbol) && { nativeXlm: true as const }, progress })
       status = r.status
       body = await r.json().catch(() => null)
     } catch { status = 0 }
@@ -1054,7 +1067,7 @@ export class PurchaseLedger {
         await this.update(o.order_id, ['opening', 'manual_review'], { state: 'manual_review', case_reason: v.reason, reconcile_stage: undefined })
         return
       }
-      const payBy = Math.min(Date.parse(o.invoice.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS, v.expiresAt ?? Infinity)
+      const payBy = Math.min(Date.parse(o.invoice.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS, v.expiresAt ?? Infinity, v.lockedUntil ?? Infinity)
       await this.update(o.order_id, ['opening', 'manual_review'], {
         state: payBy > now() ? 'awaiting_payment' : 'expired', rozo_payment_id: v.payment.rozoPaymentId, payment: v.payment, pay_by: payBy,
         case_reason: undefined, reconcile_stage: undefined,
@@ -1066,7 +1079,7 @@ export class PurchaseLedger {
   }
 
   /** Exact identity, funder destination, amounts and source of the created order. */
-  private verifyCreated(row: any, o: FunderOrder): { ok: true; payment: PaymentInstructions; expiresAt?: number } | { ok: false; reason: string } {
+  private verifyCreated(row: any, o: FunderOrder): { ok: true; payment: PaymentInstructions; expiresAt?: number; lockedUntil?: number } | { ok: false; reason: string } {
     const src = row?.source ?? {}, dest = row?.destination ?? {}
     const facts = readBitrefillFacts(row)
     const total = exactDecimal(o.pricing.total)
@@ -1102,12 +1115,20 @@ export class PurchaseLedger {
     if (contract && (src.receiverAddressContract !== STELLAR_BRIDGE_CONTRACT ||
         typeof src.receiverMemoContract !== 'string' || !/^memo_[0-9]{1,24}$/.test(src.receiverMemoContract)))
       return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
+    // Native XLM pays a shared address: only the order's own MEMO_TEXT (at most
+    // 28 bytes) tells the payment apart, so without one nothing is payable. Its
+    // price is locked until quoteExpiresAt; never ask for a payment past it.
+    const xlm = isStellarXlm(o.source.chainId, o.source.tokenSymbol)
+    const lock = xlm ? Date.parse(String(row?.quoteExpiresAt ?? '')) : NaN
+    if (xlm && (!(absent(src.tokenAddress) || src.tokenAddress === 'native' || src.tokenAddress === 'XLM') || !StrKey.isValidEd25519PublicKey(src.receiverAddress) ||
+        !memo || new TextEncoder().encode(memo).length > 28 || !/^\d+(?:\.\d{1,7})?$/.test(String(src.amount)) || !Number.isFinite(lock)))
+      return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const solana = o.source.chainId === '900'
     const solanaScale = solana ? solanaDecimals(sym, src.tokenAddress) : undefined
     if (solana && solanaScale === undefined) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
-    const decimals = solana ? solanaScale : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
+    const decimals = solana ? solanaScale : xlm ? 7 : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
     return {
-      ok: true, expiresAt: exp,
+      ok: true, expiresAt: exp, ...xlm && { lockedUntil: lock },
       payment: { rozoPaymentId: row.id, chainId: String(src.chainId), tokenSymbol: sym, tokenAddress: typeof src.tokenAddress === 'string' ? src.tokenAddress : '', amount: String(src.amount), receiverAddress: src.receiverAddress, ...memo && { memo },
         ...(decimals !== undefined && { decimals }), ...(contract && { receiverAddressContract: src.receiverAddressContract, receiverMemoContract: src.receiverMemoContract }) },
     }
@@ -1128,7 +1149,8 @@ export class PurchaseLedger {
     if (!paidOut && !INTENTS_PAYIN_DETECTED.has(status)) return
     const v = this.verifyCreated(row, o)
     if (!v.ok || v.payment.rozoPaymentId !== o.payment.rozoPaymentId || exactDecimal(v.payment.amount) !== exactDecimal(o.payment.amount) ||
-      v.payment.receiverAddress !== o.payment.receiverAddress) {
+      v.payment.receiverAddress !== o.payment.receiverAddress ||
+      (isStellarXlm(o.source.chainId, o.source.tokenSymbol) && v.payment.memo !== o.payment.memo)) {
       await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'PAYIN_EVIDENCE_MISMATCH' })
       return
     }
