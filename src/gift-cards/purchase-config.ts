@@ -23,6 +23,9 @@
  *                               its own floor and ignores this.
  *  - GIFT_LIGHTNING_ENABLED     "true": Bitcoin over Lightning may pay a gift card.
  *    "beta": only for requests the chat backend marked as a test page.
+ *  - GIFT_TRON_USDT_ENABLED, GIFT_TRX_ENABLED, GIFT_TON_USDT_ENABLED
+ *                               the same two levels for USDT and TRX on TRON and
+ *                               USDT on TON (alpha-coins.ts).
  */
 import type { GiftEnv } from './auth'
 import { XLM_KEY, ZEC_KEY, betaParamSymbols, parseBetaNativeSources, parseZecRail } from '../routes/native-sources'

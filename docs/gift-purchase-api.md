@@ -51,6 +51,7 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_CUSTOM_AMOUNT_ENABLED` | Exactly `"true"`: custom face amounts on supplier ranges (below). Anything else: fixed packages only, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 | `GIFT_XLM_ENABLED` | Exactly `"true"`: native Stellar XLM may pay a gift card (below). Anything else: XLM is refused and never listed. On in `wrangler.toml` since 2026-12-16 (founder). |
 | `GIFT_ZEC_ENABLED` | `"true"`: transparent ZEC may pay a gift card (below). `"beta"`: only for requests with `beta=zec`, which the chat backend adds for test pages. Anything else: ZEC is refused and never listed. |
+| `GIFT_TRON_USDT_ENABLED`, `GIFT_TRX_ENABLED`, `GIFT_TON_USDT_ENABLED` | One switch each for USDT on TRON, TRX and USDT on TON (below). Same levels as `GIFT_ZEC_ENABLED`: `"true"`, `"beta"`, anything else = off. |
 
 Existing names that also apply: `GIFT_BITREFILL_PRODUCTS_JSON` (now accepts
 `brand: "STEAM"` with US/USD; Steam is NOT in the production list),
@@ -439,3 +440,28 @@ Only the latest token acknowledges delivery. A lost reveal response can be
 retried through the same browser before the claim window ends. Removing entry
 eligibility stops new orders while retaining access to existing purchases.
 Losing the session requires a separate ownership recovery process.
+
+## USDT and TRX on TRON, USDT on TON
+
+The order is the ordinary one: the supplier bill is opened first and one Intents
+order `bitrefill_<bill>` pays the funder wallet. The TRON/TON option then gives
+that order one address and one exact amount (`src/gift-cards/alpha-coins.ts`).
+
+- `network_fee` is added on the paying side and shown on the quote and on the
+  order: 1%, on TRON at least 0.30 USD. The order shows the fee the payment rail
+  charges. If that is more than the quote said, the order is closed before an
+  address is shown.
+- `pay_by` is at least 10 minutes before the bill expires; after it the address
+  is no longer returned. A payment confirmed up to 5 minutes before the bill
+  expires still buys the card. A later one goes to review (`LATE_PAYIN`).
+- The payment rail credits a TRON or TON payment only up to about 1% short (2 USD
+  at most), so the 2% of `GIFT_SHORTFALL_BPS` never applies in full. A larger
+  shortfall goes to review (`UNDERPAID`) and alerts the operator.
+- TRON lends one of a limited set of addresses per order. Gift cards use at most
+  10 a UTC day (`GIFT_TRON_DAILY_ORDERS`); then the quote is `indicative` with
+  reason `source_busy`.
+- If no address can be given, the order is closed with
+  `PAYMENT_OPEN_REFUSED:<reason>`. Nothing was shown, so nothing was paid.
+
+Rollback: set the coin's switch to anything else and deploy. Orders already
+created still settle.
