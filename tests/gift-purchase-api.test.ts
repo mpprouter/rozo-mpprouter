@@ -2406,6 +2406,11 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
       const q = await ask(f, TRON), o = await order(f, q.json.quote_id)
       expect(o.json).toMatchObject({ payment_status: 'expired', case_reason: 'PAYMENT_OPEN_REFUSED:' + reason, next_action: { type: 'requote' } })
     }
+    // A lower fee upstream is the one shown.
+    const low = await open()
+    const lq = (await ask(low, TRON)).json
+    low.intents.alphaPatch = { grossUsd: Number(lq.total.amount) + 0.1 }
+    expect((await order(low, lq.quote_id)).json.network_fee.amount).toBe('0.10')
     // Upstream down: the order waits, recovers, and gives up after 15 minutes.
     const f = await open()
     f.intents.alpha = Error('timeout')

@@ -88,11 +88,11 @@ export async function openAlphaPayment(env: GiftEnv, o: { source: Source; intent
   if (!shown) return { kind: 'refused', reason: 'OPTION_INVALID' }
   const expiresAt = Date.parse(shown.expiresAt)
   if (data.expired === true || expiresAt <= t) return { kind: 'refused', reason: 'OPTION_EXPIRED' }
-  // Never ask for more than the fee the buyer was shown.
+  // The fee is upstream's own figure, and never more than the quote said.
   const gross = typeof data.grossUsd === 'number' && Number.isFinite(data.grossUsd) ? BigInt(Math.round(data.grossUsd * 1e6)) : null
-  if (gross === null || gross !== total + fee) return { kind: 'refused', reason: 'FEE_CHANGED' }
+  if (gross === null || gross < total || gross > total + fee) return { kind: 'refused', reason: 'FEE_CHANGED' }
   return {
-    kind: 'ok', expiresAt, networkFee: formatUsdcAtomic(fee),
+    kind: 'ok', expiresAt, networkFee: formatUsdcAtomic(gross - total),
     payment: {
       rozoPaymentId, chainId: coin.chainId, tokenSymbol: coin.tokenSymbol, tokenAddress: shown.tokenIdentityDisplay ?? shown.tokenIdentity,
       amount: shown.expected, receiverAddress: shown.addressDisplay, decimals: 6,
