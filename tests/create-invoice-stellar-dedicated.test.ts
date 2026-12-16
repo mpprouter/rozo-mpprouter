@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
 import { dedicatedFallbackReason, PRE_ROW_DEDICATED_REFUSALS, wantsStellarDedicated, withoutDedicated } from '../src/routes/stellar-dedicated-create'
-import { dedicatedCreateRegion, probeRegion, withRegion } from '../src/routes/intents-region'
+import { dedicatedCreateRegion, probeRegion, REGION_PROBE_TIMEOUT_MS, withRegion } from '../src/routes/intents-region'
 import type { Env } from '../src/index'
 import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 
@@ -34,6 +34,9 @@ let creates: any[] = []
 let createSignals: boolean[] = []
 let createAnswers: Array<() => Response> = []
 let createUrls: string[] = []
+let createHeaders: any[] = []
+let mockedImpl: typeof fetch
+let quoteAnswer: (() => Response) | null = null
 let probes: Array<{ url: string; init: any }> = []
 let probeAnswer: () => Response | Promise<Response> = () => new Response(null, { status: 204 })
 
@@ -42,11 +45,14 @@ function installFetchMock() {
   createSignals = []
   createAnswers = []
   createUrls = []
+  createHeaders = []
+  quoteAnswer = null
   probes = []
   probeAnswer = () => new Response(null, { status: 204 })
-  vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+  mockedImpl = (async (input: any, init?: any) => {
     const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     if (u.includes('/quote-invoice')) {
+      if (quoteAnswer) return quoteAnswer()
       return new Response(JSON.stringify({ invoice: { amount: '10.5' }, merchant: 'OpenRouter, Inc', linkId: 'paymentSession_ded_test' }), { status: 200 })
     }
     if (u.includes('/payments/order/')) {
@@ -58,6 +64,7 @@ function installFetchMock() {
     }
     if (u.includes('/payment-api') && init?.method === 'POST') {
       createUrls.push(u)
+      createHeaders.push(init.headers)
       creates.push(JSON.parse(String(init?.body ?? '{}')))
       createSignals.push(!!init?.signal)
       const next = createAnswers.shift()
@@ -66,7 +73,8 @@ function installFetchMock() {
     }
     if (u.includes('/payment-api')) return new Response(JSON.stringify({ status: 'payment_unpaid' }), { status: 200 })
     return new Response('{}', { status: 200 })
-  }) as typeof fetch)
+  }) as typeof fetch
+  vi.spyOn(globalThis, 'fetch').mockImplementation(mockedImpl)
 }
 
 async function create(body: Record<string, unknown>, env: Record<string, string> = {}) {
@@ -264,15 +272,70 @@ describe('STELLAR_DEDICATED_CREATE_REGION', () => {
     expect(creates[0].source.stellarPayinMode).toBe('dedicated_address')
   })
 
-  it('a hanging probe is cut by its own timeout', async () => {
-    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(AbortSignal.abort(new DOMException('t', 'TimeoutError')))
-    const seen: any[] = []
-    const hang = ((_u: string, init: any) => {
-      seen.push(init.signal)
-      return init.signal.aborted ? Promise.reject(init.signal.reason) : new Promise(() => {})
-    }) as unknown as typeof fetch
-    expect(await probeRegion(R, hang)).toBeNull()
-    expect(seen).toHaveLength(1)
+  it('a request that never settles is dropped at the deadline and aborted', async () => {
+    vi.useFakeTimers()
+    try {
+      let signal: AbortSignal | undefined
+      const hang = ((_u: string, init: any) => {
+        signal = init.signal
+        return new Promise(() => {}) // ignores the abort on purpose
+      }) as unknown as typeof fetch
+      let done: string | null | undefined
+      void probeRegion(R, hang).then((v) => { done = v })
+      await vi.advanceTimersByTimeAsync(REGION_PROBE_TIMEOUT_MS - 1)
+      expect(done).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(done).toBeNull()
+      expect(signal!.aborted).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a response body whose cancel never finishes does not hold the probe', async () => {
+    const stuck = new Response(new ReadableStream({ cancel: () => new Promise(() => {}) }), { status: 200, headers: { 'x-sb-edge-region': R } })
+    expect(await probeRegion(R, (async () => stuck) as unknown as typeof fetch)).toBe(R)
+  })
+
+  it('the probe starts before the quote; the create is sent only after it settled', async () => {
+    const order: string[] = []
+    probeAnswer = async () => {
+      order.push('probe start')
+      await new Promise((r) => setTimeout(r, 20))
+      order.push('probe end')
+      return from(R)()
+    }
+    vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+      const u = String(input?.url ?? input)
+      if (u.includes('/quote-invoice')) order.push('quote')
+      if (u.includes('/payment-api') && init?.method === 'POST') order.push('create')
+      return mockedImpl(input, init)
+    }) as typeof fetch)
+    await create(dedicated, { ...PINNED, XMR_BETA_MODE: 'on' })
+    expect(order[0]).toBe('probe start')
+    expect(order.indexOf('quote')).toBeGreaterThan(0)
+    expect(order.indexOf('create')).toBeGreaterThan(order.indexOf('probe end'))
+    expect(order.filter((o) => o === 'create')).toHaveLength(1)
+  })
+
+  it('a refused quote returns at once while the probe is still open', async () => {
+    probeAnswer = () => new Promise(() => {})
+    quoteAnswer = () => new Response('{}', { status: 404 })
+    const r = await create(dedicated, PINNED)
+    expect(r.status).toBe(404)
+    expect(creates).toHaveLength(0)
+  })
+
+  it('the region changes the URL only: same body and headers as without it', async () => {
+    const sent = async (env: Record<string, string>) => {
+      installFetchMock()
+      probeAnswer = from(R)
+      vi.spyOn(Date, 'now').mockReturnValue(1_797_000_000_000)
+      await create(dedicated, env)
+      return { body: creates[0], headers: createHeaders[0] }
+    }
+    const off = await sent(ON)
+    expect(await sent(PINNED)).toEqual(off)
   })
 
   it.each([

@@ -35,21 +35,36 @@ export function withRegion(url: string, region: string | null): string {
   return u.href
 }
 
-/** The region when it answers right now, else null. Sends no key and writes nothing. Never throws. */
+/**
+ * The region when it answers right now, else null. Sends no key and writes
+ * nothing. Never throws, and settles within REGION_PROBE_TIMEOUT_MS whatever
+ * the request does.
+ */
 export async function probeRegion(region: string | null, fetchImpl: typeof fetch = fetch): Promise<string | null> {
   if (!region) return null
-  let reason: string
-  try {
-    const resp = await fetchImpl(withRegion(INTENTS_WARMUP_URL, region), {
-      method: 'OPTIONS',
-      signal: AbortSignal.timeout(REGION_PROBE_TIMEOUT_MS),
-    })
-    await resp.body?.cancel().catch(() => undefined)
-    if (resp.ok && resp.headers.get('x-sb-edge-region') === region) return region
-    reason = resp.ok ? 'other_region' : `status_${resp.status}`
-  } catch (err) {
-    reason = (err as Error)?.name ?? 'Error'
+  const abort = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<string>((resolve) => {
+    timer = setTimeout(() => {
+      resolve('timeout')
+      abort.abort()
+    }, REGION_PROBE_TIMEOUT_MS)
+  })
+  // 'ok', or why the region is not used.
+  const ask = async (): Promise<string> => {
+    try {
+      const resp = await fetchImpl(withRegion(INTENTS_WARMUP_URL, region), { method: 'OPTIONS', signal: abort.signal })
+      // Release the connection without waiting for it.
+      void resp.body?.cancel().catch(() => undefined)
+      if (!resp.ok) return `status_${resp.status}`
+      return resp.headers.get('x-sb-edge-region') === region ? 'ok' : 'other_region'
+    } catch (err) {
+      return (err as Error)?.name ?? 'Error'
+    }
   }
-  console.warn(JSON.stringify({ event: 'create_invoice.region_not_used', region, reason }))
+  const outcome = await Promise.race([ask(), deadline])
+  clearTimeout(timer)
+  if (outcome === 'ok') return region
+  console.warn(JSON.stringify({ event: 'create_invoice.region_not_used', region, reason: outcome }))
   return null
 }
