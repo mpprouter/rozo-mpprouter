@@ -461,6 +461,9 @@ that order one address and one exact amount (`src/gift-cards/alpha-coins.ts`).
   days, paid or not. Gift orders hold at most 20 at once
   (`GIFT_TRON_HELD_MAX`); then the quote is `indicative` with reason
   `source_busy`, and the operator is alerted once when the last place is taken.
+  One buyer holds at most 3 with unpaid orders (`GIFT_TRON_UNPAID_PER_BUYER`,
+  expired ones included, for the same two days); then the reason is
+  `source_unpaid_orders`. Paying an open order frees a place.
 - If no address can be given, the order is closed with
   `PAYMENT_OPEN_REFUSED:<reason>`. Nothing was shown, so nothing was paid.
 

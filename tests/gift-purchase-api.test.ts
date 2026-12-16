@@ -2457,6 +2457,34 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
     expect((await read(g, p.json.order_id)).case_reason).toBe('PAYMENT_OPEN_REFUSED:OPTION_TIMEOUT')
   })
 
+  it('one buyer holds at most three TRON addresses with unpaid orders', async () => {
+    const f = await open(), ids: string[] = []
+    const state = async (id: string, s: string) => f.store.put('o:' + id, { ...await f.store.get<any>('o:' + id), state: s })
+    for (let i = 0; i < 3; i++) {
+      const o = await order(f, (await ask(f, i % 2 ? TRX : TRON)).json.quote_id)
+      expect(o.status).toBe(201); ids.push(o.json.order_id); step()
+    }
+    expect((await ask(f, TRON)).json).toMatchObject({ status: 'indicative', reason: 'source_unpaid_orders' })
+    expect((await ask(f, TON)).json.status).toBe('payable')
+    // A quote taken earlier does not get around it.
+    await state(ids[0]!, 'payment_received')
+    const q = (await ask(f, TRON)).json
+    await state(ids[0]!, 'awaiting_payment')
+    expect(await order(f, q.quote_id)).toMatchObject({ status: 409, json: { error: 'REQUOTE_REQUIRED' } })
+    // Expired still rests; paid, refused and old ones do not count.
+    await state(ids[0]!, 'expired')
+    expect((await ask(f, TRX)).json.reason).toBe('source_unpaid_orders')
+    for (const s of ['payment_received', 'manual_review', 'ready', 'cancelled']) {
+      await state(ids[0]!, s); step()
+      expect((await ask(f, TRX)).json.reason, s).not.toBe('source_unpaid_orders')
+    }
+    await state(ids[0]!, 'expired')
+    for (const [hours, reason] of [[48, 'source_unpaid_orders'], [50, undefined]] as const) {
+      await f.store.put('o:' + ids[0]!, { ...await f.store.get<any>('o:' + ids[0]!), created: Date.now() - hours * 3600_000 }); step()
+      expect((await ask(f, TRX)).json.reason).toBe(reason)
+    }
+  })
+
   it('TRON orders stop while gift orders hold their share of addresses; TON goes on', async () => {
     const f = await open(), q = await ask(f, TRX), p = await ask(f, TRON), t = Date.now(), H = 3600_000
     const held = (n: number, age: number) => Array.from({ length: n }, () => t - age)

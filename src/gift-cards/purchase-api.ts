@@ -48,7 +48,7 @@ import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../r
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
 import { STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
-import { ALPHA_MIN_ATOMIC, ALPHA_MIN_PAY_WINDOW_MS, ALPHA_SEEN_GRACE_MS, ALPHA_SETTLE_MARGIN_MS, alphaCoin, alphaNetworkFee, alphaOffered, alphaOpen, alphaReceived, alphaShortfall, GIFT_TRON_HELD_MAX, holdTron, openAlphaPayment, tronFull } from './alpha-coins'
+import { ALPHA_MIN_ATOMIC, ALPHA_MIN_PAY_WINDOW_MS, ALPHA_SEEN_GRACE_MS, ALPHA_SETTLE_MARGIN_MS, alphaCoin, alphaNetworkFee, alphaOffered, alphaOpen, alphaReceived, alphaShortfall, GIFT_TRON_HELD_MAX, holdTron, openAlphaPayment, tronBuyerFull, tronFull } from './alpha-coins'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
   admitOpenProduct, markCountryTried, openCatalogDenylist, openCatalogEnabled, readCountryCache, readCountryCatalog, readExcludedIds,
@@ -764,6 +764,7 @@ export class PurchaseLedger {
     if (await publicOrderLimitReached(this.store, this.env, ctx.owner, now()))
       return this.indicative(product, packageId, cachedFace, source, 'order_limit_reached', byFace)
     if (await tronFull(this.store, source, now())) return this.indicative(product, packageId, cachedFace, source, 'source_busy', byFace)
+    if (await tronBuyerFull(this.store, source, ctx.owner, now())) return this.indicative(product, packageId, cachedFace, source, 'source_unpaid_orders', byFace)
     // Open catalog: always a fresh recheck, never the cached list or detail.
     const d = product.brand === 'OPEN' ? await this.openRecheck(product).then(detail => detail && { detail, observed: now() }) : await this.detail(product)
     if (!d) return this.indicative(product, packageId, cachedFace, source, 'inventory_unknown', byFace)
@@ -1018,7 +1019,7 @@ export class PurchaseLedger {
       if (slots.includes('pq:' + a.id)) nextSlots = slots.map(x => x === 'pq:' + a.id ? '' : x).filter(Boolean)
       else if (!publicGiftOrders(this.env) && await this.host.slotFull(s)) return 'limit' as const
       else nextSlots = slots
-      if (await tronFull(tx, q.source, t)) return 'busy' as const
+      if (await tronFull(tx, q.source, t) || await tronBuyerFull(tx, q.source, ctx.owner, t)) return 'busy' as const
       if (!await admitNewGiftOrder(tx, this.env, ctx.owner, t)) return 'limit' as const
       const tronLast = await holdTron(tx, q.source, t)
       const o: FunderOrder = {
