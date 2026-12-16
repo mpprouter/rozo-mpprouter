@@ -51,7 +51,7 @@ the Worker is near its binding limit). All default OFF. None is set in
 | `GIFT_CUSTOM_AMOUNT_ENABLED` | Exactly `"true"`: custom face amounts on supplier ranges (below). Anything else: fixed packages only, responses identical to before. On in `wrangler.toml` since 2026-12-15 (founder). |
 | `GIFT_XLM_ENABLED` | Exactly `"true"`: native Stellar XLM may pay a gift card (below). Anything else: XLM is refused and never listed. On in `wrangler.toml` since 2026-12-16 (founder). |
 | `GIFT_ZEC_ENABLED` | `"true"`: transparent ZEC may pay a gift card (below). `"beta"`: only for requests with `beta=zec`, which the chat backend adds for test pages. Anything else: ZEC is refused and never listed. |
-| `GIFT_LATE_COINS`, `GIFT_LATE_COINS_BETA` | Comma-separated coins that are paid before the supplier bill exists (below): `USDT@728126428`, `TRX@728126428`, `USDT@1600`. The beta list applies only to requests with `beta=zec`. Absent = none. |
+| `GIFT_LATE_COINS`, `GIFT_LATE_COINS_BETA` | Comma-separated coins that are paid before the supplier bill exists (below): `USDT@728126428`, `TRX@728126428`, `USDT@1600`, `USDT@42220`, `USDC@42220`, `BTC@9000`, `LTC@9001`, `DOGE@9003`, `BCH@9004`. The beta list applies only to requests with `beta=zec`. Absent = none. |
 | `GIFT_LATE_PRODUCTS` | Comma-separated product ids sold this way: USD cards the supplier bills at exactly their face value. Absent = none. |
 | `GIFT_LATE_MAX_OPEN_USD` | Whole USD, largest total of such orders that are open, paid but not bought yet, or held for a person. Absent = closed. |
 | `GIFT_BILL_BIND_HMAC_SECRET` | Secret (`wrangler secret`, at least 32 characters), shared with the Intents `gift-bill-bind` endpoint. Absent = closed. |
@@ -446,15 +446,20 @@ Losing the session requires a separate ownership recovery process.
 
 ## Coins paid before the supplier bill exists
 
-TRON and TON payments can confirm after a supplier bill has expired, so for
-these coins the order takes the payment first and opens the bill afterwards
+Payments in TRON, TON, Celo, on-chain BTC, LTC, DOGE and BCH can become final
+after a supplier bill has expired, so for these coins the order takes the payment first and opens the bill afterwards
 (`src/gift-cards/late-invoice.ts`). All four settings above are needed; by
 default nothing is offered.
 
-1. Quote: no supplier call. Total = USD face value. `network_fee` is 1%, at
-   least 0.30 USD, and is added on the paying side.
-2. Order: one Intents order `giftlate_<order id>` paying the funder wallet, plus
-   the coin's payment instructions.
+1. Quote: no supplier call. Total = USD face value. `eta_minutes` is the typical
+   time until the payment is final. TRON and TON show `network_fee`: 1%, at least
+   0.30 USD, added on the paying side. The catalog lists the same facts per coin
+   under `source.x-pay-first`.
+2. Order: one Intents order `giftlate_<order id>` paying the funder wallet. TRON
+   and TON get their payment instructions from the TRON/TON option; the other
+   coins from the order itself. LTC, DOGE and BCH need `refund_address`, the
+   buyer's own address, in the order body (`refund_address_required`).
+   After `pay_by` the buyer is told to wait while a payment can still arrive.
 3. After Intents has paid the funder wallet: one supplier bill. A bill above the
    paid amount is never used; the order retries every 30 minutes for 24 hours
    (`purchase_delay: PRICE_ROSE`), then goes to review.

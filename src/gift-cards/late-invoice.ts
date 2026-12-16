@@ -24,6 +24,9 @@ import { giftManagedMarker } from './managed-invoice'
 import { bitrefillReceiverRefusal, bitrefillMetadataBlock, BITREFILL_FEE_BPS } from '../routes/bitrefill-binding'
 import { CHECKOUT_PRICING_VERSION, computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { isAnyConfiguredFunderTier } from '../funder-address'
+import { CELO_TOKENS } from '../routes/celo-finality'
+import { isBtcP2wpkhAddress } from '../routes/native-sources'
+import type { NearPilotSymbol } from '../routes/utxo-refund-address'
 
 const APP_ID = 'merchant_openrouter'
 const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
@@ -32,19 +35,42 @@ export const BIND_URL = 'https://intentapiv4.rozo.ai/functions/v1/gift-bill-bind
 const TIMEOUT_MS = 8_000
 const MIN = 60_000
 
-/** Coins this flow knows. The key is also the switch value. */
+/**
+ * Coins this flow knows. The key is also the switch value.
+ *  - network/token: paid through the TRON/TON option; without them the Intents
+ *    order itself is in this coin and carries the address and amount.
+ *  - min/max: order total in USD the upstream rail accepts.
+ *  - eta: typical minutes until the payment is final (shown to the buyer).
+ *  - grace: minutes after the pay-by time during which a payment may still be
+ *    on its way, so the buyer is told to wait and not to pay again.
+ *  - refund: the buyer must give an own address for a swap that cannot complete.
+ */
+type Coin = { network?: 'tron' | 'ton'; token?: string; decimals: number; min: number; max: number; eta: number; grace: number; refund?: NearPilotSymbol; tokenAddress?: string }
 export const LATE_COINS = {
-  'USDT@728126428': { network: 'tron', token: 'USDT', decimals: 6 },
-  'TRX@728126428': { network: 'tron', token: 'TRX', decimals: 6 },
-  'USDT@1600': { network: 'ton', token: 'USDT', decimals: 6 },
-} as const
+  'USDT@728126428': { network: 'tron', token: 'USDT', decimals: 6, min: 1, max: 300, eta: 2, grace: 15 },
+  'TRX@728126428': { network: 'tron', token: 'TRX', decimals: 6, min: 1, max: 300, eta: 2, grace: 15 },
+  'USDT@1600': { network: 'ton', token: 'USDT', decimals: 6, min: 1, max: 300, eta: 1, grace: 15 },
+  'USDT@42220': { decimals: 6, min: 1, max: 499, eta: 30, grace: 60, tokenAddress: CELO_TOKENS.USDT },
+  'USDC@42220': { decimals: 6, min: 1, max: 499, eta: 30, grace: 60, tokenAddress: CELO_TOKENS.USDC },
+  'BTC@9000': { decimals: 8, min: 10, max: 3500, eta: 30, grace: 120 },
+  'LTC@9001': { decimals: 8, min: 1, max: 500, eta: 15, grace: 60, refund: 'LTC' },
+  'DOGE@9003': { decimals: 8, min: 1, max: 500, eta: 10, grace: 60, refund: 'DOGE' },
+  'BCH@9004': { decimals: 8, min: 1, max: 500, eta: 60, grace: 150, refund: 'BCH' },
+} as const satisfies Record<string, Coin>
 type CoinKey = keyof typeof LATE_COINS
+/** A direct order is payable this long at most, whatever longer deadline the rail has. */
+const DIRECT_PAY_WINDOW_MS = 60 * MIN
 const coinKey = (s: { chainId: string; tokenSymbol: string }) => `${s.tokenSymbol}@${s.chainId}` as CoinKey
 export const isLateCoin = (s: { chainId: string; tokenSymbol: string }) => Object.hasOwn(LATE_COINS, coinKey(s))
+export const lateCoin = (s: { chainId: string; tokenSymbol: string }): Coin => LATE_COINS[coinKey(s)]
+/** The coin's receiving address has the right shape (checksum included where the coin has one). */
+async function receiverOk(s: { chainId: string; tokenSymbol: string }, address: string): Promise<boolean> {
+  const c = lateCoin(s)
+  if (c.refund) return (await import('../routes/utxo-refund-address')).isValidUtxoRefundAddress(c.refund, address)
+  return s.chainId === '9000' ? isBtcP2wpkhAddress(address) : /^0x[0-9a-fA-F]{40}$/.test(address)
+}
 
 export const LATE_ORDER_PREFIX = 'giftlate_'
-/** A payment sent right before the deadline still confirms a little later. */
-export const LATE_GRACE_MS = 3 * MIN
 /** How long a paid order keeps looking for a bill before a person takes over. */
 export const LATE_BILL_LIMIT_MS = 24 * 3_600_000
 /** A bill needs this much life left to be bound and paid. */
@@ -148,29 +174,38 @@ export async function openLateOrder(h: LateHost, o: FunderOrder): Promise<void> 
   if (h.now() - o.createAttemptedAt > OPEN_GIVE_UP_MS) { await cancel('PAYMENT_OPEN_REFUSED'); return }
   let read = await readRow(h.env, o)
   if (read.state === 'error') return
+  const coin = lateCoin(o.source)
+  if (!coin) { await cancel('PAYMENT_OPEN_REFUSED'); return }
   if (read.state === 'missing') {
     const total = o.pricing.total
+    let refused = false
     try {
-      await fetch(CREATE_URL, {
+      const r = await fetch(CREATE_URL, {
         method: 'POST', headers: { 'content-type': 'application/json', 'X-API-Key': env.ROZO_INTENTS_API_KEY ?? '' }, signal: AbortSignal.timeout(TIMEOUT_MS),
         body: JSON.stringify({
           appId: APP_ID, orderId: o.intents_order_id, type: 'exactOut',
           display: { title: 'Gift card', currency: 'USD', merchantName: 'Bitrefill', merchantDescription: 'Bitrefill via ROZO Checkout' },
-          source: { chainId: '8453', tokenSymbol: 'USDC' },
+          source: coin.network ? { chainId: '8453', tokenSymbol: 'USDC' } : { ...o.source, ...o.refund_address && { refundAddress: o.refund_address } },
           destination: { chainId: '8453', receiverAddress: o.funder, tokenSymbol: 'USDC', tokenAddress: BASE_USDC, amount: total },
           metadata: { source: 'mpprouter-gift-late', provider: 'bitrefill', original: o.pricing.supplier, serviceFee: o.pricing.fee, callerPays: total,
-            feeBps: o.pricing.fee_bps, pricingVersion: CHECKOUT_PRICING_VERSION, gift_managed: { v: 1, order_id: o.order_id } },
+            feeBps: o.pricing.fee_bps, pricingVersion: CHECKOUT_PRICING_VERSION, gift_managed: { v: 1, order_id: o.order_id },
+            // The swap rail wants to know how long the order can still be settled. The supplier
+            // bill is opened after the payment, so that is as long as this order is watched.
+            ...coin.refund && { merchant_link_expires_at: o.invoice.expires_at } },
         }),
       })
+      refused = r.status >= 400 && r.status < 500 && ![408, 409, 429].includes(r.status)
     } catch { /* read back below */ }
     read = await readRow(h.env, o)
+    if (read.state === 'missing' && refused) { await cancel('PAYMENT_OPEN_REFUSED'); return }
     if (read.state !== 'found') return
   }
   const problem = placeholderProblem(read.row, o)
   if (problem) { await review(h, o, problem); return }
 
+  if (!coin.network) return showDirect(h, o, coin, read.row, cancel)
   const { TRON_TON_ALPHA_URL, findAlphaOption, buildAlphaUpstreamBody, listedShown } = await import('../routes/tron-ton-alpha')
-  const coin = LATE_COINS[coinKey(o.source)], option = findAlphaOption(coin?.network, coin?.token)
+  const option = findAlphaOption(coin.network, coin.token)
   if (!option) { await cancel('PAYMENT_OPEN_REFUSED'); return }
   const original = parseUsdcAtomic(o.pricing.supplier)
   let status = 0, data: any = null
@@ -198,12 +233,33 @@ export async function openLateOrder(h: LateHost, o: FunderOrder): Promise<void> 
   await h.update(o.order_id, ['opening'], { state: 'awaiting_payment', rozo_payment_id: read.row.id, payment, pay_by: payBy, ...fee > 0n && { network_fee: formatUsdcAtomic(fee) } })
 }
 
-/** awaiting_payment / expired -> payment_received, from the Intents order alone. */
+/** Celo, BTC, LTC, DOGE, BCH: the Intents order carries the address and amount itself. */
+async function showDirect(h: LateHost, o: FunderOrder, coin: Coin, row: Row, cancel: (reason: string) => Promise<void>): Promise<void> {
+  const src = row.source ?? {}, amount = String(src.amount ?? ''), address = String(src.receiverAddress ?? '')
+  const lock = [row.quoteExpiresAt, row.expiresAt].filter(x => !absent(x)).map(x => Date.parse(String(x)))
+  const good = String(src.chainId ?? '') === o.source.chainId && String(src.tokenSymbol ?? '').toUpperCase() === o.source.tokenSymbol &&
+    (coin.tokenAddress ? same(src.tokenAddress, coin.tokenAddress) : absent(src.tokenAddress) || [o.source.tokenSymbol, 'native'].includes(src.tokenAddress)) &&
+    new RegExp(`^\\d{1,9}(?:\\.\\d{1,${coin.decimals}})?$`).test(amount) && Number(amount) > 0 && absent(src.receiverMemo) &&
+    !same(address, o.funder) && await receiverOk(o.source, address) && lock.length > 0 && lock.every(Number.isFinite)
+  // A row of ours we cannot read: no address is shown, so nobody can pay it.
+  if (!good) { await cancel('PAYMENT_EVIDENCE_MISMATCH'); await tell(h, `Gift card order ${o.order_id}: the ${o.source.tokenSymbol} order on ${o.source.chainId} has an unexpected shape. No address was shown.`); return }
+  const payBy = Math.min(...lock, o.created + DIRECT_PAY_WINDOW_MS)
+  if (payBy <= h.now()) { await cancel('PAYMENT_OPEN_REFUSED'); return }
+  await h.update(o.order_id, ['opening'], { state: 'awaiting_payment', rozo_payment_id: row.id, pay_by: payBy,
+    payment: { rozoPaymentId: row.id, chainId: o.source.chainId, tokenSymbol: o.source.tokenSymbol, tokenAddress: coin.tokenAddress ?? 'native', amount, receiverAddress: address, decimals: coin.decimals } })
+}
+
+/**
+ * awaiting_payment / expired -> payment_received, from the Intents order alone.
+ * Intents decides whether a payment counts (amount, price lock, deadline). Once it
+ * has credited the order it pays the funder the full locked USDC, and no supplier
+ * bill is ticking, so there is no second deadline here.
+ */
 export async function refreshLatePayment(h: LateHost, o: FunderOrder): Promise<void> {
   const read = await readRow(h.env, o)
   if (read.state === 'error') return
   const status = read.state === 'found' ? String(read.row?.status ?? '') : 'payment_unpaid'
-  const deadline = (o.pay_by ?? 0) + LATE_GRACE_MS
+  const deadline = (o.pay_by ?? 0) + lateCoin(o.source).grace * MIN
   if (read.state === 'missing' || PENDING.has(status) || EXPIRED.has(status)) {
     if (o.state === 'awaiting_payment' && h.now() > deadline) await h.update(o.order_id, ['awaiting_payment'], { state: 'expired' })
     return
@@ -212,14 +268,7 @@ export async function refreshLatePayment(h: LateHost, o: FunderOrder): Promise<v
   if (!PAID_OUT.has(status) && !IN_FLIGHT.has(status)) return
   const problem = placeholderProblem(read.row, o)
   if (problem) { await review(h, o, problem); return }
-  const confirmed = Date.parse(String(read.row.source?.confirmedAt ?? ''))
-  if (!Number.isFinite(confirmed)) {
-    if (o.evidence_since === undefined) await h.update(o.order_id, [o.state], { evidence_since: h.now() })
-    else if (h.now() - o.evidence_since > OPEN_GIVE_UP_MS) await review(h, o, 'PAYIN_EVIDENCE_INCOMPLETE')
-    return
-  }
-  if (confirmed > deadline) { await review(h, o, 'LATE_PAYIN', { funding_verified: false }); return }
-  await h.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'payment_received', funding_verified: true, evidence_since: undefined, payout: { status: PAID_OUT.has(status) ? 'started' : 'none' } })
+  await h.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'payment_received', funding_verified: true, payout: { status: PAID_OUT.has(status) ? 'started' : 'none' } })
 }
 
 async function signBind(secret: string, ts: string, nonce: string, raw: string): Promise<string> {

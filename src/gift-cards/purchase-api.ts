@@ -47,7 +47,7 @@ import {
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
 import { STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
-import { advanceLate, isLateCoin, lateCoins, lateNetworkFeeAtomic, lateOpenCapAtomic, lateProduct, LATE_ORDER_PREFIX, openLateOrder, placeholderInvoice, refreshLatePayment, type LateHost, type LateState } from './late-invoice'
+import { advanceLate, isLateCoin, lateCoin, lateCoins, lateNetworkFeeAtomic, lateOpenCapAtomic, lateProduct, LATE_ORDER_PREFIX, openLateOrder, placeholderInvoice, refreshLatePayment, type LateHost, type LateState } from './late-invoice'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
@@ -116,7 +116,7 @@ export type FunderOrder = {
   case_reason?: string; reconcile_stage?: 'payment_open' | 'settlement' | 'delivery'
   evidence_since?: number
   /** Payment first, supplier bill afterwards (late-invoice.ts). invoice is a stand-in until stage 'bound'. */
-  late?: LateState; late_since?: number; network_fee?: string
+  late?: LateState; late_since?: number; network_fee?: string; refund_address?: string
   // ZEC only: last moment a confirmation is accepted (pay_by is the last moment
   // to send), the smallest amount upstream settles, and a payment seen but not
   // confirmed yet.
@@ -650,6 +650,9 @@ export class PurchaseLedger {
       properties: { chainId: { type: 'string', enum: Object.keys(sources) }, tokenSymbol: { type: 'string' }, intent: { const: 'stellar_payin_contracts', description: 'Only for Stellar USDC contract payments.' } },
       'x-allowed-pairs': Object.entries(sources).flatMap(([chainId, ts]) => ts.map(tokenSymbol => ({ chainId, tokenSymbol }))),
     }
+    // Coins paid before the supplier bill exists, with what the buyer should know first.
+    const payFirst = (offer.late ?? []).map(c => ({ ...c, eta_minutes: lateCoin(c).eta, min_usd: lateCoin(c).min, max_usd: lateCoin(c).max, refund_address_required: !!lateCoin(c).refund }))
+    if (payFirst.length) Object.assign(source, { 'x-pay-first': payFirst })
     // Custom amounts on and a supplier range left after our caps: the buyer
     // may send face_amount instead of package_id. Otherwise exactly as before.
     const range = d ? this.offeredRange(p, d.detail) : null
@@ -850,6 +853,9 @@ export class PurchaseLedger {
     const no = (reason: string) => this.indicative(product, pick.package_id, pick.face_amount, source, reason, pick.custom === true)
     if (stock !== 'available') return no('supplier_unavailable')
     const price = parseUsdcAtomic(pick.face_amount), fee = computeServiceFeeAtomic(price, BITREFILL_FEE_BPS), total = price + fee
+    const coin = lateCoin(source), limit = (usd: number) => BigInt(usd) * 1_000_000n
+    if (total < limit(coin.min)) return no('below_source_minimum')
+    if (total > limit(coin.max)) return no('limit_exceeded')
     const funder = funderPrecheck(this.env, price)
     if (!funder.ok) return no('purchase_paused')
     if (await this.lateOpenTotal(this.store) + total > (lateOpenCapAtomic(this.env) ?? 0n)) return no('limit_exceeded')
@@ -869,7 +875,8 @@ export class PurchaseLedger {
       await tx.put({ ['pq:' + q.quote_id]: q, [dedupe]: q.quote_id })
       return q
     })
-    return pjson(this.quoteView(quote, 'payable', { network_fee: { amount: formatUsdcAtomic(lateNetworkFeeAtomic(total)), currency: 'USDC' } }))
+    return pjson(this.quoteView(quote, 'payable', { eta_minutes: coin.eta, ...coin.refund && { refund_address_required: true },
+      ...coin.network && { network_fee: { amount: formatUsdcAtomic(lateNetworkFeeAtomic(total)), currency: 'USDC' } } }))
   }
   /** Total of pay-first orders whose card is not bought yet: open, paid, or held for a person. */
   private async lateOpenTotal(s: Pick<DurableObjectStorage, 'get'>): Promise<bigint> {
@@ -880,9 +887,9 @@ export class PurchaseLedger {
     }
     return sum
   }
-  /** An unpaid order keeps its room for an hour after its deadline: a payment sent in time can be seen late. */
+  /** An unpaid order keeps its room for an hour after it expires: a payment sent in time can be seen late. */
   private lateHolds(o: FunderOrder) {
-    return ['opening', 'awaiting_payment', 'payment_received', 'manual_review'].includes(o.state) || (o.state === 'expired' && now() <= (o.pay_by ?? 0) + 3_600_000)
+    return ['opening', 'awaiting_payment', 'payment_received', 'manual_review'].includes(o.state) || (o.state === 'expired' && now() <= (o.pay_by ?? 0) + lateCoin(o.source).grace * 60_000 + 3_600_000)
   }
 
   /**
@@ -986,14 +993,14 @@ export class PurchaseLedger {
     if (!/^[A-Za-z0-9_-]{8,128}$/.test(key)) return perr(422, 'INPUT_REQUIRED', { fields: ['Idempotency-Key'] })
     const missing = ['quote_id', 'payment_method', 'delivery'].filter(k => absent(b[k]))
     if (missing.length) return perr(422, 'INPUT_REQUIRED', { fields: missing })
-    const extra = Object.keys(b).filter(k => !['quote_id', 'payment_method', 'delivery'].includes(k))
+    const extra = Object.keys(b).filter(k => !['quote_id', 'payment_method', 'delivery', 'refund_address'].includes(k))
     const delivery = b.delivery as Record<string, unknown>
     if (extra.length) return perr(422, 'INPUT_REQUIRED', { fields: extra })
     if (typeof b.quote_id !== 'string' || !/^[a-f0-9-]{36}$/.test(b.quote_id)) return perr(422, 'INPUT_REQUIRED', { fields: ['quote_id'] })
     if (typeof b.payment_method !== 'string' || !delivery || typeof delivery !== 'object' || Array.isArray(delivery) || typeof delivery.channel !== 'string' || Object.keys(delivery).length !== 1)
       return perr(422, 'INPUT_REQUIRED', { fields: typeof b.payment_method !== 'string' ? ['payment_method'] : ['delivery'] })
     const qid = b.quote_id
-    const fp = await hash(JSON.stringify(['purchase-v1', qid, b.payment_method, delivery.channel]))
+    const fp = await hash(JSON.stringify(['purchase-v1', qid, b.payment_method, delivery.channel, ...absent(b.refund_address) ? [] : [b.refund_address]]))
     const idem = 'po-idem:' + ctx.owner + ':' + key, byQuote = 'po-quote:' + ctx.owner + ':' + qid
     // Recovery first: never creates anything, never calls out. A changed
     // payment method or delivery on an ordered quote is a 409 here.
@@ -1003,6 +1010,14 @@ export class PurchaseLedger {
     if (delivery.channel !== 'chat') return perr(422, 'INPUT_REQUIRED', { fields: ['delivery'], allowed: { delivery: [{ channel: 'chat' }] } })
     const q = await this.store.get<Quote>('pq:' + qid)
     if (!q || q.owner !== ctx.owner) return perr(404, 'NOT_FOUND')
+    // Only a pay-first coin whose swap can send the payment back takes a refund address, and it must have one.
+    const refundCoin = q.late ? lateCoin(q.source).refund : undefined
+    let refundAddress: string | undefined
+    if (refundCoin) {
+      const r = await (await import('../routes/utxo-refund-address')).resolveUtxoRefundAddress(refundCoin, b.refund_address)
+      if (!r.ok) return perr(422, 'INPUT_REQUIRED', { fields: ['refund_address'], reason: r.message })
+      refundAddress = r.address
+    } else if (b.refund_address !== undefined) return perr(422, 'INPUT_REQUIRED', { fields: ['refund_address'] })
     // Funder-only precheck before eligibility, slot, capacity or Intents.
     const pre = funderPrecheck(this.env, parseUsdcAtomic(q.invoice_amount))
     if (!pre.ok) return perr(503, 'PURCHASE_PAUSED', { reason: pre.reason })
@@ -1081,7 +1096,7 @@ export class PurchaseLedger {
         ...(q.source.chainId === '1500' && q.source.tokenSymbol === 'USDC' && !q.source.intent && !q.source.stellarWallet && { dedicatedStellar: true as const }),
         intents_order_id: 'bitrefill_' + a.invoice.invoice_id, createAttempted: true, createAttemptedAt: t,
         payout: { status: 'none' }, supplier_settlement: 'none',
-        ...stub && { late: { stage: 'collect' as const } },
+        ...stub && { late: { stage: 'collect' as const }, ...refundAddress && { refund_address: refundAddress } },
       }
       if (stub) o.intents_order_id = LATE_ORDER_PREFIX + o.order_id
       const mineIds = await tx.get<string[]>('purchase-orders:' + ctx.owner) ?? []
