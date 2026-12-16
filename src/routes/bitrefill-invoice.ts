@@ -512,6 +512,33 @@ export async function lookupOrder(env: Env, appId: string, apiKey: string | unde
 }
 
 /**
+ * Display only: what a funder order for `total` USDC would ask for in a native
+ * coin now, from a payment-api dry run (the pricing of the real create, nothing
+ * is stored). Null on any failure: a quote never fails or waits long for it.
+ */
+export async function estimateNativeSource(env: Env, source: { chainId: string; tokenSymbol: string }, total: string, receiverAddress: string): Promise<string | null> {
+  if (!env.ROZO_INTENTS_API_KEY) return null
+  try {
+    const r = await fetch(ROZO_INTENTS_URL + '?dryrun=true', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-API-Key': env.ROZO_INTENTS_API_KEY },
+      body: JSON.stringify({
+        appId: OPENROUTER_APP_ID, type: 'exactOut', display: { title: 'Estimate', currency: 'USD' },
+        source: { chainId: source.chainId, tokenSymbol: source.tokenSymbol },
+        destination: { chainId: BASE_CHAIN_ID, receiverAddress, tokenSymbol: 'USDC', tokenAddress: BASE_USDC_TOKEN, amount: total },
+      }),
+      signal: AbortSignal.timeout(3000),
+    })
+    const d = await r.json() as { status?: unknown; source?: { tokenSymbol?: unknown; amount?: unknown } } | null
+    const amount = d?.source?.amount
+    return r.ok && d?.status === 'dryrun' && d.source?.tokenSymbol === source.tokenSymbol && typeof amount === 'string' &&
+      /^\d{1,12}(?:\.\d{1,18})?$/.test(amount) && Number(amount) > 0 ? amount : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Permanently bind a Bitrefill invoice (normalized lowercase id) to the ONE
  * account its order may live under (DO CAS, linearizable). Upstream enforces
  * one order per (app_id, order_id), so binding the account closes the race
