@@ -542,6 +542,10 @@ describe('classifyOrderState', () => {
   it('funded on any funding evidence, even when expired', () => {
     expect(classifyOrderState(base('payment_expired', PAST, { source: { txHash: '0xabc' } }))).toBe('funded')
     expect(classifyOrderState(base('payment_expired', PAST, { amountMismatch: { got: '1' } }))).toBe('funded')
+    // A late or held pay-in (intents GET, 2026-12-16): never a second order for the bill.
+    for (const kind of ['late_payin', 'manual_review', 'mixed_tokens']) {
+      expect(classifyOrderState(base('payment_expired', PAST, { paymentHold: { kind } }))).toBe('funded')
+    }
     expect(classifyOrderState(base('payment_payin_completed'))).toBe('funded')
   })
   it('ended for expired without evidence, refunded, bounced, failed', () => {
