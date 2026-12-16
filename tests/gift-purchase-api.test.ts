@@ -179,7 +179,7 @@ async function fixture(over: Record<string, unknown> = {}) {
         if (intents.alpha instanceof Response) return intents.alpha.clone()
         // Live answer shape (handler.ts optionResponse); addresses are synthetic.
         const ton = body.network === 'ton', gross = body.baseServiceUsd + body.existingAppFeeUsd
-        const expected = body.token === 'TRX' ? (gross * 3.5).toFixed(1) : (Math.ceil(gross * 100 - 1e-6) / 100).toFixed(2)
+        const expected = body.token === 'TRX' ? (Math.ceil(gross * 35.7) / 10).toFixed(1) : (Math.ceil(gross * 100 - 1e-6) / 100).toFixed(2)
         return Response.json({ alpha: true, network: body.network, tokenSymbol: body.token, expectedAmount: expected, expectedAmountAtomic: String(Math.round(Number(expected) * 1e6)), // TRX as read live 2026-12-16: 20.30 asked, 72.9 TRX, grossUsd 20.507487.
           grossUsd: body.token === 'TRX' ? Math.round(gross * 1.01022 * 1e6) / 1e6 : Number(expected),
           tokenIdentity: ton ? '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe' : body.token === 'TRX' ? 'native' : 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
@@ -2365,9 +2365,9 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
   it('shows the fee on the quote, and only the option address on the order; pays the bill once', async () => {
     for (const source of Object.values(FLAG)) {
       const f = await open(), { q, o, row } = await bought(f, source)
-      const ton = source.chainId === '1600', total = Number(q.total.amount)
-      const fee = ton ? 0 : Math.max(total / 100, 0.3)
-      if (ton) { expect(q).not.toHaveProperty('network_fee'); expect(o).not.toHaveProperty('network_fee') } else expect(Number(q.network_fee.amount)).toBeCloseTo(fee, 5)
+      const ton = source.chainId === '1600', free = source !== TRON, total = Number(q.total.amount)
+      const fee = free ? 0 : Math.max(total / 100, 0.3)
+      if (free) { expect(q).not.toHaveProperty('network_fee'); expect(o).not.toHaveProperty('network_fee') } else expect(Number(q.network_fee.amount)).toBeCloseTo(fee, 5)
       expect(o.network_fee).toEqual(q.network_fee)
       const p = o.next_action.payment
       expect(p).toMatchObject({ ...source, decimals: 6, receiverAddress: ton ? tonRawToFriendly(TON_RAW) : TRON_ADDRESS })
@@ -2451,6 +2451,14 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
     const hq = (await ask(high, TRX)).json
     high.intents.alphaPatch = { grossUsd: Number(hq.total.amount) * 1.05 + 0.5 }
     expect((await order(high, hq.quote_id)).json.case_reason).toBe('PAYMENT_OPEN_REFUSED:FEE_CHANGED')
+    // A flat fee on top of the 1% in the rate (20.00: 20.50 instead of 20.23) is too much as well.
+    const trx = (gross: number) => {
+      high.intents.alphaPatch = { grossUsd: gross }
+      return openAlphaPayment({ ROZO_INTENTS_API_KEY: 'synthetic' } as any, { source: TRX, intents_order_id: 'bitrefill_x', pricing: { supplier: '20', total: '20' } }, 'pay', Date.now())
+    }
+    expect(await trx(20.503484)).toEqual({ kind: 'refused', reason: 'FEE_CHANGED' })
+    expect(await trx(20.225)).toMatchObject({ kind: 'ok' })
+    expect(await trx(20.225)).not.toHaveProperty('networkFee')
     // A lower fee upstream is the one shown.
     const low = await open()
     const lq = (await ask(low, TRON)).json
