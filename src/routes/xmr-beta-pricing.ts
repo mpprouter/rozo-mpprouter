@@ -23,7 +23,7 @@ import { keccak256, type Hex } from 'viem'
 export const XMR_BETA_MIN_CREDITS_CENTS = 3_000n
 /**
  * Maximum gross: $1,200.00, i.e. the USD value of the XMR the user is asked to
- * send (credits plus the 3% provider fee). Internal: never shown to users.
+ * send (credits plus the 4% surcharge). Internal: never shown to users.
  */
 export const XMR_BETA_MAX_GROSS_CENTS = 120_000n
 /**
@@ -34,7 +34,9 @@ export const XMR_BETA_MAX_GROSS_CENTS = 120_000n
 export const XMR_DAILY_CAP_USD = 3000
 export const XMR_DAILY_CAP_CENTS = BigInt(XMR_DAILY_CAP_USD) * 100n
 /** The whole XMR surcharge. Provider fees already inside a quote are not added again. */
-export const XMR_PROVIDER_FEE_BPS = 300
+export const XMR_PROVIDER_FEE_BPS = 400
+/** Surcharge of attempts stored before the rate was kept on the attempt itself. */
+export const XMR_LEGACY_PROVIDER_FEE_BPS = 300
 /** A merchant link must have at least this much life left (contract: 100 minutes). */
 export const XMR_MIN_LINK_LIFE_MS = 100 * 60_000
 /** Quote validity shown to the client (server defined, informational). */
@@ -46,9 +48,10 @@ export const XMR_QUOTE_VALID_MS = 180_000
 /**
  * Shortfall Rozo covers on an XMR order (founder 2026-12-09 "we cover it"):
  * the Coinbase invoice is still paid in full when the confirmed USDC received
- * is at most this many bps below the invoice amount. The 3% charged on top of
- * the invoice normally leaves about 2% over, so a small price drop during the
- * deposit window is absorbed instead of holding the order. A larger shortfall
+ * is at most this many bps below the invoice amount. The 4% charged on top of
+ * the invoice normally leaves up to about 3% over, so a small price drop during the
+ * deposit window is absorbed instead of holding the order. This limit is its own
+ * number and does not follow the surcharge. A larger shortfall
  * is still held for a human. Note the Rozo Intents underpay band (short at
  * most $1 against the order amount) applies first: an order outside it never
  * reaches this guard.
@@ -151,7 +154,7 @@ export function formatUsdcDown2(atomic: bigint): string {
   return cents < 0n ? `-${centsToUsd(-cents)}` : centsToUsd(cents)
 }
 
-/** gross_usd = cent-ceil(C x (1 + 3%)). The 3% is the whole surcharge, counted once. */
+/** gross_usd = cent-ceil(C x (1 + 4%)). The 4% is the whole surcharge, counted once. */
 export function grossCentsFor(creditsCents: bigint, feeBps: number = XMR_PROVIDER_FEE_BPS): bigint {
   const n = creditsCents * BigInt(10_000 + feeBps)
   return (n + 9_999n) / 10_000n

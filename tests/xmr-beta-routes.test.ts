@@ -569,26 +569,26 @@ describe('quote', () => {
     expect(small.body).toMatchObject({ ok: false, code: 'AMOUNT_TOO_SMALL', minUsd: '30.00' })
     const ok = await quote({ amountUsd: '30.00' })
     expect(ok.status).toBe(200)
-    expect(ok.body).toMatchObject({ ok: true, credits: '30.00', grossUsd: '30.90', providerFeeBps: 300, requiredUsdc: '30.30' })
+    expect(ok.body).toMatchObject({ ok: true, credits: '30.00', grossUsd: '31.20', providerFeeBps: 400, requiredUsdc: '30.30' })
   })
 
   it('gross $1,200.00 quotes; $1,200.01 is too large and the cap is never shown', async () => {
-    const at = await quote({ amountUsd: '1165.04' })
+    const at = await quote({ amountUsd: '1153.84' })
     expect(at.status).toBe(200)
     expect(at.body.grossUsd).toBe('1200.00')
-    const over = await quote({ amountUsd: '1165.05' })
+    const over = await quote({ amountUsd: '1153.85' })
     expect(over.status).toBe(422)
     expect(over.body.code).toBe('AMOUNT_TOO_LARGE')
     expect(JSON.stringify(over.body)).not.toMatch(/1,?200/)
   })
 
-  it('3% counted once and cent-ceil rounding; xmrAmount = gross / reference', async () => {
+  it('4% counted once and cent-ceil rounding; xmrAmount = gross / reference', async () => {
     const r = await quote({ amountUsd: '33.33' })
     expect(r.status).toBe(200)
-    expect(r.body.grossUsd).toBe('34.33')
+    expect(r.body.grossUsd).toBe('34.67')
     expect(r.body.requiredUsdc).toBe('33.67')
-    // 34.33 / 340 = 0.100970588... -> rounded UP to 8 decimals
-    expect(r.body.xmrAmount).toBe('0.10097059')
+    // 34.67 / 340 = 0.101970588... -> rounded UP to 8 decimals
+    expect(r.body.xmrAmount).toBe('0.10197059')
     expect(r.body.referencePrice).toBe('340.00')
     expect(r.body.feeLabel).toBe('estimated_provider_fee')
     expect(r.body.providersSupported).toEqual(['wagyu', 'changenow'])
@@ -597,7 +597,7 @@ describe('quote', () => {
 
   it('auto-routes to the highest eligible estimate (Wagyu Base here)', async () => {
     const r = await quote({ amountUsd: '50.00' })
-    expect(r.body).toMatchObject({ provider: 'wagyu', chainId: 8453, tokenSymbol: 'USDC', credits: '50.00', grossUsd: '51.50' })
+    expect(r.body).toMatchObject({ provider: 'wagyu', chainId: 8453, tokenSymbol: 'USDC', credits: '50.00', grossUsd: '52.00' })
   })
 
   it('one provider down: the other is used', async () => {
@@ -613,22 +613,22 @@ describe('quote', () => {
     w.changenowDown = true
     expect((await quote({ amountUsd: '50.00' })).body.code).toBe('NO_ROUTE')
     resetWorld()
-    w.wagyuLossBps = { 8453: 300, 42161: 300 }
-    w.changenowLossBps = { 8453: 400, 42161: 400 }
+    w.wagyuLossBps = { 8453: 400, 42161: 400 }
+    w.changenowLossBps = { 8453: 500, 42161: 500 }
     const r = await quote({ amountUsd: '50.00' })
     expect(r.status).toBe(503)
     expect(r.body).toMatchObject({ code: 'NO_ROUTE', message: 'XMR Beta is temporarily unavailable for this amount.' })
   })
 
   it('founder 2026-12-13: $30.00 with Wagyu netting $30.29 quotes (credits floor $30.10, not callerPays $30.30 + margin)', async () => {
-    // gross $30.90; 197 bps loss -> about $30.29 delivered.
-    w.wagyuLossBps = { 8453: 197, 42161: 197 }
+    // gross $31.20; 292 bps loss -> about $30.29 delivered.
+    w.wagyuLossBps = { 8453: 292, 42161: 292 }
     w.changenowLossBps = { 8453: 400, 42161: 400 }
     const r = await quote({ amountUsd: '30.00' })
     expect(r.status).toBe(200)
-    expect(r.body).toMatchObject({ provider: 'wagyu', chainId: 8453, credits: '30.00', grossUsd: '30.90', requiredUsdc: '30.30' })
+    expect(r.body).toMatchObject({ provider: 'wagyu', chainId: 8453, credits: '30.00', grossUsd: '31.20', requiredUsdc: '30.30' })
     // Below credits + $0.10 still refuses.
-    w.wagyuLossBps = { 8453: 263, 42161: 263 } // about $30.087
+    w.wagyuLossBps = { 8453: 356, 42161: 356 } // about $30.089
     expect((await quote({ amountUsd: '30.00' })).body.code).toBe('NO_ROUTE')
   })
 
@@ -669,7 +669,7 @@ describe('order', () => {
     expect(o.status).toBe(200)
     expect(o.body).toMatchObject({
       ok: true, reused: false, provider: 'wagyu', chainId: 8453, tokenSymbol: 'USDC', depositAddress: DEPOSIT,
-      extraId: null, credits: '50.00', grossUsd: '51.50', providerFeeBps: 300, rozoPaymentId: 'rozo-1',
+      extraId: null, credits: '50.00', grossUsd: '52.00', providerFeeBps: 400, rozoPaymentId: 'rozo-1',
     })
     expect(o.body.orderId).toMatch(/^xmr_[0-9a-f]{24}$/)
     expect(JSON.stringify(o.body)).not.toContain('0123456789abcdef0123') // provider session never leaves
@@ -695,6 +695,26 @@ describe('order', () => {
     const c = await order({ url: LINK, refundAddress: REFUND })
     expect(c.body.orderId).toBe(a.body.orderId)
     expect(w.wagyuCreates).toHaveLength(1)
+  })
+
+  it('an order priced before the surcharge changed (3%) keeps its own amount and rate', async () => {
+    const a = await quotedOrder()
+    await updateLinkRecord(env, PL, (rec) => {
+      const { providerFeeBps: _new, ...old } = rec.attempts[0]
+      return { next: { ...rec, attempts: [{ ...old, grossCents: '5150' }] }, result: null }
+    })
+    const b = await order({ url: LINK, refundAddress: REFUND })
+    expect(b.status).toBe(200)
+    expect(b.body).toMatchObject({ reused: true, orderId: a.body.orderId, depositAddress: DEPOSIT, xmrAmount: a.body.xmrAmount, grossUsd: '51.50', providerFeeBps: 300 })
+    expect(w.wagyuCreates).toHaveLength(1)
+  })
+
+  it('a quote given before the surcharge changed (3%) is shown again with the new amount, and nothing is created', async () => {
+    const q = await quote({ amountUsd: '50.00' })
+    const o = await order({ url: LINK, refundAddress: REFUND, quoteId: q.body.quoteId, acceptedXmrAmount: '0.15147059', acceptedProvider: 'wagyu' }) // 51.50 / 340
+    expect(o.status).toBe(409)
+    expect(o.body).toMatchObject({ code: 'QUOTE_CHANGED', quote: { grossUsd: '52.00', providerFeeBps: 400 } })
+    expect(w.wagyuCreates).toHaveLength(0)
   })
 
   it('concurrent clicks: exactly one provider create', async () => {
@@ -762,11 +782,11 @@ describe('order', () => {
 
   it('order-time re-quote accepts a quote that passed only under the credits floor (no QUOTE_CHANGED)', async () => {
     w.linkAmount = '30.00'
-    w.wagyuLossBps = { 8453: 197, 42161: 197 }
+    w.wagyuLossBps = { 8453: 292, 42161: 292 }
     w.changenowLossBps = { 8453: 400, 42161: 400 }
     const o = await quotedOrder()
     expect(o.status).toBe(200)
-    expect(o.body).toMatchObject({ ok: true, provider: 'wagyu', chainId: 8453, credits: '30.00', grossUsd: '30.90' })
+    expect(o.body).toMatchObject({ ok: true, provider: 'wagyu', chainId: 8453, credits: '30.00', grossUsd: '31.20' })
     expect(w.wagyuCreates).toHaveLength(1)
   })
 
@@ -1344,14 +1364,14 @@ describe('daily XMR cap (founder 2026-12-09: 3,000 USD per UTC day during the Be
   it('/quote: no room for this gross = 503 DAILY_LIMIT_REACHED, no provider or price call, no figures', async () => {
     await preReserve('2950.00')
     const before = w.providerCalls
-    const r = await quote({ amountUsd: '50.00' }) // gross 51.50
+    const r = await quote({ amountUsd: '50.00' }) // gross 52.00
     expect(r.status).toBe(503)
     expect(r.body.code).toBe('DAILY_LIMIT_REACHED')
     expect(r.body.message).toBe("XMR Beta has reached today's limit, please try again tomorrow (UTC)")
     expect(JSON.stringify(r.body)).not.toMatch(NO_FIGURES)
     expect(w.providerCalls).toBe(before)
     // A smaller order that still fits is quoted.
-    expect((await quote({ amountUsd: '30.00' })).status).toBe(200) // gross 30.90 <= 50.00
+    expect((await quote({ amountUsd: '30.00' })).status).toBe(200) // gross 31.20 <= 50.00
   })
 
   it('/order: the authoritative reservation refuses when the room went meanwhile; nothing is created', async () => {
@@ -1367,7 +1387,7 @@ describe('daily XMR cap (founder 2026-12-09: 3,000 USD per UTC day during the Be
   })
 
   it('two concurrent orders racing for the last room: exactly one wins', async () => {
-    await preReserve('2940.00') // room 60.00, each order needs 51.50
+    await preReserve('2940.00') // room 60.00, each order needs 52.00
     const q1 = await quote({ url: linkN(1) })
     const q2 = await quote({ url: linkN(2) })
     const body = (url: string, qq: any) => ({ url, refundAddress: REFUND, quoteId: qq.body.quoteId, acceptedXmrAmount: qq.body.xmrAmount, acceptedProvider: qq.body.provider })
@@ -1418,7 +1438,7 @@ describe('daily XMR cap (founder 2026-12-09: 3,000 USD per UTC day during the Be
 
   it('config can lower the cap (XMR_BETA_DAILY_CAP_USD) but never raise it', async () => {
     env = makeEnv({ XMR_BETA_DAILY_CAP_USD: '100' })
-    expect((await quoteOrderAt(linkN(1))).status).toBe(200) // 51.50
+    expect((await quoteOrderAt(linkN(1))).status).toBe(200) // 52.00
     expect((await quoteOrderAt(linkN(2))).body.code).toBe('DAILY_LIMIT_REACHED') // 103.00 > 100
     resetWorld()
     env = makeEnv({ XMR_BETA_DAILY_CAP_USD: '5000' })
@@ -1474,7 +1494,7 @@ describe('daily XMR cap (founder 2026-12-09: 3,000 USD per UTC day during the Be
     expect(ok.status, JSON.stringify(ok.body)).toBe(200)
     const migrated = JSON.parse((await readRawBudgets()) as string)
     expect(Object.keys(migrated).sort()).toEqual(['d', 'w'])
-    expect(migrated.d.res[ok.body.orderId]).toBe('5150')
+    expect(migrated.d.res[ok.body.orderId]).toBe('5200')
   })
 
   it('a structurally invalid record is a hard failure: 503, ops alert, never silently reset', async () => {
@@ -1510,7 +1530,7 @@ describe('link-first quote (founder change request 2026-12-09)', () => {
     w.linkAmount = '75.00'
     const r = await quote({ paymentLink: LINK, amountUsd: '10.00' })
     expect(r.status).toBe(200)
-    expect(r.body).toMatchObject({ ok: true, creditsUsd: '75.00', credits: '75.00', grossUsd: '77.25', requiredUsdc: '75.75', provider: 'wagyu', tokenSymbol: 'USDC' })
+    expect(r.body).toMatchObject({ ok: true, creditsUsd: '75.00', credits: '75.00', grossUsd: '78.00', requiredUsdc: '75.75', provider: 'wagyu', tokenSymbol: 'USDC' })
     expect(r.body.estimatedUsdc).toMatch(/^\d+\.\d{2}$/) // still in the API
     expect(r.body.xmrAmount).toMatch(/^\d+\.\d{8}$/)
     // amountUsd alone still works for the deployed page; no creditsUsd there.
@@ -1535,7 +1555,7 @@ describe('link-first quote (founder change request 2026-12-09)', () => {
     expect((await quote({ paymentLink: LINK })).body.code).toBe('LINK_NOT_SUPPORTED')
     w.linkAmount = '29.99'
     expect((await quote({ paymentLink: LINK })).body).toMatchObject({ code: 'AMOUNT_TOO_SMALL', minUsd: '30.00' })
-    w.linkAmount = '1165.05'
+    w.linkAmount = '1153.85'
     expect((await quote({ paymentLink: LINK })).body.code).toBe('AMOUNT_TOO_LARGE')
     expect((await quote({ paymentLink: 'https://crypto.stripe.com/pay/abc' })).body.code).toBe('LINK_NOT_SUPPORTED')
   })
@@ -1623,7 +1643,7 @@ describe('merchant allowlist: OpenRouter and Venice.ai (founder 2026-12-10)', ()
     w.linkAmount = '50.00'
     const q = await quote({ paymentLink: V3_LINK })
     expect(q.status).toBe(200)
-    expect(q.body).toMatchObject({ ok: true, merchantName: 'Venice.ai', invoiceAmountUsd: '50.00', grossUsd: '51.50', requiredUsdc: '50.50', providerFeeBps: 300 })
+    expect(q.body).toMatchObject({ ok: true, merchantName: 'Venice.ai', invoiceAmountUsd: '50.00', grossUsd: '52.00', requiredUsdc: '50.50', providerFeeBps: 400 })
     const o = await order({ paymentLink: V3_LINK, refundAddress: REFUND, quoteId: q.body.quoteId, acceptedXmrAmount: q.body.xmrAmount, acceptedProvider: q.body.provider })
     expect(o.status).toBe(200)
     expect(o.body).toMatchObject({ merchantName: 'Venice.ai', invoiceAmountUsd: '50.00', depositAddress: DEPOSIT })
@@ -1689,7 +1709,7 @@ describe('merchant allowlist: OpenRouter and Venice.ai (founder 2026-12-10)', ()
     expect(small.body).toMatchObject({ code: 'AMOUNT_TOO_SMALL', minUsd: '30.00', message: 'The minimum XMR Beta payment is $30.00.' })
     w.linkAmount = '30.00'
     expect((await quote({ paymentLink: V3_LINK })).status).toBe(200)
-    w.linkAmount = '1165.05'
+    w.linkAmount = '1153.85'
     expect((await quote({ paymentLink: V3_LINK })).body.code).toBe('AMOUNT_TOO_LARGE')
     w.merchant = 'OpenRouter, Inc'
     w.linkAmount = '29.99'
