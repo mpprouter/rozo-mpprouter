@@ -2095,6 +2095,35 @@ describe('transparent ZEC for gift cards (GIFT_ZEC_ENABLED, custody rail)', () =
     }
   })
 
+  it('a small shortfall delivers the card only up to GIFT_SHORTFALL_BPS, and not at all by default', async () => {
+    const run = async (bps: string | undefined, received: string) => {
+      const f = await open({ ...ON, GIFT_SHORTFALL_BPS: bps })
+      f.intents.sourceAmount = '21.210001'
+      const q = await ask(f, { chainId: '56', tokenSymbol: 'USDT' })
+      const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+      const row = f.rowOf(o.json.order_id)
+      payin(row, { received }); payoutCompleted(row)
+      await f.webhook(row)
+      const j = (await f.api('GET', '/v1/orders/' + o.json.order_id)).json
+      return [j.payment_status, j.case_reason ?? null, f.calls.pay ?? 0]
+    }
+    const review = ['review_required', 'UNDERPAID', 0], paid = ['received', null, 1]
+    for (const off of [undefined, '', '0', '201', '2%', '-1', '1.5', '0200']) expect(await run(off, '21.21'), String(off)).toEqual(review)
+    expect(await run('200', '21.1')).toEqual(paid)
+    // 98% of 21.210001 is 20.78580098.
+    expect(await run('200', '20.78580098')).toEqual(paid)
+    expect(await run('200', '20.78580097')).toEqual(review)
+    expect(await run('52', '20.79')).toEqual(review)
+    // ZEC without its own floor upstream still needs the full amount.
+    const z = await open({ ...ON, GIFT_SHORTFALL_BPS: '200' })
+    z.intents.zecRow = { amount: '0.05', minAcceptedAmount: undefined }
+    const q = await ask(z, { chainId: '9133', tokenSymbol: 'ZEC' })
+    const o = await z.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+    const row = z.rowOf(o.json.order_id)
+    payin(row, { received: '0.0499' })
+    expect((await z.api('GET', '/v1/orders/' + o.json.order_id)).json.case_reason).toBe('UNDERPAID')
+  })
+
   it('a Lightning order shows its invoice in BTC, and only an invoice for exactly that amount', async () => {
     const LN = { chainId: 'lightning', tokenSymbol: 'BTC' }
     const buyLn = async (lnRow?: Record<string, unknown>) => {

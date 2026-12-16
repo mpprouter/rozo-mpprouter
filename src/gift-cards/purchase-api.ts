@@ -39,7 +39,7 @@ import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
   pilotConfig, type PilotInvoice, type PilotSupplier,
 } from './pilot'
-import { catalogProducts, catalogPublic, funderPrecheck, giftLightningOffered, giftZecMarked, giftXlmOpen, giftXlmRequested, giftZecOffered, giftZecOpen, purchaseProductIds } from './purchase-config'
+import { catalogProducts, catalogPublic, funderPrecheck, giftLightningOffered, giftShortfallBps, giftZecMarked, giftXlmOpen, giftXlmRequested, giftZecOffered, giftZecOpen, purchaseProductIds } from './purchase-config'
 import {
   DELEGATION_RATE_LIMIT, DELEGATION_RATE_WINDOW_MS, createDelegation, delegationView, listDelegations,
   parseDelegationBody, resolveDelegation, revokeDelegation, type DelegationRecord, type DelegationScope,
@@ -1250,7 +1250,11 @@ export class PurchaseLedger {
       return
     }
     const paid_amount = decimalString(got)
-    const least = o.min_amount === undefined ? want : exactDecimal(o.min_amount)
+    // Upstream accepts a small shortfall and still pays the bill's wallet in
+    // full, so the same shortfall may deliver the card (rounded up, so never
+    // more than GIFT_SHORTFALL_BPS below the asked amount).
+    const least = o.min_amount !== undefined ? exactDecimal(o.min_amount)
+      : want === null || isZec(o.source) ? want : (want * (10_000n - giftShortfallBps(this.env)) + 9_999n) / 10_000n
     if (want === null || least === null || got < least) {
       await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'UNDERPAID', funding_verified: false, paid_amount })
       return

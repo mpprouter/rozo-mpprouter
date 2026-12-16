@@ -63,6 +63,7 @@ export interface GiftEnv {
   /** Transparent ZEC as a gift card source (purchase-config.ts giftZecOpen). "true" = everyone, "beta" = marked requests only. */
   GIFT_ZEC_ENABLED?: string
   GIFT_LIGHTNING_ENABLED?: string
+  GIFT_SHORTFALL_BPS?: string
 }
 export type GiftAuthMode='simulation'|'readonly-catalog'|'pilot'
 const enc = new TextEncoder()
