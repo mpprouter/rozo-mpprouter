@@ -187,7 +187,7 @@ async function fixture(over: Record<string, unknown> = {}) {
         if (body.intent || !stellar) expect(body.source.stellarPayinMode).toBeUndefined()
         const amount = intents.sourceAmount ?? (Number(body.destination.amount) + 0.05).toFixed(stellar ? 7 : 6).replace(/0+$/, '').replace(/\.$/, '')
         const row: any = { id: crypto.randomUUID(), appId: body.appId, orderId: body.orderId, status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3600000).toISOString(), metadata: body.metadata,
-          source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: intents.sourceTokenAddress ?? (stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC), receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar && (!dedicated || intents.dedicated === 'memo') ? 'memo-7731' : null,
+          source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: intents.sourceTokenAddress ?? (stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC), receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar && (!dedicated || intents.dedicated === 'memo') ? (body.intent ? 'memo-7731' : '12345678') : null,
             ...(dedicated && { stellarPayin: { mode: 'dedicated_address', status: intents.dedicated === 'pending' ? 'pending' : 'ready' } }), amount, amountReceived: null, confirmedAt: null, txHash: null },
           destination: { chainId: body.destination.chainId, tokenSymbol: body.destination.tokenSymbol, tokenAddress: body.destination.tokenAddress, receiverAddress: intents.createMode === 'wrongDestination' ? '0x' + '77'.repeat(20) : body.destination.receiverAddress, amount: body.destination.amount, txHash: null, confirmedAt: null } }
         if (body.source.chainId === '9133') {
@@ -589,6 +589,14 @@ describe('order confirmation rules', () => {
     for (const r of [ra, rs]) expect(r.destination).toMatchObject({ chainId: '8453', tokenSymbol: 'USDC', tokenAddress: BASE_USDC, receiverAddress: T3B })
     expect(s.o.next_action.payment).toMatchObject({ chainId: '1500', tokenSymbol: 'USDC', receiverAddress: DEPOSIT_STELLAR })
     expect(s.o.next_action.payment).not.toHaveProperty('memo')
+  })
+
+  it('keeps the memo for connected Stellar wallet orders', async () => {
+    const f = await fixture()
+    await f.bind()
+    const source = { chainId: '1500', tokenSymbol: 'USDC', stellarWallet: true }
+    const { o } = await buy(f, BRANDS[0], { source })
+    expect(o.next_action.payment).toMatchObject({ stellarWallet: true, memo: '12345678', receiverAddress: DEPOSIT_STELLAR })
   })
 
   it('waits for a dedicated address on the same order before exposing a QR target', async () => {
