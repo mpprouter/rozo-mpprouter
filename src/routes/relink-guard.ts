@@ -104,6 +104,8 @@ export function rowFundingEvidence(row: any): string | null {
     ['refundTxHash', nonEmpty(row?.refundTxHash)],
     ['bounceCode', nonEmpty(row?.bounceCode)],
     ['amountMismatch', nonEmpty(row?.amountMismatch)],
+    // A late or held pay-in (intents paymentHold: late_payin, manual_review, mixed_tokens): money is here (2026-12-16).
+    ['paymentHold', nonEmpty(row?.paymentHold)],
     ['customerNotice', nonEmpty(row?.customerNotice)],
     ['merchantNotifiedAt', nonEmpty(row?.merchantNotifiedAt)],
     ['merchantDeliveredAt', nonEmpty(row?.merchantDeliveredAt)],
