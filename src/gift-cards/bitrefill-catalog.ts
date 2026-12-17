@@ -116,7 +116,7 @@ function nameAdmitted(name:unknown,approved:ApprovedProduct):boolean{
 }
 /**
  * Diagnostics for a refused detail: a fixed reason code only (which check
- * failed, or the HTTP status class). Never the body, key or headers.
+ * failed, or the HTTP status code). Never the body, key or headers.
  */
 export interface DetailDiag {reason?:string}
 const refuse=(diag:DetailDiag|undefined,reason:string):never=>{
@@ -219,7 +219,7 @@ export async function readBitrefillProductJson(apiKey:string,productId:string,fe
     }catch{return refuse(diag,'transport')}
     if(!response.ok){
       await response.body?.cancel().catch(()=>{})
-      refuse(diag,'http_'+Math.floor(response.status/100)+'xx')
+      refuse(diag,Number.isInteger(response.status)&&response.status>=100&&response.status<=599?'http_'+response.status:'http_other')
     }
     let text:string
     try{text=await response.text()}catch{return refuse(diag,'body_read')}
