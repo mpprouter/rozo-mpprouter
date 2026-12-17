@@ -47,6 +47,7 @@ import {
   checkStripeDailyHeadroom,
   loadStripeRecordForStatus,
   STRIPE_DAILY_LIMIT_MESSAGE,
+  STRIPE_ORDER_LIMIT,
   STRIPE_DAILY_LIMIT_REACHED,
 } from './stripe-fulfillment'
 
@@ -1189,7 +1190,9 @@ const STRIPE_QUOTE_ERROR_STATUS: Record<string, number> = {
  * invoice right now" copy instead of "link already used" or "order already
  * exists". Never carries the cap or today's spend (logged server side).
  */
-export function stripeDailyLimitResponse(): Response {
+export function stripeDailyLimitResponse(orderLimit = false): Response {
+  if (orderLimit) return json(422, { ok: false, provider: 'stripe_crypto', ...STRIPE_ORDER_LIMIT,
+    error: STRIPE_ORDER_LIMIT.message, link_id_detected: null })
   return json(422, {
     ok: false,
     provider: 'stripe_crypto',
@@ -1284,7 +1287,7 @@ async function quoteStripeInvoice(request: Request, env: Env, url: string): Prom
   }
   if (!knownOrder) {
     const headroom = await checkStripeDailyHeadroom(env, new Date(), originalAtomic)
-    if (!headroom.ok) return stripeDailyLimitResponse()
+    if (!headroom.ok) return stripeDailyLimitResponse(headroom.orderLimit)
   }
 
   // Same channel key as invoice-details so both quote surfaces price alike.

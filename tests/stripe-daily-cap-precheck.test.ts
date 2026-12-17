@@ -58,7 +58,9 @@ let createdIntent: any = null
 /** When set, the Stripe orderId lookup finds this order instead of 404. */
 let existingOrder: any = null
 
+let cents = 1000
 function installFetchMock() {
+  cents = 1000
   intentsCalls = []
   createdIntent = null
   existingOrder = null
@@ -73,7 +75,7 @@ function installFetchMock() {
         state: 'checkout',
         business_name: 'Test Merchant',
         merchant: 'acct_test',
-        payment_details: { amount: 1000, currency: 'usd' },
+        payment_details: { amount: cents, currency: 'usd' },
         supported_currencies: [{
           id: 'usdc.base', chain_id: 8453, currency_network: 'base', mainnet: true, asset_code: 'usdc',
           currency_minor_units: 6, contract_address: BASE_USDC.toLowerCase(), payment_options: ['wallet_connect'],
@@ -166,11 +168,11 @@ describe('Stripe daily cap pre-check: quote-invoice', () => {
     expectRefusal(await quote(env, { url: STRIPE_URL }))
   })
 
-  it('uses the $120 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
+  it('uses the $1,200 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
     const env = makeEnv()
-    await setSpentToday(env, 110_000_000n)
+    await setSpentToday(env, 1_190_000_000n)
     expect((await quote(env, { url: STRIPE_URL })).status).toBe(200)
-    await setSpentToday(env, 110_000_001n)
+    await setSpentToday(env, 1_190_000_001n)
     expectRefusal(await quote(env, { url: STRIPE_URL }))
   })
 
@@ -247,9 +249,9 @@ describe('Stripe daily cap pre-check: create-invoice', () => {
     expect(orderCreated()).toBe(false)
   })
 
-  it('uses the $120 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
+  it('uses the $1,200 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
     const env = makeEnv()
-    await setSpentToday(env, 110_000_001n)
+    await setSpentToday(env, 1_190_000_001n)
     expectRefusal(await create(env, STRIPE_CREATE))
     expect(orderCreated()).toBe(false)
   })
@@ -288,4 +290,18 @@ describe('checkStripeDailyHeadroom', () => {
     expect(r.capAtomic).toBe(120_000_000n)
     expect(r.remainingAtomic).toBe(0n)
   })
+})
+
+it('accepts $500 with $700 already spent, rejects one cent more before creating an order', async () => {
+  const env = makeEnv()
+  await setSpentToday(env, 700_000_000n)
+  cents = 50000
+  expect((await quote(env, { url: STRIPE_URL })).status).toBe(200)
+  cents++
+  for (const r of [await quote(env, { url: STRIPE_URL }), await create(env, STRIPE_CREATE)]) {
+    expect(r.status).toBe(422)
+    expect(r.json.code).toBe('STRIPE_ORDER_LIMIT_REACHED')
+    expect(r.json.paymentLink).toBeUndefined()
+  }
+  expect(orderCreated()).toBe(false)
 })
