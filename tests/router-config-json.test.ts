@@ -46,6 +46,7 @@ const MOVED: Record<string, string> = {
   // Added 2026-12-15: custom face amounts on supplier ranges (founder).
   GIFT_CUSTOM_AMOUNT_ENABLED: 'true',
   GIFT_XLM_ENABLED: 'true',
+  GIFT_SUPPLIER_US_PRODUCTS: 'openai-usa',
   GIFT_ZEC_ENABLED: 'true',
   GIFT_LIGHTNING_ENABLED: 'true',
   GIFT_SHORTFALL_BPS: '200',

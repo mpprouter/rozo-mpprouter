@@ -9,6 +9,7 @@
  * Rozo-controlled funder wallet is used (BITREFILL_FUNDER_SEND_ENABLED and
  * bitrefill-settle.ts are never involved).
  */
+import { supplierKey } from './supplier-account'
 import { publicGiftOrders } from './public-orders'
 import type { Env } from '../index'
 import type { GiftEnv } from './auth'
@@ -291,11 +292,11 @@ const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
 
 export function createPilotSupplier(env: GiftEnv, bitrefillFetch: BitrefillFetch = (i, init) => fetch(i, init)): PilotSupplier {
   const e = env as unknown as Env & GiftEnv
-  const key = () => e.BITREFILL_API_KEY ?? ''
+  const key = (selection?: BitrefillProductSelection) => supplierKey(e, selection?.account)
   return {
     selectProduct: (productId, faceValue, faceCurrency) => lookupBitrefillProduct(key(), productId, faceValue, faceCurrency, bitrefillFetch),
     async createInvoice(selection) {
-      const x = await createUnpaidBitrefillInvoice(key(), selection, bitrefillFetch)
+      const x = await createUnpaidBitrefillInvoice(key(selection), selection, bitrefillFetch)
       return { invoice_id: x.invoiceId, line_id: x.orderId, chain_id: '8453', token_address: BASE_USDC, address: x.address, amount: x.amount, expires_at: x.expiresAt, external: true }
     },
     async lookupPayment(invoice, method) {
@@ -337,6 +338,6 @@ export function createPilotSupplier(env: GiftEnv, bitrefillFetch: BitrefillFetch
       if (read.state === 'missing') return { kind: 'missing' }
       return observeIntentsRow(read.row, invoice, payment, Date.now())
     },
-    readDelivery: (invoice, selection) => readBitrefillDelivery(key(), invoice.invoice_id, invoice.line_id, selection, bitrefillFetch),
+    readDelivery: (invoice, selection) => readBitrefillDelivery(key(selection), invoice.invoice_id, invoice.line_id, selection, bitrefillFetch),
   }
 }

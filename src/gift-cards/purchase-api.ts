@@ -34,7 +34,7 @@ import { admitNewGiftOrder, publicGiftOrders, publicOrderLimitReached } from './
 import { SOLANA_STABLE_MINTS } from '../routes/native-sources'
 import { hash, type GiftEnv } from './auth'
 import { type ApprovedProduct, type DetailDiag, parseProductPackages, readBitrefillProductJson, type ProductDetail } from './bitrefill-catalog'
-import { EGRESS_PROBE_INTERVAL_MS, compareEgress } from './egress-probe'
+import { supplierAccountFor, supplierKey } from './supplier-account'
 import { BitrefillInvoiceDataError, type BitrefillProductSelection } from './bitrefill-procure'
 import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
@@ -460,7 +460,7 @@ export class PurchaseLedger {
     let detail: ProductDetail | null = null
     const diag: DetailDiag = {}
     try {
-      const json = await readBitrefillProductJson(this.env.BITREFILL_API_KEY ?? '', p.product_id, fetch, diag)
+      const json = await readBitrefillProductJson(supplierKey(this.env, supplierAccountFor(this.env, p.product_id)), p.product_id, fetch, diag)
       detail = parseProductPackages(json, p, true, diag)
       if (p.brand === 'OPEN' && !this.openBrowseAdmitted(json, p)) { detail = null; diag.reason ??= 'open_browse' }
     } catch { detail = null; diag.reason ??= 'other' }
@@ -478,20 +478,18 @@ export class PurchaseLedger {
    */
   private async watchPinned(p: ApprovedProduct, reason: string | null) {
     const key = 'pcat-watch:' + p.product_id, t = now()
-    const { text, probe } = await this.store.transaction(async tx => {
-      const was = await tx.get<{ n: number; since: number; told: boolean; probed?: number }>(key)
+    const text = await this.store.transaction(async tx => {
+      const was = await tx.get<{ n: number; since: number; told: boolean }>(key)
       if (!reason) {
         if (was) await tx.delete(key)
-        return { text: was?.told ? `Gift card ${p.product_id} can be read from the supplier again. It was refused since ${iso(was.since)}.` : '', probe: false }
+        return was?.told ? `Gift card ${p.product_id} can be read from the supplier again. It was refused since ${iso(was.since)}.` : ''
       }
       const n = (was?.n ?? 0) + 1, since = was?.since ?? t, tell = !was?.told && n >= 2
-      const probe = reason === 'http_403' && (was?.probed ?? 0) + EGRESS_PROBE_INTERVAL_MS <= t
-      await tx.put(key, { n, since, told: !!was?.told || tell, probed: probe ? t : was?.probed ?? 0 })
-      return { text: tell ? `⚠️ Gift card ${p.product_id} cannot be sold: the supplier refuses to describe it (${reason}), ${n} reads in a row since ${iso(since)}.\nBuyers cannot get a price. No paid order is affected by this message.` : '', probe }
+      await tx.put(key, { n, since, told: !!was?.told || tell })
+      return tell ? `⚠️ Gift card ${p.product_id} cannot be sold: the supplier refuses to describe it (${reason}), ${n} reads in a row since ${iso(since)}.\nBuyers cannot get a price. No paid order is affected by this message.` : ''
     })
-    // Not awaited: the buyer's request must not wait for either. Neither throws.
+    // Not awaited: the buyer's request must not wait for it. It never throws.
     if (text) void this.tell(text)
-    if (probe) void compareEgress(this.env.GIFT_CARDS as never, p.product_id).then(r => console.log('[gift-egress] ' + JSON.stringify({ product_id: p.product_id, ...(r ?? { probe: 'failed' }) })))
   }
   /** One unit of a per UTC day supplier budget. */
   private spend(prefix: string, limit: number): Promise<boolean> {
@@ -911,8 +909,9 @@ export class PurchaseLedger {
         if (open >= PURCHASE_MAX_OPEN_INVOICES_PER_BUYER || (!publicGiftOrders(this.env) && await this.host.slotFull(s))) return 'limit' as const
         // Custom amount: no package id, so the supplier invoice is created for
         // exactly this value and its line is verified against it.
+        const account = supplierAccountFor(this.env, p.product_id)
         const a: Attempt = { id: crypto.randomUUID(), owner, wallet, product_id: p.product_id, package_id: pkg.custom ? '' : pkg.package_id, face: pkg.face_amount, face_currency: p.face_currency,
-          selection: pkg.custom ? { productId: p.product_id, faceValue: pkg.face_amount, faceCurrency: p.face_currency } : { productId: p.product_id, faceValue: pkg.face_amount, faceCurrency: p.face_currency, packageId: pkg.package_id },
+          selection: { productId: p.product_id, faceValue: pkg.face_amount, faceCurrency: p.face_currency, ...!pkg.custom && { packageId: pkg.package_id }, ...account && { account } },
           state: 'attempting', created: t, ...pkg.custom && { custom: true as const } }
         await tx.put({ ['pinv:' + a.id]: a, ['pinv-active:' + key]: a.id, ['pinv-owner:' + owner]: [...mine, a.id].slice(-20), [hour]: { w, n: hn + 1 }, [day]: dn + 1,
           ...!publicGiftOrders(this.env) && { 'pilot-slots': [...(await tx.get<string[]>('pilot-slots') ?? []), 'pq:' + a.id] }, 'pinv-open': [...(await tx.get<string[]>('pinv-open') ?? []), a.id] })
