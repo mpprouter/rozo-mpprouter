@@ -76,6 +76,10 @@ export const USER_CAUSED_CODES: ReadonlySet<string> = new Set([
   'QUOTE_DRIFT', 'REUSED_SOURCE_MISMATCH', 'ZEC_RECEIVE_MODE_MISMATCH', 'DUPLICATE_INVOICE',
   'INVOICE_CLAIMED', 'INVOICE_EXPIRING', 'BITREFILL_INVOICE_NOT_ALLOWED', 'CELO_NOT_VERIFIED',
   'ALPHA_ORDER_CONFLICT', 'ALPHA_ORDER_CLOSED', 'ALPHA_ORDER_EXPIRED',
+  // Payment link of a kind the route does not take (TRON / TON given a Stripe link).
+  'UNSUPPORTED_INVOICE',
+  // Link already being paid with XMR, or a Bitrefill invoice owned by a gift order.
+  'XMR_SWAP_ACTIVE', 'INVOICE_MANAGED',
   // Amount limits.
   'EXCEEDS_LIMIT', 'AMOUNT_BELOW_MIN', 'AMOUNT_OUT_OF_RANGE', 'BTC_AMOUNT_TOO_LOW', 'BTC_AMOUNT_TOO_HIGH', 'ALPHA_AMOUNT_TOO_HIGH',
   // Deliberately off, paused or full.

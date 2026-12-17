@@ -11,6 +11,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleCreateInvoice } from '../src/routes/create-invoice'
+import { handleTronTonAlphaOption } from '../src/routes/tron-ton-alpha'
 import {
   amountBand,
   classifyCreateFailure,
@@ -66,6 +67,8 @@ describe('classifyCreateFailure', () => {
     ['alpha upstream failed', 502, { ok: false, code: 'ALPHA_UPSTREAM_FAILED' }, true, { detail: 'business_order_funder_tier' }],
     ['alpha budget never configured', 503, { ok: false, code: 'ALPHA_CAPACITY' }, true, { detail: 'option_503_increment_budget_unset' }],
     ['alpha price unavailable', 503, { ok: false, code: 'ALPHA_PRICE_UNAVAILABLE' }, true],
+    ['XMR lock unreadable', 503, { ok: false, code: 'XMR_LOCK_UNVERIFIED' }, true],
+    ['unknown 400 code', 400, { ok: false, code: 'SOMETHING_UNSUPPORTED' }, true],
     // User side or deliberate state: no alert.
     ['expired link', 409, { code: 'LINK_USED_OR_EXPIRED' }, false],
     ['already paid', 409, { code: 'PAYMENT_ALREADY_PAID' }, false],
@@ -88,6 +91,9 @@ describe('classifyCreateFailure', () => {
     ['ZEC switched off', 403, { code: 'ZEC_NOT_ENABLED' }, false],
     ['alpha daily budget full', 503, { ok: false, code: 'ALPHA_CAPACITY' }, false, { detail: 'option_503_daily_budget_exhausted' }],
     ['alpha amount too high', 422, { ok: false, code: 'ALPHA_AMOUNT_TOO_HIGH' }, false],
+    ['TRON / TON given a Stripe link', 400, { ok: false, code: 'UNSUPPORTED_INVOICE' }, false],
+    ['link is being paid with XMR', 409, { ok: false, code: 'XMR_SWAP_ACTIVE', error: { code: 'XMR_SWAP_ACTIVE' } }, false],
+    ['Bitrefill invoice of a gift order', 409, { ok: false, error: 'INVOICE_MANAGED' }, false],
     ['wrong method, no code', 405, { error: 'Method not allowed' }, false],
     ['ineligible Stripe invoice, no code', 422, { ok: false, provider: 'stripe_crypto', error: 'not payable' }, false],
     ['success', 200, { ok: true }, false],
@@ -365,6 +371,32 @@ describe('create-invoice end to end', () => {
     expect(await res.json()).toEqual({ code: 'SERVER_MISCONFIGURED', message: 'm' })
     await ctx.drain()
     expect(larkMessages.length).toBe(1)
+    expect(larkMessages[0].text).toContain('tron-ton-alpha tron/USDT')
+  })
+})
+
+describe('tron-ton-alpha option end to end', () => {
+  // Same wiring as src/index.ts.
+  async function option(env: Env, body: Record<string, unknown>) {
+    const ctx = makeCtx()
+    const note = {}
+    const res = await handleTronTonAlphaOption(new Request('https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/tron-ton-alpha/option', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.9' },
+      body: JSON.stringify({ network: 'tron', token: 'USDT', ...body }),
+    }), env, note)
+    scheduleCreateFailureAlert(env, ctx, 'tron-ton-alpha', res, note)
+    await ctx.drain()
+    return res.status
+  }
+
+  it('2026-12-16: a Stripe link sends no alert; a real upstream failure right after still sends one', async () => {
+    const env = makeEnv()
+    expect(await option(env, { url: 'https://crypto.stripe.com/pay/CDMTestBlob_ABC123xyz' })).toBe(400)
+    expect(larkMessages).toHaveLength(0)
+    // The quote mock answers; the option upstream answers '{}' (no alpha flag).
+    expect(await option(env, { payment_id: 'pl_testAlertAlpha01' })).toBe(502)
+    expect(larkMessages).toHaveLength(1)
     expect(larkMessages[0].text).toContain('tron-ton-alpha tron/USDT')
   })
 })

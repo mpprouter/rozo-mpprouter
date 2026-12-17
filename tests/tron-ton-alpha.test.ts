@@ -530,6 +530,54 @@ describe('tron-ton-alpha option: refusals', () => {
     expect(up.calls).toHaveLength(0)
   })
 
+  // The create-failure alert must follow what the route really answered, so
+  // these classify the handler's own response (2026-12-16: a Stripe link paged
+  // Rozo Ops as tron/USDT OTHER_CODE).
+  async function alertFor(body: Record<string, unknown>) {
+    const note: any = {}
+    const r = await handleTronTonAlphaOption(optionReq(body), makeEnv(), note)
+    const json: any = await r.json()
+    return { status: r.status, code: json.code, alert: classifyCreateFailure(r.status, json, note).alert }
+  }
+
+  it.each([
+    ['tron', 'USDT'], ['tron', 'TRX'], ['ton', 'USDT'], ['ton', 'TON'],
+  ])('a Stripe link on %s/%s is still a 400 and pages nobody', async (network, token) => {
+    for (const url of ['https://crypto.stripe.com/pay/CDMTestBlob_ABC123xyz', 'http://crypto.stripe.com/pay/CDMTestBlob_ABC123xyz']) {
+      expect(await alertFor({ url, network, token })).toEqual({ status: 400, code: 'UNSUPPORTED_INVOICE', alert: false })
+    }
+    expect(up.calls).toHaveLength(0)
+    expect(intents.creates).toHaveLength(0)
+  })
+
+  it.each([
+    ['v1 payment link', `https://payments.coinbase.com/payment-links/${PL}`, PL],
+    ['v3 payment session', `https://payments.coinbase.com/payment-sessions/${SESSION}`, SESSION],
+  ])('a Coinbase %s still gets an option; its upstream failures still page', async (_name, url, id) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    quoteLinkId = id
+    const body = { url, network: 'tron', token: 'USDT' }
+    expect(await alertFor(body)).toMatchObject({ status: 200, alert: false })
+    for (const [error, status] of [['something_new', 500], ['something_new', 400], ['price_unavailable', 503]] as const) {
+      up.reply = () => new Response(JSON.stringify({ error }), { status })
+      expect((await alertFor(body)).alert).toBe(true)
+    }
+    up.reply = () => { throw new TypeError('Network connection lost.') }
+    expect(await alertFor(body)).toEqual({ status: 502, code: 'ALPHA_UPSTREAM_FAILED', alert: true })
+    up.reply = undefined
+    quoteStatus = 500
+    expect(await alertFor(body)).toEqual({ status: 502, code: 'QUOTE_FETCH_FAILED', alert: true })
+  })
+
+  it('invalid input is a 4xx and pages nobody', async () => {
+    expect(await alertFor({ network: 'tron', token: 'USDT' })).toEqual({ status: 400, code: 'INVALID_INPUT', alert: false })
+    expect(await alertFor({ payment_id: PL, network: 'tron', token: 'USDC' })).toEqual({ status: 400, code: 'UNSUPPORTED_SOURCE', alert: false })
+    quoteStatus = 404
+    expect(await alertFor({ payment_id: 'pl_nope', network: 'tron', token: 'USDT' })).toEqual({ status: 404, code: 'LINK_NOT_FOUND', alert: false })
+    quoteStatus = 422 // e.g. a look-alike host the quote refuses
+    expect(await alertFor({ url: 'https://crypto.stripe.com.evil.example/pay/x', network: 'tron', token: 'USDT' })).toEqual({ status: 422, code: 'LINK_NOT_PAYABLE', alert: false })
+  })
+
   it('maps upstream refusals to codes and never echoes the link or logs it', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     for (const [error, status, code] of [
