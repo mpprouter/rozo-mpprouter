@@ -34,6 +34,7 @@ import { admitNewGiftOrder, publicGiftOrders, publicOrderLimitReached } from './
 import { SOLANA_STABLE_MINTS } from '../routes/native-sources'
 import { hash, type GiftEnv } from './auth'
 import { type ApprovedProduct, type DetailDiag, parseProductPackages, readBitrefillProductJson, type ProductDetail } from './bitrefill-catalog'
+import { EGRESS_PROBE_INTERVAL_MS, compareEgress } from './egress-probe'
 import { BitrefillInvoiceDataError, type BitrefillProductSelection } from './bitrefill-procure'
 import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
@@ -467,7 +468,30 @@ export class PurchaseLedger {
     if (!detail) console.log('[gift-detail] refused ' + JSON.stringify({ product_id: p.product_id, reason: diag.reason ?? 'unknown' }))
     const observed = now()
     await this.store.put(key, { detail, observed })
+    if (p.brand !== 'OPEN') await this.watchPinned(p, detail ? null : diag.reason ?? 'unknown')
     return detail ? { detail, observed } : null
+  }
+  /**
+   * A card we advertise that the supplier refuses: tell ops on the second failed read in a row (reads are at least
+   * CATALOG_TTL_MS apart when browsing), once, and once more when it reads again. openai-usa was refused for a day
+   * with only a log line (2026-12-16).
+   */
+  private async watchPinned(p: ApprovedProduct, reason: string | null) {
+    const key = 'pcat-watch:' + p.product_id, t = now()
+    const { text, probe } = await this.store.transaction(async tx => {
+      const was = await tx.get<{ n: number; since: number; told: boolean; probed?: number }>(key)
+      if (!reason) {
+        if (was) await tx.delete(key)
+        return { text: was?.told ? `Gift card ${p.product_id} can be read from the supplier again. It was refused since ${iso(was.since)}.` : '', probe: false }
+      }
+      const n = (was?.n ?? 0) + 1, since = was?.since ?? t, tell = !was?.told && n >= 2
+      const probe = reason === 'http_403' && (was?.probed ?? 0) + EGRESS_PROBE_INTERVAL_MS <= t
+      await tx.put(key, { n, since, told: !!was?.told || tell, probed: probe ? t : was?.probed ?? 0 })
+      return { text: tell ? `⚠️ Gift card ${p.product_id} cannot be sold: the supplier refuses to describe it (${reason}), ${n} reads in a row since ${iso(since)}.\nBuyers cannot get a price. No paid order is affected by this message.` : '', probe }
+    })
+    // Not awaited: the buyer's request must not wait for either. Neither throws.
+    if (text) void this.tell(text)
+    if (probe) void compareEgress(this.env.GIFT_CARDS as never, p.product_id).then(r => console.log('[gift-egress] ' + JSON.stringify({ product_id: p.product_id, ...(r ?? { probe: 'failed' }) })))
   }
   /** One unit of a per UTC day supplier budget. */
   private spend(prefix: string, limit: number): Promise<boolean> {

@@ -12,6 +12,7 @@ import {
 } from './passkey-claim'
 import { expandEnv } from '../utils/expand-env'
 import { PurchaseLedger } from './purchase-api'
+import { US_EGRESS_INSTANCE, answerProbe } from './egress-probe'
 import { MANAGED_INTERNAL_HEADER } from './managed-invoice'
 
 /** True when the purchase API may run on this Worker (live pilot ledger only). */
@@ -202,11 +203,13 @@ export async function scheduleGiftCards(env:GiftEnv){
 
 export class GiftCardLedger {
   private store:DurableObjectStorage
+  private egressProbe=false
   private readonlyInflight=new Map<string,Promise<Region>>()
   private env:GiftEnv
   // The DO gets its own env from the runtime, not the Worker's expanded one:
   // expand ROUTER_CONFIG_JSON here too, or giftMode() would see no pilot flag.
-  constructor(ctx:DurableObjectState,env:GiftEnv){this.store=ctx.storage;this.env=expandEnv(env)}
+  // egressProbe is decided by the object id, never by the request: that instance answers the probe and nothing else.
+  constructor(ctx:DurableObjectState,env:GiftEnv){this.store=ctx.storage;this.env=expandEnv(env);this.egressProbe=!!ctx.id&&!!env.GIFT_CARDS&&env.GIFT_CARDS.idFromName(US_EGRESS_INSTANCE).toString()===ctx.id.toString()}
   /** A DO is permanently pinned to its initial mode. An old or uninitialized
    * alarm must never initialize itself from changed runtime configuration. */
   private async checkMode(mode:GiftMode,initialize=false){
@@ -1534,6 +1537,7 @@ export class GiftCardLedger {
     })
   }
   async fetch(req:Request){
+    if(this.egressProbe)return answerProbe(req,this.env.BITREFILL_API_KEY)
     try{
       // Managed-invoice check / attest for the public create-invoice and the
       // funder settle path: a header no HTTP route forwards, answered from
