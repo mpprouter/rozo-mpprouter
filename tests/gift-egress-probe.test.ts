@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { GiftCardLedger } from '../src/gift-cards/ledger'
 import { PurchaseLedger } from '../src/gift-cards/purchase-api'
-import { US_EGRESS_INSTANCE, answerProbe, compareEgress } from '../src/gift-cards/egress-probe'
+import { US_EGRESS_INSTANCE, answerProbe, compareEgress, refusalText } from '../src/gift-cards/egress-probe'
 
 const trace = (loc: string, colo: string) => `fl=1\nip=203.0.113.9\ncolo=${colo}\nloc=${loc}\n`
 const web = (status: number, loc = 'US', colo = 'IAD') => vi.fn(async (u: any) => String(u).includes('cdn-cgi/trace') ? new Response(trace(loc, colo)) : new Response('secret body', { status })) as any
@@ -10,11 +10,16 @@ describe('US egress probe', () => {
   it('returns place and status only: no body, IP or key', async () => {
     const f = web(403)
     const text = await (await answerProbe(new Request('https://gift.internal/probe/openai-usa'), 'k-1', f)).text()
-    expect(JSON.parse(text)).toEqual({ loc: 'US', colo: 'IAD', status: 403 })
+    expect(JSON.parse(text)).toEqual({ loc: 'US', colo: 'IAD', status: 403, text: null, type: 'text/plain', cf: false })
     expect(text).not.toMatch(/secret|k-1|203\.0/)
     const call = f.mock.calls.find((c: any) => String(c[0]).includes('bitrefill'))
     expect(call[0]).toBe('https://api.bitrefill.com/v2/products/openai-usa')
     expect(call[1].method).toBe('GET')
+  })
+  it('keeps only the short supplier error text, masked', () => {
+    expect(refusalText(JSON.stringify({ status: 403, error_code: 'forbidden', message: 'Not available for a@b.co from 203.0.113.9 key-1 abcdefghijklmnopqrstuvwxyz012', data: { secret: 'x' } }), 'key-1')).toBe('forbidden | Not available for [email] from [ip] [key] [id]')
+    expect(refusalText('<html>blocked</html>', 'k')).toBeNull()
+    expect(refusalText(JSON.stringify({ message: 'a b '.repeat(200) }), 'k')!.length).toBe(200)
   })
   it('refuses other paths and a missing key without any request', async () => {
     const f = web(200)
