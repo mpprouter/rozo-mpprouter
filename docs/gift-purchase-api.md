@@ -1,5 +1,13 @@
 # Gift purchase API (v1, dark)
 
+Keep `GIFT_OPENAI_US_APPROVED` unset until the supplier authorizes this sales and collection model in writing. Setting it to `true` allows new quotes and orders only if all existing purchase gates pass. Removing it leaves order lookup and private claims available. Upgrade order clients before enabling new sales.
+
+For `openai-usa`, a payable quote has `requires_openai_us_confirmation: true`.
+Before submitting an order, show the current total and obtain explicit confirmation of US location, US account, USD web billing and eligible use. API billing and app store renewals are excluded.
+Only then send `openai_us_confirmation` equal to the current `quote_id` on the order. Omit it for other products.
+A new selection invalidates the earlier confirmation even if the replacement price is unavailable. A 409 with `selection_changed` means the client must discard that response and obtain fresh consent on the latest quote. Recover uncertain orders with the original idempotency key.
+The buyer pays the USD face value. Cross-chain stablecoin quotes must pass an exact-out estimate at par. Native coin estimates use the current conversion rate. A supplier price mismatch stops the purchase before collection.
+
 A generic purchase API for approved Bitrefill gift cards on the existing gift
 order ledger (Durable Object `GiftCardLedger`, instance `pilot-ledger-v1`).
 First products: US Netflix (`netflix-usa`) and US Steam (`steam-usa`).
