@@ -29,6 +29,8 @@ of these are present and valid (`src/gift-cards/pilot.ts` `pilotConfig`):
 | `BITREFILL_API_KEY` | secret | Bitrefill Business API key |
 | `BITREFILL_US_API_KEY` | secret | Second Bitrefill account, registered in the US. Keep it bound while any of its orders is open |
 | `GIFT_SUPPLIER_US_PRODUCTS` | config JSON | Comma separated product ids bought from the second account (`openai-usa`). Empty = all products use the first account; existing orders keep their account |
+| `GIFT_SUPPLIER_FALLBACK_ENABLED` | config JSON | Exactly `"true"`: all other products use the first account, and the second one when the first answers 401, 403, 429, 5xx or not at all. Off = first account only |
+| `GIFT_PINNED_SWEEP_ENABLED` | config JSON | Exactly `"true"`: every pinned card is read about every 3 hours, so a refused card is reported even when nobody looks at it |
 | `GIFT_BITREFILL_PRODUCTS_JSON` | var | verified product allowlist (same format as readonly mode) |
 | `GIFT_PILOT_MAX_FACE_USD` | var | required, no code default |
 | `GIFT_PILOT_MAX_ORDERS` | var | required, no code default, at most 20. A LIFETIME total across all pilot wallets: every created order holds a slot for ever, including fulfilled ones; a slot is freed only by a cancel before any payment was opened or by the signed operator resolve with `release_slot` |

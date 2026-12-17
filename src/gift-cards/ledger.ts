@@ -1517,7 +1517,7 @@ export class GiftCardLedger {
         }
       }
       // Purchase API orders (settlement 'funder'): their own bounded batch.
-      if(mode==='pilot')await this.purchase().alarm().catch(()=>{})
+      if(mode==='pilot'){await this.purchase().alarm().catch(()=>{});await this.purchase().sweepPinned().catch(()=>{})}
     }catch{/* Reconcile later without disclosing upstream data. */}
     finally{await this.store.setAlarm(mode==='readonly-catalog'?Math.max(now()+1000,await this.store.get<number>('refresh')??now()+WEEK):now()+60000)}
   }

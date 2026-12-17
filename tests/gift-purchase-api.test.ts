@@ -115,7 +115,7 @@ const TRON_ADDRESS = 'T' + 'A'.repeat(33), TON_RAW = '0:' + 'ab'.repeat(32)
 async function fixture(over: Record<string, unknown> = {}) {
   const calls: Record<string, number> = {}
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
-  const bitrefill = { invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string>,
+  const bitrefill = { refuse: undefined as undefined | ((account: string, method: string, path: string) => number | 'drop' | undefined), invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string>,
     // Open catalog: list pages by country (gift card filter / exclusion filter), dynamic product details, supplier USDC amounts.
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
@@ -133,6 +133,9 @@ async function fixture(over: Record<string, unknown> = {}) {
     const raw = init?.body ? String(init.body) : ''
     const body = raw && raw.startsWith('{') ? JSON.parse(raw) : undefined
     if (url.origin === 'https://api.bitrefill.com') {
+      const status = bitrefill.refuse?.(init?.headers?.Authorization === 'Bearer synthetic-us-key' ? 'us' : 'first', method, url.pathname)
+      if (status === 'drop') throw new TypeError('network')
+      if (status) return Response.json({ error_code: 'country_restricted' }, { status })
       if (url.pathname === '/v2/products') {
         const c = url.searchParams.get('country')!, cats = url.searchParams.get('category')!.split(','), start = Number(url.searchParams.get('start')), limit = Number(url.searchParams.get('limit'))
         const exclusion = cats.includes('payment-cards')
@@ -2638,5 +2641,87 @@ describe('refused card alert', () => {
     expect(await read(JSON.stringify({ error_code: 'country_restricted', message: 'secret text (CN)' }))).toBe('http_403 country_restricted')
     expect(await read(JSON.stringify({ error_code: 'Bad code 1' }))).toBe('http_403')
     expect(await read('<html>')).toBe('http_403')
+  })
+})
+
+describe('backup supplier account (GIFT_SUPPLIER_FALLBACK_ENABLED)', () => {
+  const ON = { GIFT_SUPPLIER_US_PRODUCTS: 'openai-usa', BITREFILL_US_API_KEY: 'synthetic-us-key', GIFT_SUPPLIER_FALLBACK_ENABLED: 'true' }
+  const STEAM = BRANDS.find(x => x.product === 'steam-usa')!
+  const used = (f: F) => f.net.mock.calls.filter((c: any) => String(c[0]).startsWith('https://api.bitrefill.com')).map((c: any) => (c[1].method ?? 'GET') + ' ' + new URL(String(c[0])).pathname.split('/')[2] + ' ' + (c[1].headers.Authorization === 'Bearer synthetic-us-key' ? 'us' : 'first'))
+  it('healthy first account: the second one is never called', async () => {
+    const f = await fixture(ON); await f.bind()
+    const { o } = await buy(f, STEAM)
+    expect(used(f).every(x => x.endsWith('first'))).toBe(true)
+    expect(f.order(o.order_id).selection).not.toHaveProperty('account')
+  })
+  for (const why of [401, 403, 429, 503, 'drop'] as const) it('first account read fails with ' + why + ': the second reads, buys and delivers', async () => {
+    const f = await fixture(ON); await f.bind()
+    f.bitrefill.refuse = a => a === 'first' ? why : undefined
+    const { o } = await buy(f, STEAM)
+    expect(used(f).filter(x => x.startsWith('POST'))).toEqual(['POST invoices us'])
+    expect(f.order(o.order_id).selection.account).toBe('us')
+    f.bitrefill.refuse = undefined
+    const row = f.rowOf(o.order_id); payin(row); payoutCompleted(row); step(); await f.webhook(row); step()
+    f.bitrefill.delivered.add(f.order(o.order_id).invoice.invoice_id)
+    const before = used(f).length; step()
+    expect((await f.api('GET', '/v1/orders/' + o.order_id)).json.fulfillment_status).toBe('ready_to_claim')
+    expect(used(f).slice(before)).toEqual(['GET invoices us', 'GET orders us'])
+  })
+  it('a 404 is about the card: no second account', async () => {
+    const f = await fixture(ON); await f.bind()
+    f.bitrefill.refuse = (_a, _m, path) => path.startsWith('/v2/products/') ? 404 : undefined
+    expect((await f.api('GET', '/v1/catalog/steam-usa')).json.inventory_status).toBe('unknown')
+    expect(used(f)).toEqual(['GET products first'])
+  })
+  it('invoice refused (429): created once on the second account, stored with it', async () => {
+    const f = await fixture(ON); await f.bind()
+    f.bitrefill.refuse = (a, m) => a === 'first' && m === 'POST' ? 429 : undefined
+    const { o } = await buy(f, STEAM)
+    expect(used(f).filter(x => x.startsWith('POST'))).toEqual(['POST invoices first', 'POST invoices us'])
+    expect(f.order(o.order_id).selection.account).toBe('us')
+    expect(f.calls['bitrefill:invoice']).toBe(1)
+  })
+  for (const why of ['drop', 502] as const) it('invoice outcome unknown (' + why + '): never created again on the other account', async () => {
+    const f = await fixture(ON); await f.bind()
+    f.bitrefill.refuse = (_a, m) => m === 'POST' ? why : undefined
+    await f.api('POST', '/v1/quotes', { body: quoteBody(STEAM) })
+    expect(used(f).filter(x => x.startsWith('POST'))).toEqual(['POST invoices first'])
+  })
+  it('switch off: no fallback for reads or invoices', async () => {
+    const f = await fixture({ ...ON, GIFT_SUPPLIER_FALLBACK_ENABLED: 'false' }); await f.bind()
+    f.bitrefill.refuse = (a, m) => a === 'first' && m === 'POST' ? 403 : undefined
+    await f.api('POST', '/v1/quotes', { body: quoteBody(STEAM) })
+    expect(used(f).every(x => x.endsWith('first'))).toBe(true)
+  })
+  it('a card listed for the second account never falls back to the first', async () => {
+    const f = await fixture({ ...ON, GIFT_SUPPLIER_US_PRODUCTS: 'steam-usa' }); await f.bind()
+    f.bitrefill.refuse = () => 403
+    await f.api('GET', '/v1/catalog/steam-usa')
+    expect(used(f)).toEqual(['GET products us'])
+  })
+})
+
+describe('pinned card check', () => {
+  const run = async (f: F) => { const l = (f.ledger as any).purchase(); await l.sweepPinned() }
+  const alerts = (f: F) => { const l = (f.ledger as any).purchase(), told: string[] = []; l.tell = async (t: string) => { told.push(t) }; return told }
+  it('reads every pinned card in turn without visitors; a refused one is told after the repeat read', async () => {
+    const f = await fixture({ GIFT_PINNED_SWEEP_ENABLED: 'true' }); await f.bind()
+    const told = alerts(f)
+    f.bitrefill.refuse = (_a, _m, path) => path.endsWith('/netflix-usa') ? 403 : undefined
+    await run(f); expect(told).toHaveLength(0)
+    await run(f); expect(f.calls['bitrefill:product'] ?? 0).toBe(0)
+    step(6 * 60_000 + 1); await run(f)
+    expect(told).toHaveLength(1); expect(told[0]).toContain('netflix-usa'); expect(told[0]).toContain('country_restricted')
+    step(3 * 3_600_000); await run(f)
+    expect(f.calls['bitrefill:product']).toBe(1)
+  })
+  it('off by default', async () => {
+    const f = await fixture(); await f.bind(); const n = f.fetches()
+    await run(f); expect(f.fetches()).toBe(n)
+  })
+  it('at most 5 refused card messages per UTC day', async () => {
+    const f = await fixture(); const told = alerts(f), l = (f.ledger as any).purchase()
+    for (let i = 0; i < 8; i++) for (let k = 0; k < 2; k++) await l.watchPinned({ product_id: 'card-' + i }, 'http_401')
+    expect(told).toHaveLength(5); expect(told[4]).toContain('last such message today')
   })
 })

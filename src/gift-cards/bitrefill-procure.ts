@@ -51,6 +51,8 @@ export type BitrefillFetch = typeof fetch
 export class BitrefillProviderError extends Error {
   constructor() { super('Bitrefill provider unavailable') }
 }
+/** The supplier answered 401, 403 or 429: the request was not accepted, so nothing was created. */
+export class BitrefillRefusedError extends BitrefillProviderError {}
 /** The invoice exists upstream, but its data cannot be trusted. */
 export class BitrefillInvoiceDataError extends Error {
   constructor(readonly invoiceId: string) { super('Bitrefill invoice details require reconciliation') }
@@ -82,7 +84,7 @@ async function request(apiKey: string, path: string, fetcher: BitrefillFetch, bo
   } catch { throw new BitrefillProviderError() }
   if (!result.ok) {
     await result.body?.cancel().catch(() => {})
-    throw new BitrefillProviderError()
+    throw [401, 403, 429].includes(result.status) ? new BitrefillRefusedError() : new BitrefillProviderError()
   }
   const text = await result.text().catch(() => '')
   if (!text || text.length > MAX_RESPONSE) throw new BitrefillProviderError()

@@ -34,8 +34,8 @@ import { admitNewGiftOrder, publicGiftOrders, publicOrderLimitReached } from './
 import { SOLANA_STABLE_MINTS } from '../routes/native-sources'
 import { hash, type GiftEnv } from './auth'
 import { type ApprovedProduct, type DetailDiag, parseProductPackages, readBitrefillProductJson, type ProductDetail } from './bitrefill-catalog'
-import { supplierAccountFor, supplierKey } from './supplier-account'
-import { BitrefillInvoiceDataError, type BitrefillProductSelection } from './bitrefill-procure'
+import { accountRefusal, supplierAccountFor, supplierAccounts, supplierKey, type SupplierAccount } from './supplier-account'
+import { BitrefillInvoiceDataError, BitrefillRefusedError, type BitrefillProductSelection } from './bitrefill-procure'
 import {
   INTENTS_EXPIRED, INTENTS_PAID_OUT, INTENTS_PAYIN_DETECTED, INTENTS_PENDING, INTENTS_RETURNED,
   pilotConfig, type PilotInvoice, type PilotSupplier,
@@ -75,6 +75,13 @@ const EVIDENCE_TIMEOUT_MS = 15 * 60_000
 const POLL_MIN_INTERVAL_MS = 10_000
 const CATALOG_TTL_MS = 5 * 60_000
 const CATALOG_DAILY_LIMIT = 500
+/** Every pinned card is read at least this often even when nobody looks at it, so a refused card is noticed. */
+export const PINNED_SWEEP_MS = 3 * 3_600_000
+/** A failed check is repeated after this long before anyone is told. */
+const PINNED_RETRY_MS = 6 * 60_000
+const PINNED_SWEEP_DAILY_LIMIT = 600
+/** Refused card messages per UTC day: a dead supplier account must not send one per card. */
+const REFUSED_TELL_DAILY_LIMIT = 5
 const ALARM_BATCH = 20
 const CLAIM_WINDOW_MS = 7 * 86_400_000
 const BITREFILL_MAX_USDC_ATOMIC = 1050_000_000n
@@ -446,28 +453,37 @@ export class PurchaseLedger {
     const r = await this.readDetail(p, key, undefined, true)
     return r ? this.view(r.detail) : null
   }
-  private async readDetail(p: ApprovedProduct, key: string, cached: { detail: ProductDetail | null; observed: number } | undefined, orderRecheck = false) {
+  private async readDetail(p: ApprovedProduct, key: string, cached: { detail: ProductDetail | null; observed: number } | undefined, orderRecheck = false, sweep = false) {
     // Open catalog products have their own daily budget, so anonymous browsing
     // of dynamic products can never starve the pinned products' budget.
     // Order-time rechecks have their own budget too: catalog browsing must
     // never make a payable custom amount quote unorderable for the day.
-    const admitted = orderRecheck ? await this.spend('pcat-recheck-rate:', OPEN_RECHECK_DAILY_LIMIT)
-      : p.brand === 'OPEN' ? await this.spend('ocat-detail-rate:', OPEN_DETAIL_DAILY_LIMIT) : await this.spend('pcat-rate:', CATALOG_DAILY_LIMIT)
-    if (!admitted) {
+    const admit = () => sweep ? this.spend('pcat-sweep-rate:', PINNED_SWEEP_DAILY_LIMIT)
+      : orderRecheck ? this.spend('pcat-recheck-rate:', OPEN_RECHECK_DAILY_LIMIT)
+        : p.brand === 'OPEN' ? this.spend('ocat-detail-rate:', OPEN_DETAIL_DAILY_LIMIT) : this.spend('pcat-rate:', CATALOG_DAILY_LIMIT)
+    if (!await admit()) {
       console.log('[gift-detail] refused ' + JSON.stringify({ product_id: p.product_id, reason: 'budget' }))
       return cached?.detail ? { detail: cached.detail, observed: cached.observed } : null
     }
-    let detail: ProductDetail | null = null
-    const diag: DetailDiag = {}
-    try {
-      const json = await readBitrefillProductJson(supplierKey(this.env, supplierAccountFor(this.env, p.product_id)), p.product_id, fetch, diag)
-      detail = parseProductPackages(json, p, true, diag)
-      if (p.brand === 'OPEN' && !this.openBrowseAdmitted(json, p)) { detail = null; diag.reason ??= 'open_browse' }
-    } catch { detail = null; diag.reason ??= 'other' }
-    // Product id and a fixed reason code only: no body, key or headers.
-    if (!detail) console.log('[gift-detail] refused ' + JSON.stringify({ product_id: p.product_id, reason: diag.reason ?? 'unknown' }))
+    let detail: ProductDetail | null = null, account: SupplierAccount | undefined, diag: DetailDiag = {}, firstRefusal: string | undefined
+    const accounts = supplierAccounts(this.env, p.product_id)
+    for (const [i, a] of accounts.entries()) {
+      if (i > 0 && !await admit()) break
+      account = a; diag = {}
+      try {
+        const json = await readBitrefillProductJson(supplierKey(this.env, a), p.product_id, fetch, diag)
+        detail = parseProductPackages(json, p, true, diag)
+        if (p.brand === 'OPEN' && !this.openBrowseAdmitted(json, p)) { detail = null; diag.reason ??= 'open_browse' }
+      } catch { detail = null; diag.reason ??= 'other' }
+      // Product id and a fixed reason code only: no body, key or headers.
+      if (!detail) console.log('[gift-detail] refused ' + JSON.stringify({ product_id: p.product_id, reason: diag.reason ?? 'unknown', ...a && { account: a } }))
+      if (detail || !accountRefusal(diag.reason)) break
+      firstRefusal ??= diag.reason
+    }
+    if (detail && firstRefusal) await this.tellFallback(p, firstRefusal)
     const observed = now()
-    await this.store.put(key, { detail, observed })
+    // The account that described the card also sells it (openInvoice).
+    await this.store.put(key, { detail, observed, ...detail && account && { account } })
     if (p.brand !== 'OPEN') await this.watchPinned(p, detail ? null : diag.reason ?? 'unknown')
     return detail ? { detail, observed } : null
   }
@@ -484,12 +500,36 @@ export class PurchaseLedger {
         if (was) await tx.delete(key)
         return was?.told ? `Gift card ${p.product_id} can be read from the supplier again. It was refused since ${iso(was.since)}.` : ''
       }
-      const n = (was?.n ?? 0) + 1, since = was?.since ?? t, tell = !was?.told && n >= 2
+      const n = (was?.n ?? 0) + 1, since = was?.since ?? t, day = 'pcat-tell:' + iso(t).slice(0, 10), sent = await tx.get<number>(day) ?? 0
+      // Out of messages today: told stays false, so a card still refused is reported tomorrow.
+      const tell = !was?.told && n >= 2 && sent < REFUSED_TELL_DAILY_LIMIT
+      if (tell) await tx.put(day, sent + 1)
       await tx.put(key, { n, since, told: !!was?.told || tell })
-      return tell ? `⚠️ Gift card ${p.product_id} cannot be sold: the supplier refuses to describe it (${reason}), ${n} reads in a row since ${iso(since)}.\nBuyers cannot get a price. No paid order is affected by this message.` : ''
+      return tell ? `⚠️ Gift card ${p.product_id} cannot be sold: the supplier refuses to describe it (${reason}), ${n} reads in a row since ${iso(since)}.\nBuyers cannot get a price. No paid order is affected by this message.${sent + 1 === REFUSED_TELL_DAILY_LIMIT ? '\nMore cards may be affected: this is the last such message today.' : ''}` : ''
     })
     // Not awaited: the buyer's request must not wait for it. It never throws.
     if (text) void this.tell(text)
+  }
+  /** The first account refused a card and the second one served it: one message per UTC day, whatever the card. */
+  private async tellFallback(p: ApprovedProduct, reason: string) {
+    console.log('[gift-supplier] fallback ' + JSON.stringify({ product_id: p.product_id, reason }))
+    if (await this.spend('supplier-fallback-tell:', 1)) void this.tell(`⚠️ The first Bitrefill account refuses ${p.product_id} (${reason}). The second account serves it instead.\nBuyers are not affected. Check the first account. This is the only such message today.`)
+  }
+  /**
+   * Alarm: reads every pinned card about once per PINNED_SWEEP_MS, one per run.
+   * watchPinned tells ops, so a card nobody looks at is covered too. A failed
+   * card is read again after PINNED_RETRY_MS before moving on.
+   */
+  async sweepPinned() {
+    if (this.env.GIFT_PINNED_SWEEP_ENABLED !== 'true') return
+    const pinned = catalogProducts(this.env), t = now()
+    if (!pinned.length) return
+    const s = await this.store.get<{ i: number; next: number; retried: boolean }>('pcat-sweep') ?? { i: 0, next: 0, retried: false }
+    if (s.next > t) return
+    const p = pinned[s.i % pinned.length]
+    const ok = await this.readDetail(p, 'pcat-detail:' + p.brand + ':' + p.billing_country + ':' + p.product_id, undefined, false, true)
+    await this.store.put('pcat-sweep', !ok && !s.retried ? { i: s.i, next: t + PINNED_RETRY_MS, retried: true }
+      : { i: (s.i + 1) % pinned.length, next: t + Math.floor(PINNED_SWEEP_MS / pinned.length) - 30_000, retried: false })
   }
   /** One unit of a per UTC day supplier budget. */
   private spend(prefix: string, limit: number): Promise<boolean> {
@@ -516,7 +556,10 @@ export class PurchaseLedger {
     if (!openCatalogEnabled(this.env) || p.brand !== 'OPEN') return null
     const listed = await this.openListed(p.product_id)
     if (!listed || listed.country !== p.billing_country || listed.currency !== p.face_currency) return null
-    const key = this.env.BITREFILL_API_KEY ?? ''
+    // Only the account that described the card (and opened its invoice, if any) is asked: it is the one that sells it.
+    const cacheKey = 'pcat-detail:OPEN:' + p.billing_country + ':' + p.product_id
+    const account = supplierAccountFor(this.env, p.product_id) ?? (await this.store.get<{ account?: SupplierAccount }>(cacheKey))?.account
+    const key = supplierKey(this.env, account)
     const budget = () => this.spend('ocat-recheck-rate:', OPEN_RECHECK_DAILY_LIMIT)
     const excluded = await readExcludedIds(key, p.billing_country, budget)
     if (!excluded || !await budget()) return null
@@ -525,7 +568,7 @@ export class PurchaseLedger {
       const a = admitOpenProduct((json as { data?: unknown }).data, { country: p.billing_country, viaGiftFilter: true, excludedIds: excluded, denylist: openCatalogDenylist(this.env), expectId: p.product_id, expectCurrency: p.face_currency, allowRange: customAmountEnabled(this.env) })
       if (!a.ok) return null
       const d = parseProductPackages(json, p, true)
-      await this.store.put('pcat-detail:OPEN:' + p.billing_country + ':' + p.product_id, { detail: d, observed: now() })
+      await this.store.put(cacheKey, { detail: d, observed: now(), ...account && { account } })
       const v = this.view(d)
       return v.status === 'available' ? v : null
     } catch { return null }
@@ -551,8 +594,12 @@ export class PurchaseLedger {
     if (backoff) return serve(cached?.items ?? [])
     const run = (async () => {
       await markCountryTried(this.store, country, t)
-      const diag: RefreshDiag = {}
-      const items = await readCountryCatalog(this.env.BITREFILL_API_KEY ?? '', country, deny, () => this.spend('ocat-rate:', OPEN_CATALOG_DAILY_PAGES), fetch, diag, custom)
+      let diag: RefreshDiag = {}, items: OpenItem[] | null = null
+      for (const a of supplierAccounts(this.env, '')) {
+        diag = {}
+        items = await readCountryCatalog(supplierKey(this.env, a), country, deny, () => this.spend('ocat-rate:', OPEN_CATALOG_DAILY_PAGES), fetch, diag, custom)
+        if (items) break
+      }
       // Counts, HTTP statuses and field names only: no key, no buyer data.
       console.log('[gift-open-catalog] refresh ' + JSON.stringify({ country, ok: !!items, ...diag }))
       if (!items) return cached?.items ?? []
@@ -909,7 +956,7 @@ export class PurchaseLedger {
         if (open >= PURCHASE_MAX_OPEN_INVOICES_PER_BUYER || (!publicGiftOrders(this.env) && await this.host.slotFull(s))) return 'limit' as const
         // Custom amount: no package id, so the supplier invoice is created for
         // exactly this value and its line is verified against it.
-        const account = supplierAccountFor(this.env, p.product_id)
+        const account = supplierAccountFor(this.env, p.product_id) ?? (await tx.get<{ account?: SupplierAccount }>('pcat-detail:' + p.brand + ':' + p.billing_country + ':' + p.product_id))?.account
         const a: Attempt = { id: crypto.randomUUID(), owner, wallet, product_id: p.product_id, package_id: pkg.custom ? '' : pkg.package_id, face: pkg.face_amount, face_currency: p.face_currency,
           selection: { productId: p.product_id, faceValue: pkg.face_amount, faceCurrency: p.face_currency, ...!pkg.custom && { packageId: pkg.package_id }, ...account && { account } },
           state: 'attempting', created: t, ...pkg.custom && { custom: true as const } }
@@ -920,16 +967,25 @@ export class PurchaseLedger {
       })
       if (claim === 'rate' || claim === 'limit') { result = claim; return null }
       // The supplier call: at most once for this attempt.
-      let invoice: PilotInvoice | null = null, state: Attempt['state'] = 'created'
+      let invoice: PilotInvoice | null = null, state: Attempt['state'] = 'created', selection = claim.selection
+      const create = async () => {
+        try { return await this.host.supplier().createInvoice(selection) } catch (e) {
+          // Only a definite refusal (nothing was created) is retried, once, on the backup account.
+          if (!(e instanceof BitrefillRefusedError) || selection.account || !supplierAccounts(this.env, p.product_id).includes('us')) throw e
+          selection = { ...selection, account: 'us' }
+          await this.tellFallback(p, 'invoice refused')
+          return this.host.supplier().createInvoice(selection)
+        }
+      }
       try {
-        invoice = await this.host.supplier().createInvoice(claim.selection)
+        invoice = await create()
         if (invoice.chain_id !== '8453' || invoice.token_address.toLowerCase() !== BASE_USDC || bitrefillReceiverRefusal(invoice.address) ||
           !(Date.parse(invoice.expires_at) > now()) || parseUsdcAtomic(invoice.amount) <= 0n) { invoice = null; state = 'failed' }
       } catch (e) { state = e instanceof BitrefillInvoiceDataError ? 'failed' : 'unknown' }
       const saved = await this.store.transaction(async tx => {
         const cur = await tx.get<Attempt>('pinv:' + claim.id)
         if (!cur || cur.state !== 'attempting') return null
-        const next: Attempt = { ...cur, state, ...invoice && { invoice } }
+        const next: Attempt = { ...cur, state, selection, ...invoice && { invoice } }
         await tx.put('pinv:' + claim.id, next)
         // No Intents order can exist for an invoice we never handed out.
         if (state !== 'created') await this.host.releaseSlot(tx as unknown as DurableObjectStorage, 'pq:' + claim.id)
