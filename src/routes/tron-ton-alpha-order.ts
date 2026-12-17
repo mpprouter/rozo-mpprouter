@@ -23,6 +23,7 @@
  * expired orders. Lookup failures fail closed (no instructions shown).
  */
 
+import type { NormalizedInvoice } from './invoice-provider'
 import type { Env } from '../index'
 import { lookupIntentsOrder, OPENROUTER_APP_ID } from './existing-order'
 import { AUX_READ_DEADLINE_MS, DEADLINE_HIT, withDeadline } from './xmr-beta-store'
@@ -87,6 +88,7 @@ async function storeOriginalLink(env: Env, invoiceKey: string, row: unknown): Pr
 }
 
 export interface AlphaOrderArgs {
+  stripe?: NormalizedInvoice
   invoiceKey: string
   merchant: string
   pricing: CheckoutPricing
@@ -137,8 +139,12 @@ export function buildAlphaBusinessOrderBody(a: AlphaOrderArgs, receiver: string 
     ...(a.attributionField ?? {}),
     ...deviceIdField(a.deviceId),
     metadata: {
-      source: ALPHA_ORDER_SOURCE,
-      coinbasePaymentLinkId: a.invoiceKey,
+      ...(a.stripe ? {
+        source: 'mpprouter-tron-ton-stripe', invoiceProvider: 'stripe_crypto', invoiceKey: a.stripe.invoiceKey,
+        invoiceLockFingerprint: a.stripe.lockFingerprint, merchantAccount: a.stripe.merchantAccount,
+        invoiceAmountAtomic: a.stripe.stablecoinAmountAtomic, invoiceCurrency: a.stripe.fiatCurrency,
+        settlementChainId: '8453', settlementToken: 'USDC',
+      } : { source: ALPHA_ORDER_SOURCE, coinbasePaymentLinkId: a.invoiceKey }),
       ...(a.orderAttribution ?? {}),
       ...priced,
       ...(a.test ? { testMode: true } : {}),
@@ -207,7 +213,7 @@ export async function ensureAlphaBusinessOrder(
   // from $200 to the cap); that address is the order's payout destination.
   // A refusal opens nothing.
   const tierOn = funderTiersEnabled(env)
-  const alphaFunder = resolveFunder(env, FUNDER_ALPHA_KIND, a.pricing.originalAtomic)
+  const alphaFunder = resolveFunder(env, a.stripe ? 'stripe' : FUNDER_ALPHA_KIND, a.pricing.originalAtomic)
   if (!alphaFunder.ok) return { ok: false, reason: 'funder_tier' }
   // Flag on, an EXISTING order (created before this deploy with the legacy
   // destination, or by the main checkout) is settled by the wallet it actually
@@ -215,6 +221,7 @@ export async function ensureAlphaBusinessOrder(
   // recomputed from the amount; it must be a configured paying wallet,
   // otherwise no instructions lead into it (its settlement would be refused).
   const wrongAlphaReceiver = (row: any) => {
+    if (a.stripe) return !pendingPricingMatches(row, a.pricing, alphaFunder.address)
     if (!tierOn) return false
     const receiver = row?.destination?.receiverAddress ?? row?.destination_receiver_address
     return !resolvePayingFunder(env, coinbaseOrderKind(row), a.pricing.originalAtomic, receiver).ok
@@ -230,11 +237,12 @@ export async function ensureAlphaBusinessOrder(
   const cachedRead = env.MPP_STORE.get(marker).catch(() => null)
   const cachedOrHit = fenced ? await withDeadline(cachedRead, AUX_READ_DEADLINE_MS) : await cachedRead
   const cached = cachedOrHit === DEADLINE_HIT ? null : cachedOrHit
-  if (cached) return { ok: true, state: 'cached' }
+  if (!a.stripe && cached) return { ok: true, state: 'cached' }
   // The order exists: store its link, and cache that only once the link is in.
   // A failed link write never fails the option (the order is what delivery
   // needs); it only costs the next poll one more lookup.
   const mark = async (row: unknown) => {
+    if (a.stripe) return
     if (!(await storeOriginalLink(env, a.invoiceKey, row))) return
     await env.MPP_STORE.put(marker, '1', { expirationTtl: ORDER_MARKER_TTL_S }).catch(() => undefined)
   }

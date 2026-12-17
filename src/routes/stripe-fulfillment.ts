@@ -45,7 +45,7 @@ import { redactForAlert } from '../utils/alert-redaction'
 import { getBaseUsdcBalance } from '../utils/base-usdc-balance'
 import { findStripeRelayerPull, verifyStripeRelayerPull, makeBaseRpc, parseAtomic as parseInvoiceAtomic, STRIPE_RELAYER } from '../utils/stripe-relayer-pull'
 import { intentsReadBase } from './intents-base'
-import { casRead, casUpdate, casScan } from './stripe-atomic'
+import { casRead, casUpdate, casScan, updateStripeBudget } from './stripe-atomic'
 import { encryptCapability, decryptCapability } from './invoice-capability-crypto'
 import { claimInvoiceKey } from './invoice-claim'
 import { resolveStripeInvoice, StripeResolveError } from './invoice-provider'
@@ -123,6 +123,7 @@ export type StripeRouterStatus =
   | 'claimed_by_other_channel'
 
 export interface StripeFulfillmentRecord {
+  stripeAlpha?: boolean
   validBefore?: string
   dailyCapDeferred?: boolean
   provider: 'stripe_crypto'
@@ -312,6 +313,7 @@ export async function seedStripeRecord(
     invoiceAmountAtomic: string
     invoiceCurrency: string
     lockFingerprint: string
+    stripeAlpha?: boolean
     validBefore?: string | null
     stripeUrl: string
     rozoPaymentId: string | null
@@ -330,6 +332,7 @@ export async function seedStripeRecord(
   const indexed = await indexStripeSession(env, args.stripeUrl, args.invoiceKey)
   await updateStripeRecord<true>(env, args.invoiceKey, orderId, (rec) => {
     // Fill only missing lock fields; never overwrite values already locked.
+    if (args.stripeAlpha) rec.stripeAlpha = true
     if (args.validBefore && Number.isFinite(Date.parse(args.validBefore)) &&
         (!rec.validBefore || Date.parse(args.validBefore) < Date.parse(rec.validBefore))) {
       rec.validBefore = args.validBefore
@@ -397,7 +400,7 @@ export async function readDailySpentAtomic(
 // Change both together.
 const DEFAULT_DAILY_CAP_ATOMIC = 120_000_000n // $120 in 6-dp USDC
 
-function dailyCapAtomic(env: Env): bigint {
+export function dailyCapAtomic(env: Env): bigint {
   const raw = env.STRIPE_FULFILLMENT_DAILY_CAP_USD
   if (!raw) return DEFAULT_DAILY_CAP_ATOMIC
   const n = Number(raw)
@@ -895,7 +898,8 @@ export async function handleStripeWebhookEvent(
   // transform), so we claim first, call outside, then finalize with a second
   // CAS keyed off the claim.
   type Claim =
-    | { kind: 'claimed' | 'cap_expired'; invoiceAtomic: string; validBefore?: string; paymentId: string | null }
+    | { kind: 'alpha_expired' }
+    | { kind: 'claimed' | 'cap_expired'; stripeAlpha?: boolean; invoiceAtomic: string; validBefore?: string; paymentId: string | null }
     | { kind: 'terminal'; status: StripeRouterStatus }
     | { kind: 'in_flight' }
     | { kind: 'ignored'; eventType: string }
@@ -983,14 +987,24 @@ export async function handleStripeWebhookEvent(
       return { rec, result: { kind: 'cap_expired', invoiceAtomic: invoiceAtomic.toString(), validBefore: rec.validBefore, paymentId: rec.rozoPaymentId } }
     }
 
+    if (rec.stripeAlpha && !(Date.parse(rec.validBefore ?? '') > now.getTime())) {
+      rec.status = 'manual_review'
+      rec.failureReason = 'Stripe invoice expired after customer payment'
+      return { rec, result: { kind: 'alpha_expired' } }
+    }
+
     // CLAIM: transition to provider_paying inside this same CAS. From here the
     // record is the durable in-flight guard; a concurrent event re-running this
     // transform sees provider_paying and returns { in_flight }.
     rec.status = 'provider_paying'
-    return { rec, result: { kind: 'claimed', invoiceAtomic: invoiceAtomic.toString(), validBefore: rec.validBefore, paymentId: rec.rozoPaymentId } }
+    return { rec, result: { kind: 'claimed', stripeAlpha: rec.stripeAlpha, invoiceAtomic: invoiceAtomic.toString(), validBefore: rec.validBefore, paymentId: rec.rozoPaymentId } }
   })
 
   // Non-claim outcomes return immediately (record already persisted by the CAS).
+  if (claim.kind === 'alpha_expired') {
+    await sendAlert(env, redactForAlert(`[MPP Router] Stripe invoice expired after customer payment. Manual review required. Rozo ${input.rozoPaymentId ?? '?'}`)).catch(() => false)
+    return { ok: true, deferred: 'stripe_invoice_expired', provider: 'stripe_crypto' }
+  }
   if (claim.kind === 'terminal') {
     return { ok: true, alreadyTerminal: claim.status, provider: 'stripe_crypto' }
   }
@@ -1225,7 +1239,11 @@ export async function handleStripeWebhookEvent(
   // the reservation would exceed the daily cap, release everything and defer —
   // never sign past the cap. On success `spentBefore` is the pre-reservation
   // spend to hand pay-invoice as spent_today_atomic.
-  const spentBefore = await reserveDailySpend(env, now, invoiceAtomic)
+  const spentBefore = capClaim.stripeAlpha
+    ? await updateStripeBudget(env, { op: 'spend', key: invoiceKey, amount: String(invoiceAtomic),
+        owner: orderId, cap: String(dailyCapAtomic(env)), now: now.getTime(), until: Date.parse(capClaim.validBefore!) })
+        .then(r => r.ok ? BigInt(r.before) : null)
+    : await reserveDailySpend(env, now, invoiceAtomic)
   if (spentBefore === null) {
     await releaseClaim(env, invoiceKey, orderId, nowIso, 'payout_seen', balance, {
       kind: 'daily_cap_reached',

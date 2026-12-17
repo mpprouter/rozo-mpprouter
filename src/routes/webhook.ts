@@ -1,3 +1,6 @@
+import { casRead } from './stripe-atomic'
+import { rowFundingEvidence } from './relink-guard'
+import type { Window as StripeWindow } from './stripe-alpha-policy'
 import type { Env } from '../index'
 import {
   BASE_FUNDER_ADDRESS,
@@ -3379,6 +3382,23 @@ async function stripeInvoiceStatus(
   }
   const stripeRouterState = pickStripeRouterStateSafe(stripeRec)
   const stripeRozo = pickRozoCallerSafe(rozoPayment)
+  let stripeWindowEnded = false
+  if (stripeRec?.stripeAlpha) {
+    const raw = await casRead(env, 'tta:window:' + invoiceKey)
+    const window: StripeWindow | null = raw.value ? JSON.parse(raw.value) : null
+    const now = Date.now()
+    if (stripeRozo) {
+      if (stripeRozo.amountMismatch && !(window && now < window.expiresAt)) {
+        stripeRozo.amountMismatch.canTopUp = false
+        stripeRozo.amountMismatch.topUpBlockedReason = 'expired'
+      }
+      stripeWindowEnded = !!window && now >= window.upstreamEnds && stripeRec.status === 'rozo_payment_created' &&
+        rozoPayment.id === stripeRec.rozoPaymentId && rozoPayment.orderId === stripeRec.orderId &&
+        ['payment_unpaid', 'payment_expired'].includes(rozoPayment.status) &&
+        !rowFundingEvidence(rozoPayment) && !rozoPayment.paymentHold && !rozoPayment.amountMismatch &&
+        !rozoPayment.metadata?.closed_reason
+    }
+  }
   return json(200, {
     ok: true,
     provider: 'stripe_crypto',
@@ -3387,6 +3407,7 @@ async function stripeInvoiceStatus(
     // Stripe orders never carry a Coinbase object; the key is present and
     // null so a caller can tell "no Coinbase side" from "field missing".
     coinbase: null,
+    ...(stripeRec?.stripeAlpha ? { stripeWindowEnded } : {}),
     payin: derivePayinTruth(stripeRozo, null, stripeRouterState),
     routerState: stripeRouterState,
     rozoPayment: stripeRozo,
