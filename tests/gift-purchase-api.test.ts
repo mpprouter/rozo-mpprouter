@@ -2725,3 +2725,30 @@ describe('pinned card check', () => {
     expect(told).toHaveLength(5); expect(told[4]).toContain('last such message today')
   })
 })
+
+describe('paid but no card after 5 minutes', () => {
+  const setup = async () => {
+    const f = await fixture(); await f.bind()
+    const l = (f.ledger as any).purchase(), told: string[] = []
+    l.tell = async (t: string) => { told.push(t) }
+    const { o } = await buy(f, BRANDS[0]!)
+    const row = f.rowOf(o.order_id); payin(row); payoutCompleted(row); step(); await f.webhook(row)
+    return { f, l, told, id: o.order_id as string }
+  }
+  it('tells ops once, keeps checking and still delivers', async () => {
+    const { f, l, told, id } = await setup()
+    step(60_000); await l.alarm(); expect(told).toHaveLength(0)
+    step(5 * 60_000); await l.alarm()
+    expect(told).toHaveLength(1); expect(told[0]).toContain(id); expect(told[0]).toContain('no card after')
+    step(60_000); await l.alarm(); expect(told).toHaveLength(1)
+    f.bitrefill.delivered.add(f.order(id).invoice.invoice_id)
+    step(60_000); await l.alarm()
+    expect(f.order(id).state).toBe('ready'); expect(told).toHaveLength(1)
+  })
+  it('a card delivered in time: no message', async () => {
+    const { f, l, told, id } = await setup()
+    f.bitrefill.delivered.add(f.order(id).invoice.invoice_id)
+    step(60_000); await l.alarm(); step(10 * 60_000); await l.alarm()
+    expect(f.order(id).state).toBe('ready'); expect(told).toHaveLength(0)
+  })
+})

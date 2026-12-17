@@ -70,6 +70,8 @@ export const PURCHASE_MAX_OPEN_INVOICES_PER_BUYER = 2
 export const PURCHASE_INVOICE_RATE_PER_HOUR = 10
 export const PURCHASE_INVOICE_RATE_PER_DAY = 100
 /** After the single create POST, read-only lookups for this long before manual review. */
+/** Paid without a card for this long: ops are told (founder 2026-12-17: 5 minutes). */
+export const LATE_CARD_MS = 5 * 60_000
 const OPEN_RECOVERY_MS = 15 * 60_000
 const EVIDENCE_TIMEOUT_MS = 15 * 60_000
 const POLL_MIN_INTERVAL_MS = 10_000
@@ -121,6 +123,9 @@ export type FunderOrder = {
   supplier_settlement?: 'none' | 'paying' | 'paid' | 'unknown'
   case_reason?: string; reconcile_stage?: 'payment_open' | 'settlement' | 'delivery'
   evidence_since?: number
+  /** When the payment was confirmed, and when ops were told that the card is late (once). */
+  paid_seen?: number
+  late_told?: number
   // ZEC only: last moment a confirmation is accepted (pay_by is the last moment
   // to send), the smallest amount upstream settles, and a payment seen but not
   // confirmed yet.
@@ -1410,7 +1415,7 @@ export class PurchaseLedger {
     const dest = row.destination ?? {}
     const payoutTx = typeof dest.txHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(dest.txHash) ? dest.txHash : undefined
     await this.update(o.order_id, ['awaiting_payment', 'expired'], {
-      state: 'payment_received', funding_verified: true, paid_amount, evidence_since: undefined,
+      state: 'payment_received', funding_verified: true, paid_amount, evidence_since: undefined, paid_seen: now(),
       payout: paidOut && payoutTx ? { status: 'completed', tx_hash: payoutTx } : { status: status === 'payment_payout_started' || paidOut ? 'started' : 'none' },
     })
   }
@@ -1497,7 +1502,7 @@ export class PurchaseLedger {
       try {
         if ((o.state === 'ready' || o.state === 'claimed') && o.delivery && o.claim_until && now() >= o.claim_until)
           await this.update(o.order_id, [o.state], o.state === 'ready' ? { state: 'manual_review', delivery: undefined, case_reason: 'UNCLAIMED_CONTENT_EXPIRED' } : { delivery: undefined })
-        else await this.advance(o)
+        else { try { await this.advance(o) } finally { await this.tellLate(o.order_id) } }
       } catch { /* one order's failure does not stop the others */ }
     }
     await this.store.transaction(async tx => {
@@ -1510,6 +1515,20 @@ export class PurchaseLedger {
     })
   }
 
+  /** Paid and still no card after LATE_CARD_MS: ops are told once. Buyers are told the same 5 minutes (gift page, chat). */
+  private async tellLate(oid: string) {
+    const waiting = ['payment_received', 'supplier_paid']
+    const o = await this.store.get<FunderOrder>('o:' + oid)
+    if (!o || o.settlement !== 'funder' || !waiting.includes(o.state) || o.late_told || !o.paid_seen || now() - o.paid_seen < LATE_CARD_MS) return
+    const told = await this.store.transaction(async tx => {
+      const cur = await tx.get<FunderOrder>('o:' + oid)
+      // `changed` stays: it times the delivery timeout.
+      if (!cur || cur.late_told || !waiting.includes(cur.state)) return false
+      await tx.put('o:' + oid, { ...cur, late_told: now() })
+      return true
+    })
+    if (told) await this.tell(`⚠️ Gift card order ${oid} is paid but has no card after ${Math.round((now() - o.paid_seen) / 60_000)} minutes (${o.state === 'supplier_paid' ? 'the supplier has the money and has not delivered' : 'the supplier is not paid yet'}).\nBill order: ${o.intents_order_id}. The check goes on by itself; look at it now, the buyer was told we would.`)
+  }
   private async update(oid: string, from: string[], patch: Partial<FunderOrder>, extra?: (o: FunderOrder) => boolean) {
     const before = await this.store.transaction(async tx => {
       const cur = await tx.get<FunderOrder>('o:' + oid)
