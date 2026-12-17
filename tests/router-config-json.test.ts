@@ -35,7 +35,7 @@ const MOVED: Record<string, string> = {
   GIFT_PILOT_PAYMENT_ORIGIN: 'https://apiserver.mpprouter.dev',
   GIFT_PILOT_PASSKEY_CLAIM_ENABLED: 'true',
   GIFT_PILOT_PASSKEY_NEW_ORDERS: 'true',
-  GIFT_BITREFILL_PRODUCTS_JSON: '[["GRABFOOD","TH","THB","grabfood-thailand"],["NETFLIX","AE","AED","netflix-united-arab-emirates"],["NETFLIX","AU","AUD","netflix-australia"],["NETFLIX","BR","BRL","netflix-brazil"],["NETFLIX","CH","CHF","netflix-switzerland"],["NETFLIX","CO","COP","netflix-colombia"],["NETFLIX","EU","EUR","netflix-eu"],["NETFLIX","FR","EUR","netflix-france"],["NETFLIX","GB","GBP","netflix-united-kingdom"],["NETFLIX","MX","MXN","netflix-mexico"],["NETFLIX","PL","PLN","netflix-poland"],["NETFLIX","SA","SAR","netflix-saudi-arabia"],["NETFLIX","US","USD","netflix-usa"],["NETFLIX","ZA","ZAR","netflix-south-africa"],["STEAM","AE","AED","steam-united-arab-emirates"],["STEAM","BR","BRL","steam-brazil"],["STEAM","CL","CLP","steam-chile"],["STEAM","CO","COP","steam-colombia"],["STEAM","HK","HKD","steam-hong-kong"],["STEAM","ID","IDR","steam-indonesia"],["STEAM","IN","INR","steam-india"],["STEAM","KW","KWD","steam-kuwait"],["STEAM","MX","MXN","steam-mexico"],["STEAM","MY","MYR","steam-malaysia"],["STEAM","PE","PEN","steam-peru"],["STEAM","PH","PHP","steam-philippines"],["STEAM","PL","PLN","steam-poland"],["STEAM","SG","SGD","steam-singapore"],["STEAM","TH","THB","steam-thailand"],["STEAM","TW","TWD","steam-taiwan"],["STEAM","US","USD","steam-usa"],["STEAM","UY","UYU","steam-uruguay"],["STEAM","VN","VND","steam-vietnam"],["STEAM","ZA","ZAR","steam-south-africa"],["NETFLIX","HK","HKD","netflix-hong-kong"],["NETFLIX","TR","TRY","netflix-turkey"],["OPENAI","US","USD","openai-usa"]]',
+  GIFT_BITREFILL_PRODUCTS_JSON: '[["GRABFOOD","TH","THB","grabfood-thailand"],["NETFLIX","AE","AED","netflix-united-arab-emirates"],["NETFLIX","AU","AUD","netflix-australia"],["NETFLIX","BR","BRL","netflix-brazil"],["NETFLIX","CH","CHF","netflix-switzerland"],["NETFLIX","CO","COP","netflix-colombia"],["NETFLIX","EU","EUR","netflix-eu"],["NETFLIX","FR","EUR","netflix-france"],["NETFLIX","GB","GBP","netflix-united-kingdom"],["NETFLIX","MX","MXN","netflix-mexico"],["NETFLIX","PL","PLN","netflix-poland"],["NETFLIX","SA","SAR","netflix-saudi-arabia"],["NETFLIX","US","USD","netflix-usa"],["NETFLIX","ZA","ZAR","netflix-south-africa"],["STEAM","AE","AED","steam-united-arab-emirates"],["STEAM","BR","BRL","steam-brazil"],["STEAM","CL","CLP","steam-chile"],["STEAM","CO","COP","steam-colombia"],["STEAM","HK","HKD","steam-hong-kong"],["STEAM","ID","IDR","steam-indonesia"],["STEAM","IN","INR","steam-india"],["STEAM","KW","KWD","steam-kuwait"],["STEAM","MX","MXN","steam-mexico"],["STEAM","MY","MYR","steam-malaysia"],["STEAM","PE","PEN","steam-peru"],["STEAM","PH","PHP","steam-philippines"],["STEAM","PL","PLN","steam-poland"],["STEAM","SG","SGD","steam-singapore"],["STEAM","TH","THB","steam-thailand"],["STEAM","TW","TWD","steam-taiwan"],["STEAM","US","USD","steam-usa"],["STEAM","UY","UYU","steam-uruguay"],["STEAM","VN","VND","steam-vietnam"],["STEAM","ZA","ZAR","steam-south-africa"],["NETFLIX","TR","TRY","netflix-turkey"],["OPENAI","US","USD","openai-usa"]]',
   // Added 2026-12-08: gift purchase API internal beta (founder).
   GIFT_PURCHASE_API_ENABLED: 'true',
   GIFT_PUBLIC_ORDERS_ENABLED: 'true',
@@ -43,6 +43,7 @@ const MOVED: Record<string, string> = {
   BITREFILL_FUNDER_SEND_ENABLED: 'true',
   // Added 2026-12-15: open gift card catalog (founder).
   GIFT_OPEN_CATALOG_ENABLED: 'true',
+  GIFT_OPEN_CATALOG_DENYLIST: 'netflix-hong-kong',
   // Added 2026-12-15: custom face amounts on supplier ranges (founder).
   GIFT_CUSTOM_AMOUNT_ENABLED: 'true',
   GIFT_XLM_ENABLED: 'true',
@@ -206,7 +207,7 @@ describe('wrangler.toml parity for the keys moved on 2026-12-07', () => {
     expect(new TextEncoder().encode(raw).length).toBeLessThan(5 * 1024)
   })
 
-  it('the production gift catalog parses with every product plus the US OpenAI card, all buyable', () => {
+  it('keeps Netflix HK out of both catalogs while retaining Steam HK and US OpenAI', () => {
     const parsed = JSON.parse(routerConfigFromToml()) as Record<string, string>
     const raw = parsed.GIFT_BITREFILL_PRODUCTS_JSON
     expect(raw.length).toBeLessThanOrEqual(8192)
@@ -216,7 +217,10 @@ describe('wrangler.toml parity for the keys moved on 2026-12-07', () => {
     expect(products).not.toBeNull()
     // Every configured row survives validation (one bad row would drop all).
     expect(products!.map(p => p.product_id).sort()).toEqual(rows.map(r => r[3]).sort())
-    expect(products!.length).toBe(37)
+    expect(products!.length).toBe(36)
+    expect(products!.some(p => p.product_id === 'netflix-hong-kong')).toBe(false)
+    expect(parsed.GIFT_OPEN_CATALOG_DENYLIST.split(',')).toContain('netflix-hong-kong')
+    expect(parsed.GIFT_PURCHASE_PRODUCTS.split(',')).toContain('steam-hong-kong')
     expect(products!.find(p => p.product_id === 'openai-usa')).toEqual({ brand: 'OPENAI', billing_country: 'US', face_currency: 'USD', product_id: 'openai-usa' })
     const buyable = parsed.GIFT_PURCHASE_PRODUCTS.split(',')
     expect(buyable).toContain('openai-usa')

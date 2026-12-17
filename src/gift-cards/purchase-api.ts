@@ -489,7 +489,7 @@ export class PurchaseLedger {
     const observed = now()
     // The account that described the card also sells it (openInvoice).
     await this.store.put(key, { detail, observed, ...detail && account && { account } })
-    if (p.brand !== 'OPEN') await this.watchPinned(p, detail ? null : diag.reason ?? 'unknown')
+    if (p.brand !== 'OPEN' && this.purchasable(p)) await this.watchPinned(p, detail ? null : diag.reason ?? 'unknown')
     return detail ? { detail, observed } : null
   }
   /**
@@ -521,13 +521,13 @@ export class PurchaseLedger {
     if (await this.spend('supplier-fallback-tell:', 1)) void this.tell(`⚠️ The first Bitrefill account refuses ${p.product_id} (${reason}). The second account serves it instead.\nBuyers are not affected. Check the first account. This is the only such message today.`)
   }
   /**
-   * Alarm: reads every pinned card about once per PINNED_SWEEP_MS, one per run.
+   * Alarm: reads every purchasable pinned card about once per PINNED_SWEEP_MS, one per run.
    * watchPinned tells ops, so a card nobody looks at is covered too. A failed
    * card is read again after PINNED_RETRY_MS before moving on.
    */
   async sweepPinned() {
     if (this.env.GIFT_PINNED_SWEEP_ENABLED !== 'true') return
-    const pinned = catalogProducts(this.env), t = now()
+    const pinned = catalogProducts(this.env).filter(p => this.purchasable(p)), t = now()
     if (!pinned.length) return
     const s = await this.store.get<{ i: number; next: number; retried: boolean }>('pcat-sweep') ?? { i: 0, next: 0, retried: false }
     if (s.next > t) return
