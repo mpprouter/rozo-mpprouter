@@ -1267,8 +1267,10 @@ describe('regional Bitrefill whitelist pilot', () => {
     expect(reason({ ...good, packages: undefined, range: { min: 15, max: 250, step: 0.03 } })).toBe('range_grid')
     expect(reason({ ...good, packages: undefined })).toBe('no_denomination')
     const read = async (res: Response | Error) => { const d: DetailDiag = {}; await readBitrefillProductJson('k', 'openai-usa', (async () => { if (res instanceof Error) throw res; return res }) as typeof fetch, d).catch(() => {}); return d.reason }
-    expect(await read(new Response('secret', { status: 403 }))).toBe('http_4xx')
-    expect(await read(new Response('', { status: 502 }))).toBe('http_5xx')
+    expect(await read(new Response('secret', { status: 403 }))).toBe('http_403')
+    expect(await read(new Response('', { status: 502 }))).toBe('http_502')
+    expect(await read(new Response('', { status: 404 }))).toBe('http_404')
+    expect(await read(new Response('', { status: 429 }))).toBe('http_429')
     expect(await read(new Error('net with key k'))).toBe('transport')
     expect(await read(new Response('not json'))).toBe('json')
     expect(await read(new Response('x'.repeat(256 * 1024 + 1)))).toBe('too_large')
