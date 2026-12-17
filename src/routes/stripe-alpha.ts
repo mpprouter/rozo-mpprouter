@@ -1,7 +1,7 @@
 import type { Env } from '../index'
 import { resolveStripeInvoice, StripeResolveError, type NormalizedInvoice } from './invoice-provider'
 import { casRead, casUpdate, updateStripeBudget } from './stripe-atomic'
-import { dailyCapAtomic, seedStripeRecord, stripeKvKey, stripeOrderId, type StripeFulfillmentRecord } from './stripe-fulfillment'
+import { STRIPE_ORDER_MAX, STRIPE_ORDER_LIMIT, dailyCapAtomic, seedStripeRecord, stripeKvKey, stripeOrderId, type StripeFulfillmentRecord } from './stripe-fulfillment'
 import { canAllocate, lockWindow, stripeEnabled, stripeSwitch, type Window } from './stripe-alpha-policy'
 import { lookupStripeSession } from './stripe-session-index'
 import { lookupIntentsOrder, OPENROUTER_APP_ID, readPaymentStatus } from './existing-order'
@@ -88,6 +88,7 @@ export async function prepareStripeAlpha(env: Env, url: string, asset: string) {
   if (!invoice.merchantAccount || !invoice.lockFingerprint) return unavailable()
   const amount = BigInt(invoice.stablecoinAmountAtomic)
   if (amount <= 0n) return unavailable()
+  if (amount > STRIPE_ORDER_MAX) return refuse(422, STRIPE_ORDER_LIMIT.code, STRIPE_ORDER_LIMIT.message, key)
   const pricing = resolveCheckoutPricing(amount, invoice.merchantTitle, env.CHECKOUT_WEB_FEE_BPS)
   const funder = resolveFunder(env, 'stripe', amount)
   if (!funder.ok || (state.row && !pendingPricingMatches(state.row, pricing, funder.address)) ||

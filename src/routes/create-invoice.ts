@@ -4526,7 +4526,7 @@ export async function handleStripeCreateInvoice(
   // settlement-time reserveDailySpend plus the signer cap stay the real gates.
   const headroom = await checkStripeDailyHeadroom(env, new Date(), invoiceAtomic)
   timer?.mark('stripe_daily_cap')
-  if (!headroom.ok) return stripeDailyLimitResponse()
+  if (!headroom.ok) return stripeDailyLimitResponse(headroom.orderLimit)
 
   if (existing && !pendingPricingMatches(existing, pricing, stripeTierReceiver)) {
     return pricingMismatchResponse(

@@ -152,6 +152,18 @@ describe('daily-spend ledger (atomic reserve/release)', () => {
     expect(await readDailySpentAtomic(env, now)).toBe(8_000_000n)
   })
 
+  it('enforces both inclusive Stripe ceilings without limiting Coinbase', async () => {
+    const env = makeEnv()
+    const now = new Date('2026-12-17T23:59:59Z')
+    expect(await reserveDailySpend(env, now, 500_000_001n)).toBeNull()
+    expect(await reserveDailySpend(env, now, 500_000_000n)).toBe(0n)
+    expect(await reserveDailySpend(env, now, 200_000_000n)).toBe(500_000_000n)
+    expect(await reserveDailySpend(env, now, 500_000_000n)).toBe(700_000_000n)
+    expect(await reserveDailySpend(env, now, 1n)).toBeNull()
+    expect(await reserveDailySpend(env, now, 501_000_000n, 'coinbase')).toBe(0n)
+    expect(await reserveDailySpend(env, new Date(now.getTime()+1000), 500_000_000n)).toBe(0n)
+  })
+
   it('refuses a reservation that would exceed the daily cap (returns null, no advance)', async () => {
     const env = makeEnv({ extra: { STRIPE_FULFILLMENT_DAILY_CAP_USD: '200' } as any })
     const now = new Date(Date.UTC(2026, 6, 12))
@@ -605,7 +617,7 @@ describe('handleStripeWebhookEvent: tiered funders', () => {
     vi.spyOn(alerts, 'alertSinkConfigured').mockReturnValue(true)
     const alert = vi.spyOn(alerts, 'sendAlert').mockResolvedValue(true)
     await seed(env, validBefore)
-    await reserveDailySpend(env, now, 120_000_000n)
+    for (const value of [500_000_000n, 500_000_000n, 200_000_000n]) await reserveDailySpend(env, now, value)
     const result = await handleStripeWebhookEvent(env, evt('only-payout'), now)
     expect(result.deferred).toBe('daily_cap_reached')
     expect(seen.payBodies).toHaveLength(0)

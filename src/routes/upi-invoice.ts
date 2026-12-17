@@ -60,6 +60,7 @@ import {
   checkStripeDailyHeadroom,
   STRIPE_DAILY_LIMIT_MESSAGE,
   STRIPE_DAILY_LIMIT_REACHED,
+  STRIPE_ORDER_LIMIT,
   reserveDailySpend,
   releaseDailySpend,
 } from './stripe-fulfillment'
@@ -579,6 +580,7 @@ export async function handleUpiResolve(request: Request, env: Env): Promise<Resp
   // already shows as is (see intake_paused above). No quote record is written.
   if (payable && provider === 'stripe_crypto') {
     const headroom = await checkStripeDailyHeadroom(env, new Date(now), BigInt(inv.stablecoinAmountAtomic))
+    if (headroom.orderLimit) return json(422, { error: 'not_payable', ...STRIPE_ORDER_LIMIT })
     if (!headroom.ok) {
       return json(422, {
         error: 'not_payable',

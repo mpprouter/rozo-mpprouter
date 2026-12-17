@@ -1489,6 +1489,17 @@ describe('Stripe alpha invoice lifecycle', () => {
     row().source.txHash = 'confirmed'
     expect((await request()).status).toBe(409)
   })
+  it('rejects a Stripe invoice over the per-order limit before allocating', async () => {
+    const { request, quote } = setup()
+    quote.mockResolvedValueOnce({
+      invoiceKey: key, merchantTitle: 'Test', merchantAccount: 'acct_test', stablecoinAmountAtomic: '500010000',
+      stablecoinAmount: '500.01', fiatCurrency: 'usd', lockFingerprint: 'test-lock', payable: true,
+      validBefore: new Date(now + 3600000).toISOString(),
+    } as any)
+    expect(await (await request()).json()).toMatchObject({ code: 'STRIPE_ORDER_LIMIT_REACHED' })
+    expect(up.calls).toHaveLength(0)
+    expect(intents.creates).toHaveLength(0)
+  })
   it('repairs failed seeding and hides expired instructions', async () => {
     const { env, request } = setup()
     const saved = env.INVOICE_CAPABILITY_ENCRYPTION_KEY
