@@ -21,6 +21,9 @@ import {
   handleStripeWebhookEvent,
   callStripePayInvoice,
 } from '../src/routes/stripe-fulfillment'
+import * as alerts from '../src/utils/alert'
+import { clearCeloRetry, enqueueCeloRetry, listCeloRetries, runCeloRetries } from '../src/routes/celo-retry'
+import { expireStripeCap } from '../src/routes/stripe-fulfillment'
 import { casRead } from '../src/routes/stripe-atomic'
 import { checkoutBacklogKey, stopCheckout } from '../src/routes/checkout-control'
 import {
@@ -48,6 +51,9 @@ function makeDoNamespace() {
     async fetch(req: Request): Promise<Response> {
       const url = new URL(req.url)
       const body: any = await req.json()
+      if (url.pathname === '/scan') {
+        return Response.json({ values: [...store].filter(([k]) => k.startsWith(body.prefix)).map(([, v]) => v) })
+      }
       if (url.pathname === '/read') {
         return Response.json({
           value: store.get(body.key) ?? null,
@@ -389,7 +395,6 @@ describe('handleStripeWebhookEvent', () => {
     expect(summary.deferred).toBe('checkout_paused')
     expect(nonOrderReads(fetchSpy)).toHaveLength(0)
     expect((await loadRec(env, 'cpis_wh')).status).toBe('payout_seen')
-    // This file's DO stub has no /scan; read the index key directly.
     const entry = JSON.parse((await casRead(env, checkoutBacklogKey('stripe_crypto_cpis_wh'))).value!)
     expect(entry).toMatchObject({ provider: 'stripe', ref: 'stripe_crypto_cpis_wh', rozoPaymentId: 'rp-wh' })
   })
@@ -530,9 +535,9 @@ describe('handleStripeWebhookEvent: tiered funders', () => {
   } as Partial<Env>
   const LEGACY = '0x282bE0C42E5c944b0285CEc363117AB077cC084A'
 
-  async function seed(env: Env) {
+  async function seed(env: Env, validBefore?: string) {
     await seedStripeRecord(env, {
-      invoiceKey: 'cpis_tier',
+      invoiceKey: 'cpis_tier', validBefore,
       merchantAccount: 'acct_tier',
       invoiceAmountAtomic: '10000000',
       invoiceCurrency: 'usd',
@@ -568,6 +573,71 @@ describe('handleStripeWebhookEvent: tiered funders', () => {
     })
     return seen
   }
+
+  async function capped(validBefore?: string) {
+    const env = makeEnv({ extra: { CELO_FULFILLMENT_PAUSED: 'off' } })
+    const now = new Date('2026-12-17T10:00:00Z')
+    const seen = upstream(LEGACY)
+    vi.spyOn(alerts, 'alertSinkConfigured').mockReturnValue(true)
+    const alert = vi.spyOn(alerts, 'sendAlert').mockResolvedValue(true)
+    await seed(env, validBefore)
+    await reserveDailySpend(env, now, 120_000_000n)
+    const result = await handleStripeWebhookEvent(env, evt('only-payout'), now)
+    expect(result.deferred).toBe('daily_cap_reached')
+    expect(seen.payBodies).toHaveLength(0)
+    return { env, now, seen, alert }
+  }
+
+  it('queues payout alone, preserves the cap across reschedules and pays once after UTC reset', async () => {
+    const deadline = '2026-12-18T01:00:00Z'
+    const { env, now, seen, alert } = await capped(deadline)
+    await handleStripeWebhookEvent(env, evt('duplicate'), now)
+    await enqueueCeloRetry(env, { provider: 'stripe', ref: evt('x').orderId, eventType: 'payment_payin_completed',
+      reason: 'other hold', rozoPaymentId: 'rp-tier' }, now)
+    expect(alert).toHaveBeenCalledTimes(1)
+    expect(String(alert.mock.calls[0][1])).toContain(deadline)
+    expect(String(alert.mock.calls[0][1])).toContain('10.00')
+    const reset = new Date('2026-12-18T00:00:00Z')
+    const drive = vi.fn(async () => handleStripeWebhookEvent(env, evt('retry'), reset))
+    await runCeloRetries(env, drive, new Date('2026-12-17T16:00:00Z'), expireStripeCap)
+    expect(drive).not.toHaveBeenCalled()
+    expect((await listCeloRetries(env))[0].nextAt).toBe(reset.toISOString())
+    await runCeloRetries(env, drive, reset, expireStripeCap)
+    await handleStripeWebhookEvent(env, evt('late'), reset)
+    expect(seen.payBodies).toHaveLength(1)
+    expect(await listCeloRetries(env)).toEqual([])
+    expect(await readDailySpentAtomic(env, reset)).toBe(10_000_000n)
+  })
+
+  it('repairs a lost queue on an expired payout replay without paying', async () => {
+    const { env, seen } = await capped('2026-12-17T15:00:00Z')
+    await clearCeloRetry(env, evt('x').orderId)
+    const at = new Date('2026-12-18T01:00:00Z')
+    await handleStripeWebhookEvent(env, evt('redelivery'), at)
+    expect(await listCeloRetries(env)).toHaveLength(1)
+    await runCeloRetries(env, vi.fn(), at, expireStripeCap)
+    expect((await loadRec(env, 'cpis_tier')).status).toBe('manual_review')
+    expect(seen.payBodies).toHaveLength(0)
+  })
+
+  it.each(['2026-12-17T15:00:00Z', undefined])('stops at deadline %s and retries failed manual alerts', async deadline => {
+    const { env, seen, alert } = await capped(deadline)
+    const drive = vi.fn()
+    const at = new Date('2026-12-17T15:00:00Z')
+    alert.mockResolvedValueOnce(false)
+    await runCeloRetries(env, drive, at, expireStripeCap)
+    expect(await listCeloRetries(env)).toHaveLength(1)
+    expect(Date.parse((await listCeloRetries(env))[0].nextAt)).toBeGreaterThan(at.getTime())
+    at.setUTCMinutes(6)
+    await runCeloRetries(env, drive, at, expireStripeCap)
+    await runCeloRetries(env, drive, at, expireStripeCap)
+    expect(alert).toHaveBeenCalledTimes(3)
+    expect(String(alert.mock.calls[2][1])).toContain('Manual review')
+    expect(await listCeloRetries(env)).toEqual([])
+    expect((await loadRec(env, 'cpis_tier')).status).toBe('manual_review')
+    expect(drive).not.toHaveBeenCalled()
+    expect(seen.payBodies).toHaveLength(0)
+  })
 
   it('flag off: legacy pay body (no expected_funder), legacy balance address', async () => {
     const env = makeEnv()

@@ -6,7 +6,7 @@
 import type { Env } from '../index'
 import { baseLinkIdOf } from '../mpp/contract-variant'
 import { fetchRozoPaymentById, loadRecord, settleCoinbaseEvent } from './webhook'
-import { handleStripeWebhookEvent, invoiceKeyFromOrderId, loadStripeRecordForStatus } from './stripe-fulfillment'
+import { expireStripeCap, handleStripeWebhookEvent, invoiceKeyFromOrderId, loadStripeRecordForStatus } from './stripe-fulfillment'
 import { PAYIN_LIKE } from './checkout-control-admin'
 import { runCeloRetries, type CeloRetryEntry, type CeloRetryRunResult } from './celo-retry'
 
@@ -110,7 +110,7 @@ async function redriveOnce(
 /** Cron entry point (2-minute cron). Never throws. */
 export async function sweepCeloRetries(env: Env, now: Date = new Date()): Promise<CeloRetryRunResult[]> {
   try {
-    return await runCeloRetries(env, redriveCeloEntry, now)
+    return await runCeloRetries(env, redriveCeloEntry, now, expireStripeCap)
   } catch (err) {
     console.warn(`[celo-retry] run failed: ${err instanceof Error ? err.message : String(err)}`)
     return []
