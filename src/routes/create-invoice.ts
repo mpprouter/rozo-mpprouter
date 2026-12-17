@@ -4851,6 +4851,7 @@ export async function handleStripeCreateInvoice(
   // instead. (P1-1)
   try {
     await seedStripeRecord(env, {
+      validBefore: invoice.validBefore,
       invoiceKey: invoice.invoiceKey,
       merchantAccount: invoice.merchantAccount,
       invoiceAmountAtomic: invoice.stablecoinAmountAtomic,

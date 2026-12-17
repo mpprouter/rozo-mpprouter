@@ -50,6 +50,7 @@ export interface CeloRetryEntry {
   firstAt: string
   nextAt: string
   attempts: number
+  stripeCap?: { amount: string; validBefore: string | null; resetAt: number }
   lastReason: string | null
 }
 
@@ -74,6 +75,38 @@ function parseEntry(raw: string | null): CeloRetryEntry | null {
   }
 }
 
+// Claim each notification separately. A failed delivery releases the claim,
+// and a crashed sender leaves a short lease instead of silencing the order.
+export async function notifyStripeCap(
+  env: Env, entry: Pick<CeloRetryEntry, 'ref' | 'rozoPaymentId' | 'stripeCap'>, expired: boolean,
+): Promise<boolean> {
+  const cap = entry.stripeCap
+  if (!cap || !alertSinkConfigured(env)) return false
+  const key = `stripe-cap-alert:${expired ? 'expired' : 'held'}:${entry.ref}`
+  const now = Date.now()
+  const lease = String(now + 2 * MIN)
+  try {
+    const state = await casUpdate<string>(env, key, raw => {
+      if (raw === 'sent' || Number(raw) > now) return { op: 'noop', result: raw ?? '' }
+      return { op: 'set', value: lease, result: 'claimed' }
+    })
+    if (state !== 'claimed') return state === 'sent'
+    const sent = await sendAlert(env, redactForAlert([
+      '[MPP Router] Stripe daily cap reached, customer already paid',
+      `Order: ${entry.rozoPaymentId ?? 'unknown'} (Stripe …${entry.ref.slice(-4)}), ${cap.amount} USDC`,
+      `valid_before: ${cap.validBefore ?? 'unknown'}`,
+      expired ? 'Deadline reached or missing. Automatic payment stopped. Manual review required.'
+        : 'Retry at UTC midnight only if still valid. Check orders expiring before reset now.',
+    ].join('\n'))).catch(() => false)
+    await casUpdate(env, key, raw => raw === lease
+      ? { op: 'set', value: sent ? 'sent' : '', result: true }
+      : { op: 'noop', result: false })
+    return sent
+  } catch {
+    return false
+  }
+}
+
 /**
  * Add or reschedule a Celo deferral. Keeps the first-seen time (the 3 h clock),
  * never downgrades a payout event to a payin event, and schedules the next
@@ -81,7 +114,7 @@ function parseEntry(raw: string | null): CeloRetryEntry | null {
  */
 export async function enqueueCeloRetry(
   env: Env,
-  entry: { provider: CeloRetryProvider; ref: string; rozoPaymentId: string | null; eventType: string; reason: string },
+  entry: { provider: CeloRetryProvider; ref: string; rozoPaymentId: string | null; eventType: string; reason: string; stripeCap?: CeloRetryEntry['stripeCap'] },
   now: Date = new Date(),
 ): Promise<boolean> {
   const at = now.toISOString()
@@ -89,13 +122,23 @@ export async function enqueueCeloRetry(
     await casUpdate<true>(env, celoRetryKey(entry.ref), (raw) => {
       const prev = parseEntry(raw)
       const attempts = prev ? prev.attempts + 1 : 0
+      const stripeCap = entry.reason === 'daily_cap_reached' && entry.stripeCap
+        ? entry.stripeCap : prev?.stripeCap ?? entry.stripeCap
+      let retryAt = now.getTime() + CELO_RETRY_DELAY_MS(attempts)
+      if (stripeCap) {
+        const deadline = Date.parse(stripeCap.validBefore ?? '')
+        if (stripeCap.resetAt > now.getTime()) retryAt = Math.min(retryAt, stripeCap.resetAt)
+        if (deadline > now.getTime()) retryAt = Math.min(retryAt, deadline)
+        else if (!prev?.stripeCap) retryAt = now.getTime()
+      }
       const next: CeloRetryEntry = {
+        stripeCap,
         provider: entry.provider,
         ref: entry.ref,
         rozoPaymentId: entry.rozoPaymentId ?? prev?.rozoPaymentId ?? null,
         eventType: prev?.eventType === 'payment_payout_completed' ? prev.eventType : entry.eventType,
         firstAt: prev?.firstAt ?? at,
-        nextAt: new Date(now.getTime() + CELO_RETRY_DELAY_MS(attempts)).toISOString(),
+        nextAt: new Date(retryAt).toISOString(),
         attempts,
         lastReason: entry.reason.slice(0, 200),
       }
@@ -108,7 +151,9 @@ export async function enqueueCeloRetry(
       await sendAlert(
         env,
         redactForAlert(
-          `[MPP Router] ⚠️ Celo payin deferred but NOT queued for retry: ${entry.provider} ${entry.ref} (Rozo ${entry.rozoPaymentId ?? 'unknown'}). ` +
+          entry.stripeCap
+            ? `[MPP Router] Stripe daily cap, customer already paid, retry queue FAILED. Order ${entry.rozoPaymentId}, ${entry.stripeCap.amount} USDC, valid_before ${entry.stripeCap.validBefore ?? 'unknown'}. Manual review required.`
+            : `[MPP Router] ⚠️ Celo payin deferred but NOT queued for retry: ${entry.provider} ${entry.ref} (Rozo ${entry.rozoPaymentId ?? 'unknown'}). ` +
             'Nothing was paid. Re-drive it by hand (resend the webhook) once the payin block is finalized.',
         ),
       ).catch(() => false)
@@ -168,6 +213,7 @@ export async function runCeloRetries(
   env: Env,
   redrive: CeloRedrive,
   now: Date = new Date(),
+  expireCap?: (env: Env, entry: CeloRetryEntry) => Promise<boolean>,
 ): Promise<CeloRetryRunResult[]> {
   const out: CeloRetryRunResult[] = []
   let entries: CeloRetryEntry[]
@@ -192,8 +238,30 @@ export async function runCeloRetries(
 
   for (const entry of due.slice(0, CELO_RETRY_MAX_PER_RUN)) {
     try {
+      if (entry.stripeCap) {
+        if (!(Date.parse(entry.stripeCap.validBefore ?? '') > nowMs)) {
+          const delivered = await expireCap?.(env, entry)
+          if (!delivered) await enqueueCeloRetry(env, { ...entry, reason: 'manual alert pending' }, now)
+          const cleared = delivered && await clearCeloRetry(env, entry.ref, entry)
+          out.push({ ref: entry.ref, outcome: cleared ? 'gave_up' : 'still_deferred' })
+          continue
+        }
+        const sent = await notifyStripeCap(env, entry, false)
+        if (entry.stripeCap.resetAt > nowMs) {
+          await casUpdate(env, celoRetryKey(entry.ref), raw => {
+            const cur = parseEntry(raw)
+            if (!cur?.stripeCap || cur.attempts !== entry.attempts || cur.nextAt !== entry.nextAt)
+              return { op: 'noop', result: false }
+            cur.nextAt = new Date(Math.min(cur.stripeCap.resetAt, Date.parse(cur.stripeCap.validBefore!),
+              sent ? Infinity : nowMs + 2 * MIN)).toISOString()
+            return { op: 'set', value: JSON.stringify(cur), result: true }
+          })
+          out.push({ ref: entry.ref, outcome: 'still_deferred' })
+          continue
+        }
+      }
       const first = Date.parse(entry.firstAt)
-      const expired = Number.isFinite(first) && nowMs - first > CELO_RETRY_MAX_AGE_MS
+      const expired = !entry.stripeCap && Number.isFinite(first) && nowMs - first > CELO_RETRY_MAX_AGE_MS
       // Always re-drive first, even past the 3 h limit: the settle path re-runs
       // the gate and pays only through the idempotent machinery, so a payin
       // that finalized while Celo was paused (the queue does not age while
@@ -201,6 +269,10 @@ export async function runCeloRetries(
       // after resume instead of being dropped unchecked.
       const eventId = `celo-retry:${entry.ref}:${entry.attempts + 1}:${crypto.randomUUID()}`
       const summary = await redrive(env, entry, eventId)
+      if (summary?.deferred === 'daily_cap_reached' && summary.celoQueued === true) {
+        out.push({ ref: entry.ref, outcome: 'still_deferred' })
+        continue
+      }
       const stillDeferred = summary?.deferred === 'celo_finality'
       const keep = summary?.deferred === 'rozo_unreadable' || summary?.celoRetryKeep === true
       if ((stillDeferred || keep) && expired) {

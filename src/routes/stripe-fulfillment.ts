@@ -38,7 +38,7 @@ import {
   reportDeliveredToRozo,
 } from './webhook'
 import { celoGateAlertText, celoSettlementGate } from './celo-finality'
-import { enqueueCeloRetry } from './celo-retry'
+import { enqueueCeloRetry, notifyStripeCap, type CeloRetryEntry } from './celo-retry'
 import { DELIVERED_MAX_ATTEMPTS } from './coinbase-sweep'
 import { alertSinkConfigured, sendAlert } from '../utils/alert'
 import { redactForAlert } from '../utils/alert-redaction'
@@ -123,6 +123,8 @@ export type StripeRouterStatus =
   | 'claimed_by_other_channel'
 
 export interface StripeFulfillmentRecord {
+  validBefore?: string
+  dailyCapDeferred?: boolean
   provider: 'stripe_crypto'
   invoiceKey: string // cpis_*
   orderId: string // stripe_crypto_cpis_*
@@ -310,6 +312,7 @@ export async function seedStripeRecord(
     invoiceAmountAtomic: string
     invoiceCurrency: string
     lockFingerprint: string
+    validBefore?: string | null
     stripeUrl: string
     rozoPaymentId: string | null
   },
@@ -327,6 +330,10 @@ export async function seedStripeRecord(
   const indexed = await indexStripeSession(env, args.stripeUrl, args.invoiceKey)
   await updateStripeRecord<true>(env, args.invoiceKey, orderId, (rec) => {
     // Fill only missing lock fields; never overwrite values already locked.
+    if (args.validBefore && Number.isFinite(Date.parse(args.validBefore)) &&
+        (!rec.validBefore || Date.parse(args.validBefore) < Date.parse(rec.validBefore))) {
+      rec.validBefore = args.validBefore
+    }
     rec.merchantAccount = rec.merchantAccount ?? args.merchantAccount
     rec.invoiceAmountAtomic = rec.invoiceAmountAtomic ?? args.invoiceAmountAtomic
     rec.invoiceCurrency = rec.invoiceCurrency ?? args.invoiceCurrency
@@ -888,7 +895,7 @@ export async function handleStripeWebhookEvent(
   // transform), so we claim first, call outside, then finalize with a second
   // CAS keyed off the claim.
   type Claim =
-    | { kind: 'claimed'; invoiceAtomic: string }
+    | { kind: 'claimed' | 'cap_expired'; invoiceAtomic: string; validBefore?: string; paymentId: string | null }
     | { kind: 'terminal'; status: StripeRouterStatus }
     | { kind: 'in_flight' }
     | { kind: 'ignored'; eventType: string }
@@ -971,11 +978,16 @@ export async function handleStripeWebhookEvent(
       return { rec, result: { kind: 'manual_review', reason: 'invoice_unmeasurable' } }
     }
 
+    // An expired cap hold belongs to the manual handoff, even on webhook replay.
+    if (rec.dailyCapDeferred && !(Date.parse(rec.validBefore ?? '') > now.getTime())) {
+      return { rec, result: { kind: 'cap_expired', invoiceAtomic: invoiceAtomic.toString(), validBefore: rec.validBefore, paymentId: rec.rozoPaymentId } }
+    }
+
     // CLAIM: transition to provider_paying inside this same CAS. From here the
     // record is the durable in-flight guard; a concurrent event re-running this
     // transform sees provider_paying and returns { in_flight }.
     rec.status = 'provider_paying'
-    return { rec, result: { kind: 'claimed', invoiceAtomic: invoiceAtomic.toString() } }
+    return { rec, result: { kind: 'claimed', invoiceAtomic: invoiceAtomic.toString(), validBefore: rec.validBefore, paymentId: rec.rozoPaymentId } }
   })
 
   // Non-claim outcomes return immediately (record already persisted by the CAS).
@@ -1002,6 +1014,27 @@ export async function handleStripeWebhookEvent(
 
   // ── We hold the claim. From here we own the single in-flight slot. ──────────
   const invoiceAtomic = BigInt(claim.invoiceAtomic)
+  const capClaim = claim
+  async function queueCapHold() {
+    const entry = {
+      provider: 'stripe' as const, ref: orderId, rozoPaymentId: capClaim.paymentId,
+      eventType: input.eventType, reason: 'daily_cap_reached',
+      stripeCap: {
+        amount: fmtAtomicUsd(capClaim.invoiceAtomic)!, validBefore: capClaim.validBefore ?? null,
+        resetAt: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1),
+      },
+    }
+    const queued = await enqueueCeloRetry(env, entry, now)
+    if (!queued) {
+      await forgetWebhookEvent(env, input.eventId)
+      return { ok: false, deferred: 'daily_cap_reached', retryQueueFailed: true }
+    }
+    await notifyStripeCap(env, entry, false)
+    return { ok: true, deferred: 'daily_cap_reached', provider: 'stripe_crypto', celoQueued: true }
+  }
+  // A previous queue write may have failed. Rebuild the handoff before
+  // acknowledging an expired redelivery, without acquiring a payment claim.
+  if (claim.kind === 'cap_expired') return queueCapHold()
 
   // Safety net (2026-09-17 incident, cpis_1UGa8x…Gzep): every step below runs
   // inline in the webhook request. If anything THROWS after the claim, the
@@ -1198,7 +1231,7 @@ export async function handleStripeWebhookEvent(
       kind: 'daily_cap_reached',
       detail: { invoice: invoiceAtomic.toString() },
     })
-    return { ok: true, deferred: 'daily_cap_reached', provider: 'stripe_crypto' }
+    return queueCapHold()
   }
   dailyReserved = true
 
@@ -1400,6 +1433,7 @@ async function releaseClaim(
     // Only step down from the claim we hold; never clobber a terminal state.
     if (rec.status === 'provider_paying') {
       rec.status = releaseTo
+      if (event.kind === 'daily_cap_reached') rec.dailyCapDeferred = true
       if (releaseTo === 'failed_insufficient_balance') {
         rec.failureReason = 'funder available < invoice'
       }
@@ -1408,6 +1442,22 @@ async function releaseClaim(
     rec.events.push({ kind: event.kind, at: nowIso, detail: event.detail })
     return { rec, result: true }
   })
+}
+
+// Serialize expiry against webhook claims. Never report a paid or submitted
+// invoice as unpaid. Retry the notification if delivery failed after the CAS.
+export async function expireStripeCap(env: Env, entry: CeloRetryEntry): Promise<boolean> {
+  const key = invoiceKeyFromOrderId(entry.ref)
+  const reason = 'Stripe daily cap: deadline reached or unknown'
+  const notify = await updateStripeRecord<boolean>(env, key, entry.ref, (rec) => {
+    if (rec.status === 'provider_paying') throw new Error('Stripe claim in progress')
+    if (rec.dailyCapDeferred && ['payout_seen', 'payin_seen', 'rozo_payment_created'].includes(rec.status)) {
+      rec.status = 'manual_review'
+      rec.failureReason = reason
+    }
+    return { rec, result: rec.status === 'manual_review' && rec.failureReason === reason }
+  })
+  return !notify || notifyStripeCap(env, entry, true)
 }
 
 // Finalize a held claim to a definite outcome state. Atomic via CAS. Never
