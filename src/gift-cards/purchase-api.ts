@@ -477,25 +477,21 @@ export class PurchaseLedger {
    * with only a log line (2026-12-16).
    */
   private async watchPinned(p: ApprovedProduct, reason: string | null) {
-    const key = 'pcat-watch:' + p.product_id
-    const was = await this.store.get<{ n: number; since: number; told: boolean; probed?: number }>(key)
-    if (!reason) {
-      if (!was) return
-      await this.store.delete(key)
-      if (was.told) await this.tell(`Gift card ${p.product_id} can be read from the supplier again. It was refused since ${iso(was.since)}.`)
-      return
-    }
-    const next = { n: (was?.n ?? 0) + 1, since: was?.since ?? now(), told: was?.told ?? false, probed: was?.probed }
-    const probe = reason === 'http_403' && (next.probed ?? 0) + EGRESS_PROBE_INTERVAL_MS <= now()
-    if (probe) next.probed = now()
-    const tell = !next.told && next.n >= 2
-    if (tell) next.told = true
-    await this.store.put(key, next)
-    if (probe) {
-      const r = await compareEgress(this.env.GIFT_CARDS as never, p.product_id)
-      console.log('[gift-egress] ' + JSON.stringify({ product_id: p.product_id, ...(r ?? { probe: 'failed' }) }))
-    }
-    if (tell) await this.tell(`⚠️ Gift card ${p.product_id} cannot be sold: the supplier refuses to describe it (${reason}), ${next.n} reads in a row since ${iso(next.since)}.\nBuyers cannot get a price. No paid order is affected by this message.`)
+    const key = 'pcat-watch:' + p.product_id, t = now()
+    const { text, probe } = await this.store.transaction(async tx => {
+      const was = await tx.get<{ n: number; since: number; told: boolean; probed?: number }>(key)
+      if (!reason) {
+        if (was) await tx.delete(key)
+        return { text: was?.told ? `Gift card ${p.product_id} can be read from the supplier again. It was refused since ${iso(was.since)}.` : '', probe: false }
+      }
+      const n = (was?.n ?? 0) + 1, since = was?.since ?? t, tell = !was?.told && n >= 2
+      const probe = reason === 'http_403' && (was?.probed ?? 0) + EGRESS_PROBE_INTERVAL_MS <= t
+      await tx.put(key, { n, since, told: !!was?.told || tell, probed: probe ? t : was?.probed ?? 0 })
+      return { text: tell ? `⚠️ Gift card ${p.product_id} cannot be sold: the supplier refuses to describe it (${reason}), ${n} reads in a row since ${iso(since)}.\nBuyers cannot get a price. No paid order is affected by this message.` : '', probe }
+    })
+    // Not awaited: the buyer's request must not wait for either. Neither throws.
+    if (text) void this.tell(text)
+    if (probe) void compareEgress(this.env.GIFT_CARDS as never, p.product_id).then(r => console.log('[gift-egress] ' + JSON.stringify({ product_id: p.product_id, ...(r ?? { probe: 'failed' }) })))
   }
   /** One unit of a per UTC day supplier budget. */
   private spend(prefix: string, limit: number): Promise<boolean> {

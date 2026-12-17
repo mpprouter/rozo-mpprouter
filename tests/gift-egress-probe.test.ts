@@ -42,7 +42,7 @@ describe('US egress probe', () => {
 describe('refused card alert', () => {
   const setup = () => {
     const m = new Map<string, any>()
-    const store = { get: async (k: string) => m.get(k), put: async (k: string, v: any) => { m.set(k, structuredClone(v)) }, delete: async (k: string) => m.delete(k) }
+    const store: any = { get: async (k: string) => m.get(k), put: async (k: string, v: any) => { m.set(k, structuredClone(v)) }, delete: async (k: string) => m.delete(k), transaction: async (f: any) => f(store) } as any
     const led = new PurchaseLedger({ store, env: {} } as any) as any
     const told: string[] = []
     led.tell = async (t: string) => { told.push(t) }
