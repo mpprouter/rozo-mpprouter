@@ -43,6 +43,9 @@ export interface GiftEnv {
   // Second supplier account (supplier-account.ts) and the product ids it serves.
   BITREFILL_US_API_KEY?: string
   GIFT_SUPPLIER_US_PRODUCTS?: string
+  // Exactly "true" to enable: second account as backup, and the pinned card check.
+  GIFT_SUPPLIER_FALLBACK_ENABLED?: string
+  GIFT_PINNED_SWEEP_ENABLED?: string
   // Passkey claim mode (passkey-claim.ts). Every name is default off.
   GIFT_PILOT_PASSKEY_NEW_ORDERS?: string
   GIFT_PILOT_PASSKEY_CLAIM_ENABLED?: string
