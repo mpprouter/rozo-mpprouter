@@ -121,6 +121,7 @@ export type FunderOrder = {
   funding_verified?: boolean; paid_amount?: string
   payout?: { status: 'none' | 'started' | 'completed'; tx_hash?: string }
   supplier_settlement?: 'none' | 'paying' | 'paid' | 'unknown'
+  openai_confirmed?: true
   case_reason?: string; reconcile_stage?: 'payment_open' | 'settlement' | 'delivery'
   evidence_since?: number
   /** When the payment was confirmed, and when ops were told that the card is late (once). */
@@ -214,6 +215,11 @@ export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, offer
   if (offer.ln) out.lightning = ['BTC']
   for (const c of offer.alpha ?? []) (out[c.chainId] ??= []).push(c.tokenSymbol)
   return out
+}
+
+// A fee added to the transfer amount cannot be passed off as a wallet gas payment.
+function faceValueOffer(offer: Offer): Offer {
+  return { ...offer, alpha: offer.alpha?.filter(s => { const c = alphaCoin(s); return c && c.feeBps === 0n && c.minFee === 0n }) }
 }
 
 /** A TRON or TON payment is booked on an ordinary Base USDC order. */
@@ -402,6 +408,7 @@ export class PurchaseLedger {
   }
   /** Pinned: GIFT_PURCHASE_PRODUCTS. Open catalog: the switch (pinned rules win for pinned ids). */
   private purchasable(p: ApprovedProduct): boolean {
+    if (p.product_id === 'openai-usa' && this.env.GIFT_OPENAI_US_APPROVED !== 'true') return false
     return p.brand === 'OPEN' ? openCatalogEnabled(this.env) && !openCatalogDenylist(this.env).has(p.product_id) : purchaseProductIds(this.env).has(p.product_id)
   }
   private async catalogAllowed(ctx: Ctx): Promise<Response | null> {
@@ -719,6 +726,7 @@ export class PurchaseLedger {
     const packages = d?.detail.packages ?? []
     const max = pilotConfig(this.env)?.maxFaceAtomic
     const purchasable = packages.filter(x => p.face_currency !== 'USD' || max === undefined || parseUsdcAtomic(x.face_amount) <= max)
+    if (productId === 'openai-usa') offer = faceValueOffer(offer)
     const sources = allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, offer)
     const source = {
       type: 'object', required: ['chainId', 'tokenSymbol'], additionalProperties: false,
@@ -792,6 +800,7 @@ export class PurchaseLedger {
   private quoteView(q: Quote, status: 'payable' | 'indicative', extra: Record<string, unknown> = {}) {
     const coin = alphaCoin(q.source), networkFee = coin ? alphaNetworkFee(coin, parseUsdcAtomic(q.pricing.total)) : 0n
     return {
+      ...status === 'payable' && q.product_id === 'openai-usa' && { requires_openai_us_confirmation: true },
       quote_id: q.quote_id, status, product_id: q.product_id, package_id: q.custom ? null : q.package_id, ...q.custom && { amount_type: 'custom' },
       face: q.face, supplier: { amount: q.pricing.supplier, currency: 'USDC' },
       service_fee: { amount: q.pricing.fee, currency: 'USDC', bps: q.pricing.fee_bps },
@@ -829,6 +838,15 @@ export class PurchaseLedger {
     let product = products.find(p => p.product_id === b.product_id)
     if (!product) { const o = await this.openListed(b.product_id); if (o) product = openProductOf(o) }
     if (!product) return perr(422, 'INPUT_REQUIRED', { fields: ['product_id'], allowed: { product_id: products.map(p => p.product_id) } })
+    // A new selection supersedes the previous consent even if the supplier is slow or refuses it.
+    const current = product.product_id === 'openai-usa' ? 'openai-review:' + ctx.owner : null
+    const generation = crypto.randomUUID()
+    const previous = current ? await this.store.transaction(async tx => {
+      const prior = await tx.get<string>(current)
+      await tx.put(current, 'pending:' + generation)
+      return prior
+    }) : null
+    if (current) offer = faceValueOffer(offer)
     const src = await this.checkSource(b.source, offer)
     if (!src.ok) return perr(422, 'UNSUPPORTED_SOURCE', { fields: ['source'], allowed: allowedSources(this.env as GiftEnv & { NATIVE_SOURCES?: string }, offer) })
     const source = src.source, packageId = byFace ? '' : b.package_id as string
@@ -874,6 +892,16 @@ export class PurchaseLedger {
     // ZEC: the bill must outlive the price lock plus confirmations, so an older
     // open bill is replaced instead of shared.
     const zec = isZec(source), alpha = !!alphaCoin(source)
+    // Cross-chain stables can add bridge costs to exactOut. Do not reserve an invoice or
+    // present a payable price if the source transfer cannot match the requested face.
+    const stable = source.tokenSymbol === 'USDC' || source.tokenSymbol === 'USDT'
+    if (current && stable && !alpha && !(source.chainId === '8453' && source.tokenSymbol === 'USDC')) {
+      const projected = funderPrecheck(this.env, parseUsdcAtomic(pick.face_amount))
+      if (!projected.ok) return this.indicative(product, pickId, pick.face_amount, source, 'purchase_paused', isCustom)
+      const estimate = await (await import('../routes/bitrefill-invoice')).estimateNativeSource(this.env as never, source, pick.face_amount, projected.funder)
+      if (!estimate || exactDecimal(estimate) !== exactDecimal(pick.face_amount))
+        return this.indicative(product, pickId, pick.face_amount, source, 'source_unavailable', isCustom)
+    }
     const minLife = zec ? (await import('../routes/create-invoice')).zecMinLinkLifeMs('custody') : PURCHASE_SETTLEMENT_MARGIN_MS + (alpha ? ALPHA_MIN_PAY_WINDOW_MS : PURCHASE_MIN_PAY_WINDOW_MS)
     const attempt = await this.openInvoice(ctx.owner, buyer.wallet, product, pick, zec || alpha ? minLife + ZEC_ORDER_WINDOW_MS : minLife)
     if (attempt === 'rate') return perr(429, 'RATE_LIMITED', {}, { 'Retry-After': '3600' })
@@ -888,6 +916,9 @@ export class PurchaseLedger {
     const pricedFunder = funderPrecheck(this.env, invAtomic)
     if (!pricedFunder.ok) return this.indicative(product, pickId, pick.face_amount, source, 'purchase_paused', isCustom)
     const fee = computeServiceFeeAtomic(invAtomic, BITREFILL_FEE_BPS)
+    if (current && (product.face_currency !== 'USD' || invAtomic !== parseUsdcAtomic(pick.face_amount) || fee !== 0n ||
+      (alphaCoin(source) && alphaNetworkFee(alphaCoin(source)!, invAtomic) !== 0n)))
+      return this.indicative(product, pickId, pick.face_amount, source, 'supplier_unavailable', isCustom)
     const pricing: Pricing = { supplier: formatUsdcAtomic(invAtomic), fee: formatUsdcAtomic(fee), fee_bps: BITREFILL_FEE_BPS, total: formatUsdcAtomic(invAtomic + fee) }
     // XLM's own per-order cap also binds (the lower of it and the gift caps).
     if (isStellarXlm(source.chainId, source.tokenSymbol) && invAtomic + fee > BigInt(XLM_MAX_USD) * 1_000_000n)
@@ -898,11 +929,15 @@ export class PurchaseLedger {
     const payable = payBy - now() >= PURCHASE_MIN_PAY_WINDOW_MS
     const dedupe = 'pq-src:' + ctx.owner + ':' + attempt.id + ':' + source.chainId + ':' + source.tokenSymbol + (source.stellarWallet ? ':wallet' : source.intent ? ':' + source.intent : '')
     const quote = await this.store.transaction(async tx => {
+      if (current && await tx.get(current) !== 'pending:' + generation) return null
       const prior = await tx.get<string>(dedupe)
       const old = prior ? await tx.get<Quote>('pq:' + prior) : undefined
       // Reuse only a live quote priced at the current fee (a 1% quote from
       // before 2026-12-15 is replaced, not handed out again).
-      if (old && old.expires_at > now() && old.pricing.fee_bps === BITREFILL_FEE_BPS) return old
+      if (old && old.expires_at > now() && old.pricing.fee_bps === BITREFILL_FEE_BPS && (!current || previous === old.quote_id)) {
+        if (current) await tx.put(current, old.quote_id)
+        return old
+      }
       const q: Quote = {
         quote_id: crypto.randomUUID(), owner: ctx.owner, attempt: attempt.id, product_id: product.product_id, package_id: attempt.package_id,
         face: { amount: attempt.face, currency: product.face_currency }, source, pricing, invoice_id: inv.invoice_id, invoice_amount: inv.amount,
@@ -911,8 +946,10 @@ export class PurchaseLedger {
         ...attempt.custom && { custom: true as const },
       }
       await tx.put({ ['pq:' + q.quote_id]: q, [dedupe]: q.quote_id })
+      if (current) await tx.put(current, q.quote_id)
       return q
     })
+    if (!quote) return perr(409, 'REQUOTE_REQUIRED', { reason: 'selection_changed' })
     // Only a native coin is not priced 1:1; the order itself fixes the amount.
     const estimate = isNativeSymbol(source.chainId, source.tokenSymbol) || isStellarXlm(source.chainId, source.tokenSymbol)
       ? await (await import('../routes/bitrefill-invoice')).estimateNativeSource(this.env as never, source, quote.pricing.total, quote.funder) : null
@@ -1030,7 +1067,7 @@ export class PurchaseLedger {
     if (!/^[A-Za-z0-9_-]{8,128}$/.test(key)) return perr(422, 'INPUT_REQUIRED', { fields: ['Idempotency-Key'] })
     const missing = ['quote_id', 'payment_method', 'delivery'].filter(k => absent(b[k]))
     if (missing.length) return perr(422, 'INPUT_REQUIRED', { fields: missing })
-    const extra = Object.keys(b).filter(k => !['quote_id', 'payment_method', 'delivery'].includes(k))
+    const extra = Object.keys(b).filter(k => !['quote_id', 'payment_method', 'delivery', 'openai_us_confirmation'].includes(k))
     const delivery = b.delivery as Record<string, unknown>
     if (extra.length) return perr(422, 'INPUT_REQUIRED', { fields: extra })
     if (typeof b.quote_id !== 'string' || !/^[a-f0-9-]{36}$/.test(b.quote_id)) return perr(422, 'INPUT_REQUIRED', { fields: ['quote_id'] })
@@ -1047,6 +1084,14 @@ export class PurchaseLedger {
     if (delivery.channel !== 'chat') return perr(422, 'INPUT_REQUIRED', { fields: ['delivery'], allowed: { delivery: [{ channel: 'chat' }] } })
     const q = await this.store.get<Quote>('pq:' + qid)
     if (!q || q.owner !== ctx.owner) return perr(404, 'NOT_FOUND')
+    const review = q.product_id === 'openai-usa' ? 'openai-review:' + ctx.owner : null
+    if (review && this.env.GIFT_OPENAI_US_APPROVED !== 'true') return perr(503, 'PURCHASE_PAUSED', { reason: 'browse_only' })
+    if (review ? b.openai_us_confirmation !== qid : 'openai_us_confirmation' in b)
+      return perr(422, 'INPUT_REQUIRED', { fields: ['openai_us_confirmation'] })
+    if (review && (await this.store.get(review) !== qid || q.face.currency !== 'USD' ||
+      parseUsdcAtomic(q.face.amount) !== parseUsdcAtomic(q.invoice_amount) || q.pricing.total !== q.pricing.supplier ||
+      parseUsdcAtomic(q.pricing.total) !== parseUsdcAtomic(q.invoice_amount) || parseUsdcAtomic(q.pricing.fee) !== 0n))
+      return perr(409, 'REQUOTE_REQUIRED', { reason: 'selection_changed' })
     // Funder-only precheck before eligibility, slot, capacity or Intents.
     const pre = funderPrecheck(this.env, parseUsdcAtomic(q.invoice_amount))
     if (!pre.ok) return perr(503, 'PURCHASE_PAUSED', { reason: pre.reason })
@@ -1095,6 +1140,7 @@ export class PurchaseLedger {
       // Concurrent confirmations (any entry point) serialize here.
       const byKey = await tx.get<{ fp: string; oid: string }>(idem), byQ = await tx.get<{ fp: string; oid: string }>(byQuote)
       if (byKey || byQ) return { existing: true as const }
+      if (review && await tx.get(review) !== qid) return 'requote' as const
       const a = await tx.get<Attempt>('pinv:' + q.attempt)
       if (!a || a.state !== 'created' || a.order_id || !a.invoice || a.invoice.invoice_id !== q.invoice_id || q.expires_at <= now()) return 'requote' as const
       if (await tx.get('managed-invoice:' + q.invoice_id)) return 'requote' as const
@@ -1115,6 +1161,7 @@ export class PurchaseLedger {
       const tronLast = await holdTron(tx, q.source, t)
       const o: FunderOrder = {
         settlement: 'funder', order_id: crypto.randomUUID(), owner: ctx.owner, wallet: buyer.wallet, created: t, changed: t, state: 'opening',
+        ...review && { openai_confirmed: true as const },
         claim_mode: ctx.kind === 'guest' ? 'guest' : 'passkey', claim_keys: [], quote_id: q.quote_id,
         product: { product_id: product.product_id, brand: brandLabel(product), country: product.billing_country, face_currency: q.face.currency, face_amount: q.face.amount, package_id: q.package_id, ...q.custom && { custom: true as const } },
         selection: a.selection, invoice: a.invoice, pricing: q.pricing, source: q.source, funder: q.funder,
@@ -1230,6 +1277,10 @@ export class PurchaseLedger {
       await this.cancelOpening(o, r.reason)
       return
     }
+    if (o.openai_confirmed && o.source.tokenSymbol === 'USDT' && exactDecimal(r.payment.amount) !== exactDecimal(o.pricing.total)) {
+      await this.cancelOpening(o, 'FACE_AMOUNT_MISMATCH')
+      return
+    }
     const payBy = Math.min(billEnd - PURCHASE_SETTLEMENT_MARGIN_MS, r.expiresAt, orderExpiresAt ?? Infinity)
     if (payBy <= now()) { await this.cancelOpening(o, 'OPTION_EXPIRED'); return }
     await this.update(o.order_id, ['opening'], { state: 'awaiting_payment', rozo_payment_id: rozoPaymentId, payment: r.payment, pay_by: payBy,
@@ -1247,6 +1298,10 @@ export class PurchaseLedger {
       const v = this.verifyCreated(read.row, o)
       if (!v.ok) {
         await this.update(o.order_id, ['opening', 'manual_review'], { state: 'manual_review', case_reason: v.reason, reconcile_stage: undefined })
+        return
+      }
+      if (o.openai_confirmed && !alphaCoin(o.source) && ['USDC', 'USDT'].includes(o.source.tokenSymbol) && exactDecimal(v.payment.amount) !== exactDecimal(o.pricing.total)) {
+        await this.update(o.order_id, ['opening', 'manual_review'], { state: 'manual_review', case_reason: 'FACE_AMOUNT_MISMATCH', reconcile_stage: undefined })
         return
       }
       if (alphaCoin(o.source)) { await this.openAlpha(o, v.payment.rozoPaymentId, v.expiresAt); return }
@@ -1342,6 +1397,11 @@ export class PurchaseLedger {
     const { lookupOrder } = await import('../routes/bitrefill-invoice')
     const read = await lookupOrder(this.env as never, OPENROUTER_APP_ID, (this.env as { ROZO_INTENTS_API_KEY?: string }).ROZO_INTENTS_API_KEY, o.intents_order_id)
     const expireIfDue = async () => { if (o.state === 'awaiting_payment' && now() > o.pay_by! + (isZec(o.source) ? ZEC_SEEN_GRACE_MS : alphaCoin(o.source) ? ALPHA_SEEN_GRACE_MS : 0)) await this.update(o.order_id, ['awaiting_payment'], { state: 'expired' }) }
+    if (o.openai_confirmed && read.state !== 'found' && now() > o.pay_by) {
+      if (now() < o.pay_by + EVIDENCE_TIMEOUT_MS) return
+      await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'PAYIN_EVIDENCE_INCOMPLETE' })
+      return
+    }
     if (read.state === 'error') return
     if (read.state === 'missing') { await expireIfDue(); return }
     const row = read.row, status = String(row?.status ?? row?.payment_status ?? '')
@@ -1369,6 +1429,14 @@ export class PurchaseLedger {
         // Too little to be credited. Asking for the full amount again would be
         // wrong, and the bill will not wait: a person decides.
         await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'UNDERPAID', funding_verified: false, paid_amount: short })
+        return
+      }
+      // Allow Intents time to publish an authoritative expiry. No pay or requote action during the gap.
+      if (o.openai_confirmed && INTENTS_PENDING.has(status) && now() > o.pay_by && now() < o.pay_by + EVIDENCE_TIMEOUT_MS) return
+      if (o.openai_confirmed && now() > o.pay_by &&
+          (!INTENTS_EXPIRED.has(status) || row.source?.txHash || row.source?.confirmedAt ||
+            (!absent(row.source?.amountReceived) && exactDecimal(row.source.amountReceived) !== 0n) || !this.verifyCreated(row, o).ok)) {
+        await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: 'PAYIN_EVIDENCE_INCOMPLETE' })
         return
       }
       if (z && o.payin_seen) await this.update(o.order_id, ['awaiting_payment'], { payin_seen: undefined })
@@ -1399,6 +1467,10 @@ export class PurchaseLedger {
       return
     }
     const paid_amount = decimalString(got)
+    if (o.openai_confirmed && want !== null && got !== want) {
+      await this.update(o.order_id, ['awaiting_payment', 'expired'], { state: 'manual_review', case_reason: got > want ? 'OVERPAID' : 'UNDERPAID', funding_verified: false, paid_amount })
+      return
+    }
     // Upstream accepts a small shortfall and still pays the bill's wallet in
     // full, so the same shortfall may deliver the card (rounded up, so never
     // more than GIFT_SHORTFALL_BPS below the asked amount).

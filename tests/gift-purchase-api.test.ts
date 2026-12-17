@@ -115,7 +115,7 @@ const TRON_ADDRESS = 'T' + 'A'.repeat(33), TON_RAW = '0:' + 'ab'.repeat(32)
 async function fixture(over: Record<string, unknown> = {}) {
   const calls: Record<string, number> = {}
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
-  const bitrefill = { refuse: undefined as undefined | ((account: string, method: string, path: string) => number | 'drop' | undefined), invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string>,
+  const bitrefill = { deliveryMode: 'code', refuse: undefined as undefined | ((account: string, method: string, path: string) => number | 'drop' | undefined), invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string>,
     // Open catalog: list pages by country (gift card filter / exclusion filter), dynamic product details, supplier USDC amounts.
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
@@ -158,14 +158,14 @@ async function fixture(over: Record<string, unknown> = {}) {
         bitrefill.invoiceLines.push(structuredClone(p))
         const value = bitrefill.lineValue ?? (p.package_id !== undefined ? String(b2.packages.find(([id]) => id === p.package_id)![1]) : String(p.value))
         const id = crypto.randomUUID()
-        const supplierAmount = d ? bitrefill.dynamicAmount[d.id] ?? value + '.5' : b2 === VIETNAM ? '4.25' : value + '.5'
+        const supplierAmount = b2 === OPENAI_USA ? bitrefill.dynamicAmount[b2.product] ?? value : d ? bitrefill.dynamicAmount[d.id] ?? value + '.5' : b2 === VIETNAM ? '4.25' : value + '.5'
         const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: d ? d.currency : b2 === VIETNAM ? 'VND' : 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: supplierAmount, amount_base: Number(supplierAmount) * 1e6, decimals: 6, expires_at: new Date(Date.now() + 3600000).toISOString(), status: 'unpaid', address: SINK } }
         bitrefill.invoices.set(id, inv)
         return Response.json({ data: inv })
       }
       const inv = url.pathname.match(/^\/v2\/invoices\/(.+)$/), ord = url.pathname.match(/^\/v2\/orders\/(.+)$/)
       if (inv) { count('bitrefill:invoice-read'); const x = bitrefill.invoices.get(inv[1]); const done = bitrefill.delivered.has(inv[1]); return Response.json({ data: { ...x, status: done ? 'all_delivered' : 'pending', payment: { ...x.payment, status: done ? 'complete' : 'unpaid' } } }) }
-      if (ord) { count('bitrefill:order-read'); const x = [...bitrefill.invoices.values()].find(i => i.orders[0].id === ord[1]); return Response.json({ data: { id: ord[1], invoice: { id: x.id }, product: x.orders[0].product, status: 'delivered', redemption_info: { code: FAKE_CODE } } }) }
+      if (ord) { count('bitrefill:order-read'); const x = [...bitrefill.invoices.values()].find(i => i.orders[0].id === ord[1]); return Response.json({ data: { id: ord[1], invoice: { id: x.id }, product: x.orders[0].product, status: bitrefill.deliveryMode === 'failed' ? 'failed' : 'delivered', redemption_info: bitrefill.deliveryMode === 'empty' ? {} : bitrefill.deliveryMode === 'link' ? { link: 'https://redeem.example.invalid/r/private-fixture' } : { code: FAKE_CODE } } }) }
       return new Response(null, { status: 404 })
     }
     if (url.origin === 'https://intentapiv4.rozo.ai') {
@@ -366,11 +366,13 @@ type F = Awaited<ReturnType<typeof fixture>>
 const step = (ms = 11_000) => at(clock + ms)
 const quoteBody = (b: Brand, source = { chainId: '8453', tokenSymbol: 'USDC' }, pkg = b.pick) => ({ product_id: b.product, package_id: pkg, source })
 const orderBody = (quote_id: string) => ({ quote_id, payment_method: 'wallet', delivery: { channel: 'chat' } })
+const confirmedUS = (id: string) => ({ ...orderBody(id), openai_us_confirmation: id })
 async function buy(f: F, b: Brand, { cred = { jws: SUB } as any, source = { chainId: '8453', tokenSymbol: 'USDC' }, idem = 'idem-' + crypto.randomUUID() } = {}) {
+  if (b.product === OPENAI_USA.product) f.intents.sourceAmount = b.face
   const q = await f.api('POST', '/v1/quotes', { cred, body: quoteBody(b, source) })
   expect(q.status).toBe(200)
   expect(q.json.status).toBe('payable')
-  const o = await f.api('POST', '/v1/orders', { cred, body: orderBody(q.json.quote_id), idem })
+  const o = await f.api('POST', '/v1/orders', { cred, body: b.product === OPENAI_USA.product ? confirmedUS(q.json.quote_id) : orderBody(q.json.quote_id), idem })
   expect(o.status).toBe(201)
   return { q: q.json, o: o.json }
 }
@@ -1288,7 +1290,7 @@ describe('regional Bitrefill whitelist pilot', () => {
   })
   it('production-like OpenAI config: public buyer sees 20..120 under the 120 face cap, larger packages refused, order at fee 0', async () => {
     const f = await fixture({ GIFT_PILOT_MAX_FACE_USD: '120', GIFT_PUBLIC_ORDERS_ENABLED: 'true',
-      GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa,openai-usa',
+      GIFT_OPENAI_US_APPROVED: 'true', GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa,openai-usa',
       GIFT_BITREFILL_PRODUCTS_JSON: JSON.stringify([['NETFLIX', 'US', 'USD', 'netflix-usa'], ['STEAM', 'US', 'USD', 'steam-usa'], ['OPENAI', 'US', 'USD', 'openai-usa']]) })
     await f.bind()
     const catalog = await f.api('GET', '/v1/catalog/openai-usa')
@@ -1300,7 +1302,7 @@ describe('regional Bitrefill whitelist pilot', () => {
     expect(over.status).toBe(422)
     expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)
     const { q, o } = await buy(f, { ...OPENAI_USA, pick: 'openai-usa<&>120', face: '120' })
-    expect(q).toMatchObject({ face: { amount: '120', currency: 'USD' }, supplier: { amount: '120.5' }, service_fee: { amount: '0', bps: 0 }, total: { amount: '120.5' } })
+    expect(q).toMatchObject({ face: { amount: '120', currency: 'USD' }, supplier: { amount: '120' }, service_fee: { amount: '0', bps: 0 }, total: { amount: '120' } })
     expect(o.brand).toBe('OpenAI (US only)')
     expect(f.rowOf(o.order_id).metadata.bitrefill.feeBps).toBe(0)
   })
@@ -1656,17 +1658,137 @@ describe('open gift card catalog (GIFT_OPEN_CATALOG_ENABLED)', () => {
 
 describe('custom face amounts (GIFT_CUSTOM_AMOUNT_ENABLED)', () => {
   const OPENAI_ENV = { GIFT_PILOT_MAX_FACE_USD: '250', GIFT_PUBLIC_ORDERS_ENABLED: 'true',
-    GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa,openai-usa',
+    GIFT_OPENAI_US_APPROVED: 'true', GIFT_PURCHASE_PRODUCTS: 'netflix-usa,steam-usa,openai-usa',
     GIFT_BITREFILL_PRODUCTS_JSON: JSON.stringify([['NETFLIX', 'US', 'USD', 'netflix-usa'], ['STEAM', 'US', 'USD', 'steam-usa'], ['OPENAI', 'US', 'USD', 'openai-usa']]) }
   // Live shape (2026-12-15): fixed packages 20..240 plus a range 15..250 step 5.
   const RANGE = { min: 15, max: 250, step: 5, price_rate: 1 }
   async function openai(over: Record<string, unknown> = {}) {
     const f = await fixture({ ...OPENAI_ENV, GIFT_CUSTOM_AMOUNT_ENABLED: 'true', ...over })
     f.bitrefill.range['openai-usa'] = RANGE
+    f.intents.sourceAmount = '25'
     await f.bind()
     return f
   }
   const faceQuote = (face: unknown, product = 'openai-usa') => ({ product_id: product, face_amount: face, source: { chainId: '8453', tokenSymbol: 'USDC' } })
+
+  it.each(['24.5', '25.5'])('stops before collection if the supplier asks for %s on a $25 card', async price => {
+    const f = await openai()
+    f.bitrefill.dynamicAmount['openai-usa'] = price
+    const r = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
+    expect(r.json).toMatchObject({ status: 'indicative', quote_id: null })
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+  })
+
+  it('requires explicit product approval at both quote and order time, independent of inventory', async () => {
+    const f = await openai({ GIFT_OPENAI_US_APPROVED: undefined })
+    expect((await f.api('GET', '/v1/catalog/openai-usa')).json.purchase_status).toBe('browse_only')
+    expect((await f.api('POST', '/v1/quotes', { body: faceQuote('25') })).json.quote_id).toBeNull()
+    expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)
+    f.env.GIFT_OPENAI_US_APPROVED = 'true'
+    const q = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
+    expect(q.json.requires_openai_us_confirmation).toBe(true)
+    f.env.GIFT_OPENAI_US_APPROVED = 'false'
+    expect((await f.api('POST', '/v1/orders', { body: confirmedUS(q.json.quote_id), idem: crypto.randomUUID() })).status).toBe(503)
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+  })
+
+  it.each(['failed', 'empty', 'link'])('checks the child order before a private claim when new purchases pause (%s)', async mode => {
+    const f = await openai()
+    const { o } = await buy(f, OPENAI_USA)
+    const row = f.rowOf(o.order_id)
+    payin(row); payoutCompleted(row); step()
+    await f.webhook(row)
+    f.env.GIFT_NEW_ORDERS_PAUSED = 'true'
+    f.bitrefill.deliveryMode = mode
+    f.bitrefill.delivered.add(f.order(o.order_id).invoice.invoice_id)
+    step()
+    const read = await f.api('GET', '/v1/orders/' + o.order_id)
+    expect(read.status).toBe(200)
+    expect(read.json.fulfillment_status === 'ready_to_claim').toBe(mode === 'link')
+    expect(read.text).not.toContain('private-fixture')
+    expect(read.text).not.toContain(FAKE_CODE)
+    if (mode === 'link') expect(read.json.next_action.type).toBe('open_owner_claim_page')
+    const list = await f.api('GET', '/v1/orders')
+    expect(list.text).not.toContain('private-fixture')
+    expect(list.text).not.toContain(FAKE_CODE)
+  })
+
+  it.each(['25.05', '25'])('checks cross-chain stablecoin cost before locking an invoice (%s)', async amount => {
+    const f = await openai()
+    f.intents.dryrun = Response.json({ status: 'dryrun', source: { tokenSymbol: 'USDC', amount } })
+    const r = await f.api('POST', '/v1/quotes', { body: { ...faceQuote('25'), source: { chainId: '1', tokenSymbol: 'USDC' } } })
+    expect(r.json.status).toBe(amount === '25' ? 'payable' : 'indicative')
+    expect(f.calls['bitrefill:invoice'] ?? 0).toBe(amount === '25' ? 1 : 0)
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+  })
+
+  it('withholds an unpriced cross-chain USDT route and skips the bridge estimate for Base USDC', async () => {
+    const f = await openai()
+    const r = await f.api('POST', '/v1/quotes', { body: { ...faceQuote('25'), source: { chainId: '1', tokenSymbol: 'USDT' } } })
+    expect(r.json.status).toBe('indicative')
+    expect(f.calls['intents:dryrun']).toBe(1)
+    expect(f.calls['bitrefill:invoice'] ?? 0).toBe(0)
+    const local = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
+    expect(local.json.status).toBe('payable')
+    expect(f.calls['intents:dryrun']).toBe(1)
+  })
+
+  it('withholds payment instructions when the Base transfer includes a surcharge', async () => {
+    const f = await openai()
+    f.intents.sourceAmount = '25.05'
+    const q = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
+    const r = await f.api('POST', '/v1/orders', { body: confirmedUS(q.json.quote_id), idem: crypto.randomUUID() })
+    expect(r.json).toMatchObject({ case_reason: 'FACE_AMOUNT_MISMATCH', next_action: { type: 'contact_support' } })
+    expect(r.json.next_action.payment).toBeUndefined()
+  })
+
+  it.each(['missing', 'pending', 'under', 'over', 'wrongToken', 'wrongChain', 'empty'])('only an evidenced empty expiry allows requoting (%s)', async mode => {
+    const f = await openai()
+    const { o } = await buy(f, OPENAI_USA)
+    const row = f.rowOf(o.order_id)
+    if (mode === 'missing') f.intents.rows.clear()
+    if (mode === 'empty') row.status = 'payment_expired'
+    if (['under', 'over', 'wrongToken', 'wrongChain'].includes(mode)) {
+      payin(row, { received: mode === 'under' ? '19.99' : mode === 'over' ? '21' : '20' })
+      if (mode === 'wrongToken') row.source.tokenSymbol = 'USDT'
+      if (mode === 'wrongChain') row.source.chainId = '1'
+    }
+    at(Date.parse(o.next_action.pay_by) + 60_000)
+    if (mode === 'pending' || mode === 'missing') {
+      expect((await f.api('GET', '/v1/orders/' + o.order_id)).json.next_action.type).toBe('wait')
+      step(16 * 60_000)
+    }
+    const r = await f.api('GET', '/v1/orders/' + o.order_id)
+    expect(r.json.next_action.type).toBe(mode === 'empty' ? 'requote' : 'contact_support')
+  })
+
+  it('requires a new confirmation for a $30 ETH quote, without treating dollars as ETH', async () => {
+    const f = await openai({ NATIVE_SOURCES: 'ETH@8453' })
+    const body = faceQuote('30')
+    const original = await f.api('POST', '/v1/quotes', { body })
+    expect(original.json.total.amount).toBe('30')
+    f.intents.dryrun = Response.json({ status: 'dryrun', source: { tokenSymbol: 'ETH', amount: '0.00941' } })
+    const changed = await f.api('POST', '/v1/quotes', { body: { ...body, source: { chainId: '8453', tokenSymbol: 'ETH' } } })
+    expect(changed.json).toMatchObject({ status: 'payable', total: { amount: '30' }, source_estimate: { amount: '0.00941', currency: 'ETH' } })
+    expect((await f.api('POST', '/v1/orders', { body: confirmedUS(original.json.quote_id), idem: crypto.randomUUID() })).status).toBe(409)
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+  })
+
+  it('binds explicit US eligibility to the latest review and never revives an old confirmation', async () => {
+    const f = await openai()
+    const quote = async (amount: string) => (await f.api('POST', '/v1/quotes', { body: faceQuote(amount) })).json.quote_id
+    const submit = (body: object) => f.api('POST', '/v1/orders', { body, idem: crypto.randomUUID() })
+    const a = await quote('25')
+    expect((await submit(orderBody(a))).status).toBe(422)
+    const b = await quote('30')
+    expect((await submit({ ...orderBody(b), openai_us_confirmation: a })).status).toBe(422)
+    expect((await submit(confirmedUS(a))).status).toBe(409)
+    const again = await quote('25')
+    expect(again).not.toBe(a)
+    expect((await submit(confirmedUS(a))).status).toBe(409)
+    expect(f.calls['intents:create'] ?? 0).toBe(0)
+    expect((await submit(confirmedUS(again))).status).toBe(201)
+  })
 
   it('detail offers the clipped range and a schema with both options', async () => {
     const f = await openai()
@@ -1691,7 +1813,7 @@ describe('custom face amounts (GIFT_CUSTOM_AMOUNT_ENABLED)', () => {
     for (const face of ['15', '25', '250']) {
       const q = await f.api('POST', '/v1/quotes', { body: faceQuote(face) })
       expect(q.status, face).toBe(200)
-      expect(q.json).toMatchObject({ status: 'payable', package_id: null, amount_type: 'custom', face: { amount: face, currency: 'USD' }, supplier: { amount: face + '.5' }, service_fee: { amount: '0', bps: 0 }, total: { amount: face + '.5' } })
+      expect(q.json).toMatchObject({ status: 'payable', package_id: null, amount_type: 'custom', face: { amount: face, currency: 'USD' }, supplier: { amount: face }, service_fee: { amount: '0', bps: 0 }, total: { amount: face } })
       // The supplier invoice is for exactly this value, without a package.
       expect(f.bitrefill.invoiceLines.at(-1)).toEqual({ product_id: 'openai-usa', quantity: 1, value: Number(face) })
       // Release the open invoice so the per-buyer open limit does not interfere.
@@ -1744,22 +1866,23 @@ describe('custom face amounts (GIFT_CUSTOM_AMOUNT_ENABLED)', () => {
     expect(again.json.quote_id).toBe(q.json.quote_id)
     expect(f.calls['bitrefill:invoice']).toBe(1)
     const idem = 'idem-' + crypto.randomUUID()
-    const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem })
+    const o = await f.api('POST', '/v1/orders', { body: confirmedUS(q.json.quote_id), idem })
     expect(o.status).toBe(201)
-    expect(o.json).toMatchObject({ product_id: 'openai-usa', package_id: null, amount_type: 'custom', face: { amount: '25', currency: 'USD' }, total: { amount: '25.5' } })
+    expect(o.json).toMatchObject({ product_id: 'openai-usa', package_id: null, amount_type: 'custom', face: { amount: '25', currency: 'USD' }, total: { amount: '25' } })
     const stored = f.order(o.json.order_id)
     expect(stored.product).toMatchObject({ face_amount: '25', package_id: '', custom: true })
     expect(stored.selection).toEqual({ productId: 'openai-usa', faceValue: '25', faceCurrency: 'USD' })
-    expect(f.rowOf(o.json.order_id).destination.amount).toBe('25.5')
-    const replay = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem })
+    expect(o.json.next_action.payment.amount).toBe('25')
+    expect(f.rowOf(o.json.order_id).destination.amount).toBe('25')
+    const replay = await f.api('POST', '/v1/orders', { body: confirmedUS(q.json.quote_id), idem })
     expect(replay.json.order_id).toBe(o.json.order_id)
     expect(f.calls['bitrefill:invoice']).toBe(1)
     expect(f.calls['intents:create']).toBe(1)
     // A quote for 250 is a separate invoice; the 25 order still reads 25.
     const q250 = await f.api('POST', '/v1/quotes', { body: faceQuote('250') })
-    expect(q250.json).toMatchObject({ status: 'payable', amount_type: 'custom', face: { amount: '250' }, total: { amount: '250.5' } })
+    expect(q250.json).toMatchObject({ status: 'payable', amount_type: 'custom', face: { amount: '250' }, total: { amount: '250' } })
     expect(q250.json.quote_id).not.toBe(q.json.quote_id)
-    expect(f.order(o.json.order_id).invoice.amount).toBe('25.5')
+    expect(f.order(o.json.order_id).invoice.amount).toBe('25')
     // Delivery is read against the frozen value.
     const row = f.rowOf(o.json.order_id)
     payin(row); payoutCompleted(row)
@@ -1786,7 +1909,7 @@ describe('custom face amounts (GIFT_CUSTOM_AMOUNT_ENABLED)', () => {
       const q = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
       expect(q.json.status).toBe('payable')
       change(f)
-      const o = await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
+      const o = await f.api('POST', '/v1/orders', { body: confirmedUS(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })
       expect(o.status).toBe(503)
       expect(o.json).toMatchObject({ error: 'PURCHASE_PAUSED', reason: 'product_unavailable' })
       expect(f.calls['intents:create'] ?? 0).toBe(0)
@@ -1795,7 +1918,7 @@ describe('custom face amounts (GIFT_CUSTOM_AMOUNT_ENABLED)', () => {
     const f = await openai()
     const q = await f.api('POST', '/v1/quotes', { body: faceQuote('25') })
     const reads = f.calls['bitrefill:product']
-    expect((await f.api('POST', '/v1/orders', { body: orderBody(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })).status).toBe(201)
+    expect((await f.api('POST', '/v1/orders', { body: confirmedUS(q.json.quote_id), idem: 'idem-' + crypto.randomUUID() })).status).toBe(201)
     expect(f.calls['bitrefill:product']).toBe(reads + 1)
   })
 
