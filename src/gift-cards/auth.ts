@@ -40,6 +40,9 @@ export interface GiftEnv {
   GIFT_PILOT_SESSION_AUTHORITY?: Fetcher
   GIFT_OPERATOR_PUBLIC_KEY?: string
   BITREFILL_API_KEY?: string
+  // Second supplier account (supplier-account.ts) and the product ids it serves.
+  BITREFILL_US_API_KEY?: string
+  GIFT_SUPPLIER_US_PRODUCTS?: string
   // Passkey claim mode (passkey-claim.ts). Every name is default off.
   GIFT_PILOT_PASSKEY_NEW_ORDERS?: string
   GIFT_PILOT_PASSKEY_CLAIM_ENABLED?: string

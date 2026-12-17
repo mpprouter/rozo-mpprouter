@@ -2552,3 +2552,91 @@ describe('USDT and TRX on TRON, USDT on TON', () => {
     tell.mockRestore()
   })
 })
+
+describe('second supplier account (GIFT_SUPPLIER_US_PRODUCTS)', () => {
+  const US = { GIFT_SUPPLIER_US_PRODUCTS: 'openai-usa, steam-usa', BITREFILL_US_API_KEY: 'synthetic-us-key' }
+  const STEAM = BRANDS.find(x => x.product === 'steam-usa')!, NETFLIX = BRANDS.find(x => x.product === 'netflix-usa')!
+  /** Which key each supplier request carried, oldest first. */
+  const used = (f: F) => f.net.mock.calls.filter((c: any) => String(c[0]).startsWith('https://api.bitrefill.com')).map((c: any) => [new URL(String(c[0])).pathname.split('/')[2], c[1].headers.Authorization === 'Bearer synthetic-us-key' ? 'us' : 'first'])
+  const deliver = async (f: F, orderId: string) => {
+    const row = f.rowOf(orderId)
+    payin(row); payoutCompleted(row); step()
+    await f.webhook(row); step()
+    f.bitrefill.delivered.add(f.order(orderId).invoice.invoice_id)
+    const before = used(f).length; step()
+    const v = (await f.api('GET', '/v1/orders/' + orderId)).json
+    return { v, keys: used(f).slice(before) }
+  }
+  it('a listed card is read, bought and delivered with the second key; others never touch it', async () => {
+    const f = await fixture(US)
+    await f.bind()
+    const { o } = await buy(f, STEAM)
+    expect(new Set(used(f).map(x => x[1]))).toEqual(new Set(['us']))
+    expect(used(f).map(x => x[0])).toContain('invoices')
+    expect(f.order(o.order_id).selection.account).toBe('us')
+    const d = await deliver(f, o.order_id)
+    expect(d.v.fulfillment_status).toBe('ready_to_claim')
+    expect(d.keys).toEqual([['invoices', 'us'], ['orders', 'us']])
+    const before = used(f).length
+    const n = await buy(f, NETFLIX)
+    expect(new Set(used(f).slice(before).map(x => x[1]))).toEqual(new Set(['first']))
+    expect(f.order(n.o.order_id).selection).not.toHaveProperty('account')
+  })
+  it('an open order keeps its account when the list changes, in both directions', async () => {
+    const f = await fixture(US)
+    await f.bind()
+    const a = await buy(f, STEAM)
+    f.env.GIFT_SUPPLIER_US_PRODUCTS = ''
+    expect(await deliver(f, a.o.order_id)).toMatchObject({ v: { fulfillment_status: 'ready_to_claim' }, keys: [['invoices', 'us'], ['orders', 'us']] })
+    const g = await fixture({ ...US, GIFT_SUPPLIER_US_PRODUCTS: '' })
+    await g.bind()
+    const b = await buy(g, STEAM)
+    g.env.GIFT_SUPPLIER_US_PRODUCTS = 'steam-usa'
+    expect(await deliver(g, b.o.order_id)).toMatchObject({ v: { fulfillment_status: 'ready_to_claim' }, keys: [['invoices', 'first'], ['orders', 'first']] })
+  })
+  it('a missing second key refuses the card instead of using the first account', async () => {
+    const f = await fixture({ ...US, BITREFILL_US_API_KEY: undefined })
+    await f.bind()
+    expect((await f.api('GET', '/v1/catalog/steam-usa')).json.inventory_status).toBe('unknown')
+    expect((await f.api('POST', '/v1/quotes', { body: quoteBody(STEAM) })).status).not.toBe(201)
+    expect(used(f)).toEqual([])
+  })
+  it('the account and keys never reach a buyer or a log', async () => {
+    const f = await fixture(US)
+    await f.bind()
+    await buy(f, STEAM)
+    const out = f.responses.join('\n') + logs.join('\n')
+    expect(out).not.toContain('synthetic-us-key')
+    expect(out).not.toContain('"account"')
+  })
+})
+
+describe('refused card alert', () => {
+  const setup = () => {
+    const m = new Map<string, any>()
+    const store: any = { get: async (k: string) => m.get(k), put: async (k: string, v: any) => { m.set(k, structuredClone(v)) }, delete: async (k: string) => m.delete(k), transaction: async (fn: any) => fn(store) }
+    const led = new PurchaseLedger({ store, env: {} } as any) as any
+    const told: string[] = []
+    led.tell = async (t: string) => { told.push(t) }
+    return { led, told, p: { brand: 'OPENAI', billing_country: 'US', face_currency: 'USD', product_id: 'openai-usa' } }
+  }
+  it('second failure in a row alerts once, recovery alerts once', async () => {
+    const { led, told, p } = setup()
+    await led.watchPinned(p, 'http_403 country_restricted'); expect(told).toHaveLength(0)
+    await led.watchPinned(p, 'http_403 country_restricted'); await led.watchPinned(p, 'http_403 country_restricted')
+    expect(told).toHaveLength(1); expect(told[0]).toContain('openai-usa'); expect(told[0]).toContain('country_restricted')
+    await led.watchPinned(p, null); await led.watchPinned(p, null)
+    expect(told).toHaveLength(2)
+  })
+  it('one blip never alerts', async () => {
+    const { led, told, p } = setup()
+    await led.watchPinned(p, 'transport'); await led.watchPinned(p, null); await led.watchPinned(p, 'transport')
+    expect(told).toHaveLength(0)
+  })
+  it('the refusal reason carries the supplier machine code only', async () => {
+    const read = async (body: string) => { const d: DetailDiag = {}; await readBitrefillProductJson('k', 'openai-usa', (async () => new Response(body, { status: 403 })) as typeof fetch, d).catch(() => {}); return d.reason }
+    expect(await read(JSON.stringify({ error_code: 'country_restricted', message: 'secret text (CN)' }))).toBe('http_403 country_restricted')
+    expect(await read(JSON.stringify({ error_code: 'Bad code 1' }))).toBe('http_403')
+    expect(await read('<html>')).toBe('http_403')
+  })
+})

@@ -14,6 +14,7 @@
  */
 import { bitrefillReceiverRefusal, isBitrefillUuid } from '../routes/bitrefill-binding'
 import { formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
+import type { SupplierAccount } from './supplier-account'
 
 const ORIGIN = 'https://api.bitrefill.com'
 const ORDER_ID = /^[a-zA-Z0-9_-]{1,128}$/
@@ -28,6 +29,8 @@ export interface BitrefillProductSelection {
   faceValue: string
   faceCurrency: string
   packageId?: string | number
+  /** The supplier account that buys and delivers it; absent = the first account. */
+  account?: SupplierAccount
 }
 export interface UnpaidBitrefillInvoice {
   invoiceId: string

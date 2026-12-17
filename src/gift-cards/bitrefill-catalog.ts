@@ -218,8 +218,10 @@ export async function readBitrefillProductJson(apiKey:string,productId:string,fe
       })
     }catch{return refuse(diag,'transport')}
     if(!response.ok){
-      await response.body?.cancel().catch(()=>{})
-      refuse(diag,Number.isInteger(response.status)&&response.status>=100&&response.status<=599?'http_'+response.status:'http_other')
+      // The supplier's machine code only (e.g. country_restricted), never its text.
+      let code:unknown
+      try{code=JSON.parse((await response.text()).slice(0,4096)).error_code}catch{/* no code */}
+      refuse(diag,(Number.isInteger(response.status)&&response.status>=100&&response.status<=599?'http_'+response.status:'http_other')+(typeof code==='string'&&/^[a-z_]{1,40}$/.test(code)?' '+code:''))
     }
     let text:string
     try{text=await response.text()}catch{return refuse(diag,'body_read')}
