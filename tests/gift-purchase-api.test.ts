@@ -2704,6 +2704,19 @@ describe('backup supplier account (GIFT_SUPPLIER_FALLBACK_ENABLED)', () => {
 describe('pinned card check', () => {
   const run = async (f: F) => { const l = (f.ledger as any).purchase(); await l.sweepPinned() }
   const alerts = (f: F) => { const l = (f.ledger as any).purchase(), told: string[] = []; l.tell = async (t: string) => { told.push(t) }; return told }
+  it('skips browse-only cards on every pass and does not report them as failed sales', async () => {
+    const f = await fixture({ GIFT_PINNED_SWEEP_ENABLED: 'true', GIFT_PURCHASE_PRODUCTS: 'steam-usa' })
+    await f.bind()
+    const told = alerts(f), reads: string[] = []
+    f.bitrefill.refuse = (_a, _m, path) => {
+      reads.push(path)
+      return path.endsWith('/netflix-usa') ? 403 : undefined
+    }
+    for (let i = 0; i < 3; i++) { await run(f); step(24 * 3_600_000) }
+    expect(reads.map(path => path.split('/').pop())).toEqual(['steam-usa', 'steam-usa', 'steam-usa'])
+    for (let i = 0; i < 2; i++) { await f.api('GET', '/v1/catalog/netflix-usa'); step(24 * 3_600_000) }
+    expect(told).toEqual([])
+  })
   it('reads every pinned card in turn without visitors; a refused one is told after the repeat read', async () => {
     const f = await fixture({ GIFT_PINNED_SWEEP_ENABLED: 'true' }); await f.bind()
     const told = alerts(f)
