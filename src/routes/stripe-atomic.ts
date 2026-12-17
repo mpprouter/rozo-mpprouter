@@ -147,3 +147,7 @@ export async function casScan(env: Env, prefix: string): Promise<string[]> {
   const r = await doPost<{ values: string[] }>(env, '/scan', { prefix })
   return Array.isArray(r.values) ? r.values : []
 }
+
+export function updateStripeBudget(env: Env, request: import('../mpp/stripe-alpha-budget').BudgetRequest) {
+  return doPost<import('../mpp/stripe-alpha-budget').BudgetResult>(env, '/stripe-alpha-budget', request)
+}

@@ -1435,3 +1435,83 @@ describe('tron-ton-alpha with tiered funders', () => {
     expect(big.status).toBe(502)
   })
 })
+
+import * as provider from '../src/routes/invoice-provider'
+import { loadStripeRecordForStatus } from '../src/routes/stripe-fulfillment'
+
+describe('Stripe alpha invoice lifecycle', () => {
+  const url = 'https://crypto.stripe.com/pay/' + 'CDMTestBlob_ABC123xyz'
+  const key = 'cpis_alpha17'
+  const now = Date.parse(firstQuote)
+  function setup() {
+    vi.spyOn(Date, 'now').mockReturnValue(now)
+    const links = makeLinksD1()
+    const env = makeEnv({ COUPON_SECURITY_DB: links.db,
+      INVOICE_CAPABILITY_ENCRYPTION_KEY: btoa('a'.repeat(32)) })
+    ;(env.MPP_STORE as any).map.set('tta:stripe_links', 'only:' + key)
+    const quote = vi.spyOn(provider, 'resolveStripeInvoice').mockResolvedValue({
+      invoiceKey: key, merchantTitle: 'Test', merchantAccount: 'acct_test', stablecoinAmountAtomic: '20000000',
+      stablecoinAmount: '20.00', fiatCurrency: 'usd', lockFingerprint: 'test-lock', payable: true,
+      validBefore: new Date(now + 3600000).toISOString(),
+    } as any)
+    let row: any
+    intents.create = body => {
+      row = { ...body, id: 'b0000000-0000-4000-8000-000000000001', status: 'payment_unpaid',
+        expiresAt: new Date(now + 3600000).toISOString() }
+      return Response.json(row)
+    }
+    intents.lookup = () => row ? Response.json(row) : null
+    const request = (network = 'tron', token = 'USDT') => handleTronTonAlphaOption(optionReq({ url, network, token }), env)
+    return { env, request, quote, links, row: () => row }
+  }
+  it('seeds before disclosure, replays without resolving, shares the deadline and hides addresses after payment', async () => {
+    const { env, request, quote, links, row } = setup()
+    const first = await (await request()).json() as any
+    expect(first).toMatchObject({ provider: 'stripe_crypto', linkId: key, expiresAt: new Date(now+1800000).toISOString() })
+    expect(JSON.stringify(first)).not.toContain(url)
+    expect(row().metadata.coinbasePaymentLinkId).toBeUndefined()
+    expect(row().metadata.invoiceProvider).toBe('stripe_crypto')
+    expect(row().destination.receiverAddress).toBe(BASE_FUNDER_ADDRESS)
+    expect(links.rows()[0].provider).toBe('stripe_crypto')
+    expect((await loadStripeRecordForStatus(env, key))?.stripeAlpha).toBe(true)
+    expect(await (await request()).json()).toEqual(first)
+    expect(quote).toHaveBeenCalledTimes(1)
+    expect(up.calls).toHaveLength(1)
+    const ton = await (await request('ton')).json() as any
+    expect(ton.expiresAt).toBe(first.expiresAt)
+    expect(ton.network).toBe('ton')
+    expect(intents.creates).toHaveLength(1)
+    row().status = 'payment_expired'
+    expect((await request()).status).toBe(200)
+    row().metadata.closed_reason = 'paid_externally'
+    expect((await request()).status).toBe(409)
+    delete row().metadata.closed_reason
+    row().source.txHash = 'confirmed'
+    expect((await request()).status).toBe(409)
+  })
+  it('rejects a Stripe invoice over the per-order limit before allocating', async () => {
+    const { request, quote } = setup()
+    quote.mockResolvedValueOnce({
+      invoiceKey: key, merchantTitle: 'Test', merchantAccount: 'acct_test', stablecoinAmountAtomic: '500010000',
+      stablecoinAmount: '500.01', fiatCurrency: 'usd', lockFingerprint: 'test-lock', payable: true,
+      validBefore: new Date(now + 3600000).toISOString(),
+    } as any)
+    expect(await (await request()).json()).toMatchObject({ code: 'STRIPE_ORDER_LIMIT_REACHED' })
+    expect(up.calls).toHaveLength(0)
+    expect(intents.creates).toHaveLength(0)
+  })
+  it('repairs failed seeding and hides expired instructions', async () => {
+    const { env, request } = setup()
+    const saved = env.INVOICE_CAPABILITY_ENCRYPTION_KEY
+    env.INVOICE_CAPABILITY_ENCRYPTION_KEY = undefined
+    expect((await request()).status).toBe(503)
+    env.INVOICE_CAPABILITY_ENCRYPTION_KEY = saved
+    expect((await request()).status).toBe(200)
+    vi.mocked(Date.now).mockReturnValue(now+1800000)
+    expect(await (await request()).json()).toMatchObject({ code: 'PAYMENT_WINDOW_CLOSED' })
+    vi.mocked(Date.now).mockReturnValue(now+3600000)
+    expect(await (await request()).json()).toMatchObject({ code: 'LINK_USED_OR_EXPIRED' })
+    intents.lookup = () => new Response('', { status: 500 })
+    expect((await request()).status).toBe(503)
+  })
+})

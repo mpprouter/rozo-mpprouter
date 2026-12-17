@@ -21,6 +21,7 @@ import {
   handleStripeWebhookEvent,
   callStripePayInvoice,
 } from '../src/routes/stripe-fulfillment'
+import { makeAtomicStoreMock } from './helpers/atomic-store-mock'
 import * as alerts from '../src/utils/alert'
 import { clearCeloRetry, enqueueCeloRetry, listCeloRetries, runCeloRetries } from '../src/routes/celo-retry'
 import { expireStripeCap } from '../src/routes/stripe-fulfillment'
@@ -547,9 +548,9 @@ describe('handleStripeWebhookEvent: tiered funders', () => {
   } as Partial<Env>
   const LEGACY = '0x282bE0C42E5c944b0285CEc363117AB077cC084A'
 
-  async function seed(env: Env, validBefore?: string) {
+  async function seed(env: Env, validBefore?: string, stripeAlpha = false) {
     await seedStripeRecord(env, {
-      invoiceKey: 'cpis_tier', validBefore,
+      invoiceKey: 'cpis_tier', validBefore, stripeAlpha,
       merchantAccount: 'acct_tier',
       invoiceAmountAtomic: '10000000',
       invoiceCurrency: 'usd',
@@ -585,6 +586,29 @@ describe('handleStripeWebhookEvent: tiered funders', () => {
     })
     return seen
   }
+
+  it('settles an alpha payment after the display deadline only once, charging the correct day', async () => {
+    const env = makeEnv({ extra: { ATOMIC_STORE: makeAtomicStoreMock() } })
+    const seen = upstream(LEGACY)
+    const now = new Date('2026-12-17T12:40:00Z')
+    await seed(env, '2026-12-17T13:00:00Z', true)
+    await Promise.all(['first', 'duplicate'].map(id => handleStripeWebhookEvent(env, evt(id), now)))
+    expect(seen.payBodies).toHaveLength(1)
+    expect(await readDailySpentAtomic(env, now)).toBe(10_000_000n)
+  })
+
+  it('sends a late alpha payment to manual review once without calling the signer', async () => {
+    const env = makeEnv({ extra: { ATOMIC_STORE: makeAtomicStoreMock() } })
+    const seen = upstream(LEGACY)
+    const alert = vi.spyOn(alerts, 'sendAlert').mockResolvedValue(true)
+    const now = new Date('2026-12-17T13:00:00Z')
+    await seed(env, now.toISOString(), true)
+    await handleStripeWebhookEvent(env, evt('expired'), now)
+    await handleStripeWebhookEvent(env, evt('expired-again'), now)
+    expect(seen.payBodies).toHaveLength(0)
+    expect(alert).toHaveBeenCalledTimes(1)
+    expect((await loadRec(env, 'cpis_tier')).status).toBe('manual_review')
+  })
 
   async function capped(validBefore?: string) {
     const env = makeEnv({ extra: { CELO_FULFILLMENT_PAUSED: 'off' } })

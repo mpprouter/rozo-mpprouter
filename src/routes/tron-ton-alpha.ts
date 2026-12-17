@@ -31,6 +31,9 @@
  * upstream allocation. Full payment links and API keys are never logged.
  */
 
+import { stripeSwitch } from './stripe-alpha-policy'
+import { prepareStripeAlpha, unavailable } from './stripe-alpha'
+import { stripeOrderId } from './stripe-fulfillment'
 import type { Env } from '../index'
 import { normalizePayInvoiceBody } from './pay-invoice-admin'
 import { resolveCheckoutPricing, formatUsdcAtomic, parseUsdcAtomic } from './checkout-web-pricing'
@@ -388,7 +391,7 @@ export async function handleTronTonAlphaCapability(request: Request, env: Env): 
   const options: Array<AlphaOptionDef & { beta?: true }> = enabled ? ALPHA_OPTIONS.map((o) => ({ ...o })) : []
   // Native TON is listed last, marked Beta, and only inside an open alpha.
   if (enabled && tonNative) options.push({ ...TON_NATIVE_OPTION, beta: true })
-  return json(200, { ok: true, enabled, options })
+  return json(200, { ok: true, enabled, options, ...(enabled ? { stripeLinks: await stripeSwitch(env) === 'on' } : {}) })
 }
 
 // ── Option ───────────────────────────────────────────────────────────────────
@@ -614,9 +617,11 @@ async function alphaOption(
   if (!normalized || error) {
     return fail(400, error?.code ?? 'INVALID_INPUT', error?.message ?? 'Could not read the payment link.')
   }
-  if (provider_detected === 'stripe_crypto') {
-    return fail(400, 'UNSUPPORTED_INVOICE', 'TRON / TON payments support Coinbase payment links only.')
-  }
+  const stripe = provider_detected === 'stripe_crypto' && 'url' in normalized
+    ? await prepareStripeAlpha(env, normalized.url!, option.network + ':' + option.token).catch(unavailable)
+    : null
+  if (stripe instanceof Response) return stripe
+  if (provider_detected === 'stripe_crypto' && !stripe) return unavailable()
 
   // Internal test invoice (rozotest_<cents>_<nonce>_<sig>, signed with
   // ROZO_TEST_LINK_SECRET): the amount comes from the signed id, there is no
@@ -634,7 +639,10 @@ async function alphaOption(
   // Fresh server-side quote every time (no client receipt): the amount facts
   // come from the provider, never from the page.
   let quote: any
-  if (testId !== null && testCents !== null) {
+  if (stripe) {
+    quote = { linkId: stripeOrderId(stripe.key), merchant: stripe.invoice.merchantTitle,
+      invoice: { amount: stripe.invoice.stablecoinAmount } }
+  } else if (testId !== null && testCents !== null) {
     quote = { linkId: testId, merchant: TEST_MERCHANT_NAME, invoice: { amount: (testCents / 100).toFixed(2) } }
   } else {
     try {
@@ -667,7 +675,7 @@ async function alphaOption(
   const invoiceKey: string = typeof quote?.linkId === 'string' ? quote.linkId : ''
   const merchant: string = typeof quote?.merchant === 'string' ? quote.merchant : ''
   const amount: string = typeof quote?.invoice?.amount === 'string' ? quote.invoice.amount : ''
-  const keyOk = testId !== null ? invoiceKey === testId : COINBASE_INVOICE_KEY.test(invoiceKey)
+  const keyOk = stripe ? invoiceKey === stripeOrderId(stripe.key) : testId !== null ? invoiceKey === testId : COINBASE_INVOICE_KEY.test(invoiceKey)
   if (!keyOk || !merchant || !/^\d+(\.\d+)?$/.test(amount)) {
     return fail(502, 'QUOTE_FETCH_FAILED', 'Quote response is missing the invoice id, merchant or amount.')
   }
@@ -679,11 +687,11 @@ async function alphaOption(
     if (!taken.ok) return taken.response
     Object.assign(lease, { linkId: taken.linkId, holder: taken.holder, version: taken.version, value: taken.value })
   }
-  const pricing = resolveCheckoutPricing(parseUsdcAtomic(amount), merchant, env.CHECKOUT_WEB_FEE_BPS)
+  const pricing = stripe?.pricing ?? resolveCheckoutPricing(parseUsdcAtomic(amount), merchant, env.CHECKOUT_WEB_FEE_BPS)
   note.invoiceAtomic = pricing.originalAtomic
   const upstreamBody = buildAlphaUpstreamBody(invoiceKey, pricing.originalAtomic, pricing.serviceFeeAtomic, option)
 
-  const linkExpiresAtPromise: Promise<string | null> = testId !== null
+  const linkExpiresAtPromise: Promise<string | null> = stripe || testId !== null
     ? Promise.resolve(null)
     : resolveCoinbaseLinkExpiry(invoiceKey)
 
@@ -700,6 +708,11 @@ async function alphaOption(
     if (!ok) return writeFenceLostResponse(fenceHolder.linkId)
   }
 
+  if (stripe) {
+    try {
+      if (!await stripe.reserve()) return fail(422, 'STRIPE_DAILY_LIMIT_REACHED', 'Stripe daily limit reached.')
+    } catch { return unavailable() }
+  }
   let upstream: Response
   try {
     upstream = await fetch(TRON_TON_ALPHA_URL, {
@@ -730,6 +743,9 @@ async function alphaOption(
   }
   if (!upstream.ok || !data || data.alpha !== true) {
     const reason = typeof data?.error === 'string' ? data.error : ''
+    if (stripe && upstream.status >= 400 && upstream.status < 500 && Object.hasOwn(UPSTREAM_ERRORS, reason)) {
+      await stripe.release().catch(() => undefined)
+    }
     const mapped = (native ? NATIVE_UPSTREAM_ERRORS[reason] : undefined) ?? UPSTREAM_ERRORS[reason] ?? UPSTREAM_FALLBACK
     // Reason code only: never the upstream body, the link or the key.
     console.warn('[tron-ton-alpha] option refused', upstream.status, reason || 'unknown')
@@ -750,6 +766,10 @@ async function alphaOption(
   // the instructions are never shown for it, on a first pick, a retry or a
   // switch back alike (codex P1: `reused` does not mean the page saw them).
   // Unknown link expiry = no limit known.
+  if (stripe) {
+    const window = await stripe.lock(Date.parse(expiresAt)).catch(() => null)
+    if (!window || data.expired || window.expiresAt <= Date.now() || window.validBefore < window.expiresAt + 900_000) return unavailable()
+  }
   const linkExpiresAt = await linkExpiresAtPromise
   if (linkExpiresAt && Date.parse(linkExpiresAt) < Date.parse(expiresAt)) {
     return fail(422, 'LINK_EXPIRES_TOO_SOON', 'This payment link expires before a TRON / TON payment could finish. Pay with another coin.')
@@ -770,6 +790,7 @@ async function alphaOption(
       merchant,
       pricing,
       test: testId !== null,
+      stripe: stripe?.invoice,
       deviceId: readDeviceId(parsed),
       orderAttribution: attributionMetadata(buildOrderAttribution(parsed.attribution, request)),
       attributionField: forwardedAttributionField(parsed.attribution),
@@ -805,7 +826,7 @@ async function alphaOption(
     ? grossCents - originalCents - feeCents
     : null
 
-  return json(200, {
+  const answer = {
     ok: true,
     alpha: true,
     linkId: invoiceKey,
@@ -835,5 +856,6 @@ async function alphaOption(
       networkFeeUsd: alphaFeeCents === null ? null : centsStr(alphaFeeCents),
       totalUsd: grossCents === null ? null : centsStr(grossCents),
     },
-  })
+   }
+  return stripe ? stripe.publish(answer).catch(unavailable) : json(200, answer)
 }

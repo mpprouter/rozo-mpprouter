@@ -1,3 +1,4 @@
+import { stripeBudget } from './stripe-alpha-budget'
 /**
  * AtomicStoreDO — Durable Object providing linearizable CAS for mppx 0.7.0.
  *
@@ -88,6 +89,10 @@ export class AtomicStoreDO implements DurableObject {
       body = await request.json()
     } catch {
       return new Response('Bad Request: invalid JSON', { status: 400 })
+    }
+
+    if (url.pathname === '/stripe-alpha-budget') {
+      return Response.json(await stripeBudget(this.storage, body))
     }
 
     if (url.pathname === '/read') {
