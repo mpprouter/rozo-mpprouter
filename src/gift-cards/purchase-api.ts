@@ -1328,12 +1328,12 @@ export class PurchaseLedger {
     }
   }
 
-  private async tell(text: string) {
+  private async tell(text: string): Promise<boolean> {
     try {
       const { sendAlert } = await import('../utils/alert')
       const { redactForAlert } = await import('../utils/alert-redaction')
-      await sendAlert(this.env as never, redactForAlert(text))
-    } catch { /* the order state is the record */ }
+      return await sendAlert(this.env as never, redactForAlert(text))
+    } catch { return false /* the order state is the record */ }
   }
 
   /** Payin evaluation from the Intents read (also used by the settle attest). */
@@ -1527,7 +1527,13 @@ export class PurchaseLedger {
       await tx.put('o:' + oid, { ...cur, late_told: now() })
       return true
     })
-    if (told) await this.tell(`⚠️ Gift card order ${oid} is paid but has no card after ${Math.round((now() - o.paid_seen) / 60_000)} minutes (${o.state === 'supplier_paid' ? 'the supplier has the money and has not delivered' : 'the supplier is not paid yet'}).\nBill order: ${o.intents_order_id}. The check goes on by itself; look at it now, the buyer was told we would.`)
+    if (!told) return
+    const sent = await this.tell(`⚠️ Gift card order ${oid} is paid but has no card after ${Math.round((now() - o.paid_seen) / 60_000)} minutes (${o.state === 'supplier_paid' ? 'the supplier has the money and has not delivered' : 'the supplier is not paid yet'}).\nBill order: ${o.intents_order_id}. The check goes on by itself; look at it now, the buyer was told we would.`)
+    // Not delivered: the next run tries again.
+    if (!sent) await this.store.transaction(async tx => {
+      const cur = await tx.get<FunderOrder>('o:' + oid)
+      if (cur?.late_told) await tx.put('o:' + oid, { ...cur, late_told: undefined })
+    })
   }
   private async update(oid: string, from: string[], patch: Partial<FunderOrder>, extra?: (o: FunderOrder) => boolean) {
     const before = await this.store.transaction(async tx => {

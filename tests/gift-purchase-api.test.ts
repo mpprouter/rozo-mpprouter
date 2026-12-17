@@ -2730,10 +2730,11 @@ describe('paid but no card after 5 minutes', () => {
   const setup = async () => {
     const f = await fixture(); await f.bind()
     const l = (f.ledger as any).purchase(), told: string[] = []
-    l.tell = async (t: string) => { told.push(t) }
+    const send = { ok: true }
+    l.tell = async (t: string) => { told.push(t); return send.ok }
     const { o } = await buy(f, BRANDS[0]!)
     const row = f.rowOf(o.order_id); payin(row); payoutCompleted(row); step(); await f.webhook(row)
-    return { f, l, told, id: o.order_id as string }
+    return { f, l, told, send, id: o.order_id as string }
   }
   it('tells ops once, keeps checking and still delivers', async () => {
     const { f, l, told, id } = await setup()
@@ -2744,6 +2745,12 @@ describe('paid but no card after 5 minutes', () => {
     f.bitrefill.delivered.add(f.order(id).invoice.invoice_id)
     step(60_000); await l.alarm()
     expect(f.order(id).state).toBe('ready'); expect(told).toHaveLength(1)
+  })
+  it('a message that could not be sent is tried again, then never repeated', async () => {
+    const { l, told, send } = await setup()
+    send.ok = false; step(6 * 60_000); await l.alarm(); expect(told).toHaveLength(1)
+    send.ok = true; step(60_000); await l.alarm(); expect(told).toHaveLength(2)
+    step(60_000); await l.alarm(); expect(told).toHaveLength(2)
   })
   it('a card delivered in time: no message', async () => {
     const { f, l, told, id } = await setup()
