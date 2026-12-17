@@ -60,6 +60,8 @@ import {
 import { resolveStripeInvoice, StripeResolveError, type NormalizedInvoice } from './invoice-provider'
 import {
   callStripePayInvoice,
+  STRIPE_ORDER_MAX,
+  STRIPE_ORDER_LIMIT,
   reserveDailySpend,
   releaseDailySpend,
   safeProviderResult,
@@ -1623,6 +1625,10 @@ export async function handleRedeemCoupon(request: Request, env: Env): Promise<Re
     }
   }
 
+  if (isStripe && invoiceAtomic > STRIPE_ORDER_MAX) {
+    await rollbackToIssued('stripe order limit')
+    return done(json(422, { error: STRIPE_ORDER_LIMIT.code, ...STRIPE_ORDER_LIMIT }), 'rejected', 'order_limit')
+  }
   if (!couponAmountAccepted(provider, invoiceAtomic, faceAtomic, stripeInv?.merchantAccount ?? null)) {
     await rollbackToIssued(
       `amount mismatch: invoice ${invoiceAtomic} != face ${faceAtomic}`,

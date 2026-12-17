@@ -998,11 +998,11 @@ describe('POST /api/invoice/resolve — Stripe daily cap pre-check', () => {
     expect(world.payCalls.length).toBe(0)
   })
 
-  it('uses the $120 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
+  it('uses the $1,200 code default when STRIPE_FULFILLMENT_DAILY_CAP_USD is unset', async () => {
     const env = makeEnv()
-    await setStripeSpentToday(env, 120_000_000n - STRIPE_INVOICE_ATOMIC)
+    await setStripeSpentToday(env, 1_200_000_000n - STRIPE_INVOICE_ATOMIC)
     expect((await resolve(env, STRIPE_URL)).body.payable).toBe(true)
-    await setStripeSpentToday(env, 120_000_000n - STRIPE_INVOICE_ATOMIC + 1n)
+    await setStripeSpentToday(env, 1_200_000_000n - STRIPE_INVOICE_ATOMIC + 1n)
     expectDailyLimitRefusal(await resolve(env, STRIPE_URL))
   })
 

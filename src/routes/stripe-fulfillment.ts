@@ -392,17 +392,23 @@ export async function readDailySpentAtomic(
 // enforces its own cap). Overridable via STRIPE_FULFILLMENT_DAILY_CAP_USD,
 // which is not set in production (the Worker is at the 128 text binding
 // limit), so this default IS the production cap. Kept equal to the signer's
-// STRIPE_DAILY_CAP_ATOMIC on pay-invoice (120 USD since 2026-12-07; was 200
+// STRIPE_DAILY_CAP_ATOMIC on pay-invoice (1,200 USD since 2026-12-17; was 120
 // here) so the quote/create pre-check refuses what the signer would refuse.
 // Change both together.
-const DEFAULT_DAILY_CAP_ATOMIC = 120_000_000n // $120 in 6-dp USDC
+export const STRIPE_ORDER_MAX = 500_000_000n
+const DEFAULT_DAILY_CAP_ATOMIC = 1_200_000_000n
+export const STRIPE_ORDER_LIMIT = {
+  code: 'STRIPE_ORDER_LIMIT_REACHED',
+  reason: 'order_limit',
+  message: 'This Stripe invoice exceeds the per-order limit. Please use a smaller invoice.',
+} as const
 
 function dailyCapAtomic(env: Env): bigint {
   const raw = env.STRIPE_FULFILLMENT_DAILY_CAP_USD
   if (!raw) return DEFAULT_DAILY_CAP_ATOMIC
   const n = Number(raw)
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_DAILY_CAP_ATOMIC
-  return BigInt(Math.floor(n * 1_000_000))
+  return n >= 1200 ? DEFAULT_DAILY_CAP_ATOMIC : BigInt(Math.floor(n * 1_000_000))
 }
 
 /** Machine code for a Stripe invoice refused at quote/create time by the daily cap pre-check. */
@@ -434,8 +440,11 @@ export async function checkStripeDailyHeadroom(
   env: Env,
   now: Date,
   invoiceAtomic: bigint,
-): Promise<{ ok: boolean; capAtomic: bigint; spentAtomic: bigint | null; remainingAtomic: bigint | null }> {
+): Promise<{ ok: boolean; orderLimit?: boolean; capAtomic: bigint; spentAtomic: bigint | null; remainingAtomic: bigint | null }> {
   const capAtomic = dailyCapAtomic(env)
+  if (invoiceAtomic > STRIPE_ORDER_MAX) {
+    return { ok: false, orderLimit: true, capAtomic, spentAtomic: null, remainingAtomic: null }
+  }
   // An invoice above the whole day's cap can never settle, whatever the
   // ledger says: refuse it without depending on the ledger read.
   if (invoiceAtomic > capAtomic) {
@@ -473,7 +482,7 @@ export async function checkStripeDailyHeadroom(
 /**
  * Cap for the 'coinbase' ledger, from COINBASE_SETTLE_DAILY_CAP_USD.
  *
- * No default value on purpose: the Stripe default ($120/day) is far below the
+ * No default value on purpose: the Stripe default ($1,200/day) is far below the
  * Coinbase line's normal daily volume (single native orders go up to $12,750), so
  * reusing it would stop OpenRouter delivery. Until the variable is set the
  * ledger runs in record-only mode: every settlement is still counted, nothing
@@ -524,6 +533,7 @@ export async function reserveDailySpend(
 ): Promise<bigint | null> {
   // The bitrefill ledger stores per-invoice holds (reserveBitrefillDaily).
   if (ledger === 'bitrefill') throw new Error('bitrefill ledger: use reserveBitrefillDaily')
+  if (ledger === 'stripe' && (deltaAtomic <= 0n || deltaAtomic > STRIPE_ORDER_MAX)) return null
   const cap = ledgerCapAtomic(env, ledger)
   return casUpdate<bigint | null>(env, dailySpentKey(now, ledger), (raw) => {
     const cur = parseAtomic(raw)
@@ -978,6 +988,11 @@ export async function handleStripeWebhookEvent(
       return { rec, result: { kind: 'manual_review', reason: 'invoice_unmeasurable' } }
     }
 
+    if (invoiceAtomic > STRIPE_ORDER_MAX) {
+      rec.status = 'manual_review'
+      rec.failureReason = 'Stripe invoice exceeds the per-order limit'
+      return { rec, result: { kind: 'manual_review', reason: 'order_limit' } }
+    }
     // An expired cap hold belongs to the manual handoff, even on webhook replay.
     if (rec.dailyCapDeferred && !(Date.parse(rec.validBefore ?? '') > now.getTime())) {
       return { rec, result: { kind: 'cap_expired', invoiceAtomic: invoiceAtomic.toString(), validBefore: rec.validBefore, paymentId: rec.rozoPaymentId } }
@@ -1001,6 +1016,9 @@ export async function handleStripeWebhookEvent(
     return { ok: true, ignored_type: claim.eventType, provider: 'stripe_crypto' }
   }
   if (claim.kind === 'manual_review') {
+    if (claim.reason === 'order_limit') {
+      await sendAlert(env, redactForAlert(`[MPP Router] Stripe order above per-order limit. Manual review required. Rozo ${input.rozoPaymentId ?? '?'}`)).catch(() => false)
+    }
     return {
       ok: true,
       deferred: claim.reason,
