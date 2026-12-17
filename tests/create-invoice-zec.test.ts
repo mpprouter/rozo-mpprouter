@@ -776,6 +776,17 @@ describe('ZEC_RAIL=custody (Rozo self-custody rail)', () => {
     expect(zecUpstreamError(403, JSON.stringify({ data: { errorCode: 'ZEC_NOT_ENABLED' } }))?.message).toMatch(/not available/)
   })
 
+  it('maps the upstream shielded-off refusal to the code the checkout knows', () => {
+    const body = JSON.stringify({
+      error: { code: 'zecShieldedNotEnabled', message: 'Shielded ZEC pay-ins are not enabled for this app' },
+      data: { errorCode: 'zecShieldedNotEnabled' },
+    })
+    const out = zecUpstreamError(403, body)
+    expect(out?.code).toBe('ZEC_SHIELDED_NOT_ENABLED')
+    expect(out?.message).toMatch(/No order was created.*transparent ZEC/)
+    expect(zecUpstreamError(500, body)).toBeNull()
+  })
+
   it('a 409 orderIdConflict is not mistaken for a custody refusal', async () => {
     createAnswer = () => new Response(JSON.stringify({ error: { code: 'orderIdConflict' } }), { status: 409 })
     const { status, json } = await post(handleCreateInvoice, {

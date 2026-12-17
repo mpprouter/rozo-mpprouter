@@ -1159,6 +1159,14 @@ export function zecUpstreamError(
     }
   }
   const candidates = [body?.data?.errorCode, body?.error?.code, body?.errorCode, body?.code]
+  // rozo-intents-api spells the shielded switch being off in camelCase
+  // (ZEC_SHIELD_ERROR.NOT_ENABLED). The checkout knows the router's own code.
+  if (candidates.includes('zecShieldedNotEnabled')) {
+    return {
+      code: 'ZEC_SHIELDED_NOT_ENABLED',
+      message: 'Shielded ZEC is not available right now. No order was created. Pay with transparent ZEC or another coin.',
+    }
+  }
   const code = candidates.find((c) => typeof c === 'string' && ZEC_PASSTHROUGH_CODES.has(c))
   if (!code) return null
   const rawMessage = body?.error?.message ?? body?.message
