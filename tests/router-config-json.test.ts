@@ -27,6 +27,8 @@ const read = (path: string) => readFileSync(new URL(path, root), 'utf8')
 // Public config only; no secrets.
 const MOVED: Record<string, string> = {
   INTENTS_WARMUP: 'on',
+  GIFT_CELO_ENABLED: 'true',
+  CELO_FAST_FULFILLMENT_ENABLED: 'true',
   INTERCOM_TICKET_TYPE_ID: '4',
   REFERRAL_SUBSIDY_PAY_ENABLED: 'false',
   GIFT_PILOT_LIVE_ENABLED: 'true',

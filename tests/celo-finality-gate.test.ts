@@ -251,7 +251,7 @@ function stub(cfg: Partial<Up> = {}) {
         calls.orderGet++
         return up.order ? Response.json(up.order) : new Response('nf', { status: 404 })
       }
-      if (url === 'https://base.llamarpc.com' || url === 'https://base.drpc.org') {
+      if (url === 'https://mainnet.base.org' || url === 'https://base.drpc.org') {
         const second = url === 'https://base.drpc.org'
         const payout = (second ? up.baseSecondPayout : undefined) ?? up.basePayout
         const rpc = JSON.parse(String(init?.body ?? '{}'))

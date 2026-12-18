@@ -55,7 +55,7 @@ const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a
 export const CELO_RPC_TIMEOUT_MS = 5_000
 // V2 Base payout hub from rozo-intents-api shared/hub-constants.ts.
 export const BASE_PAYOUT_HUB_V2 = '0x05c84533299625df3ace2215742124c1644e2705'
-const BASE_FAST_PAYOUT_RPCS = ['https://base.llamarpc.com', 'https://base.drpc.org']
+const BASE_FAST_PAYOUT_RPCS = ['https://mainnet.base.org', 'https://base.drpc.org']
 
 export interface CeloGateEnv {
   CELO_FULFILLMENT_PAUSED?: string
