@@ -70,7 +70,7 @@ import {
 import { FUNDER_TIER_REFUSED_CODE, resolvePayingFunder } from '../funder-address'
 import { reportFunderRangeWarning } from '../utils/funder-range-warning'
 
-import { celoSettlementGate } from './celo-finality'
+import { bindCeloFastBasePayout, celoSettlementGate } from './celo-finality'
 import { giftManagedMarker, managedSettleVerdict, type GiftManagedMarker } from '../gift-cards/managed-invoice'
 
 export const BITREFILL_PAY_INVOICE_URL ='https://agentapi.rozo.ai/pay-invoice'
@@ -532,9 +532,18 @@ export async function settleBitrefillFunderEvent(
     order: check.order ?? null,
     loadOrder: rozoPaymentId ? () => fetchRozoPaymentById(env, rozoPaymentId) : undefined,
     eventTxHash: evt.data?.source?.txHash ?? null,
+    ...(rozoPaymentId && check.order?.id === rozoPaymentId && giftManagedMarker(check.order) && {
+      fast: {
+        invoiceKey: `gift:${invoiceId.toLowerCase()}`, funderAddress: check.funderAddress ?? FUNDER_WALLET, invoiceAtomic: check.facts.callerPaysAtomic,
+        bindPayout: (txHash: string) => bindCeloFastBasePayout(env, txHash, rozoPaymentId, `gift:${invoiceId.toLowerCase()}`),
+      },
+    }),
   })
   if (celo.applies && !celo.ok) {
     return deferForCeloGate(env, plId, rec, eventId, celo, { provider: 'bitrefill', eventType, rozoPaymentId })
+  }
+  if (celo.applies && celo.ok && celo.fast) {
+    rec.events.push({ kind: 'celo_fast_payout_verified', at: nowIso(), event_id: eventId })
   }
 
   const facts = check.facts

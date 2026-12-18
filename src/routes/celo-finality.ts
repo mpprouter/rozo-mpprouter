@@ -20,11 +20,18 @@
 //      for at least the order's source amount (no tolerance);
 //   3. both RPCs report a finalized block at or above the payin block, and the
 //      canonical block at that height has the receipt's block hash on both.
+// The automatic OpenRouter and managed gift paths can use the reserved H+2
+// proof while explicitly enabled and after the wallet's Base payout is proven.
 // Any read failure, missing finalized tag or mismatch = not paid; the caller
 // keeps the event and defers. A block-hash disagreement also alerts.
 //
 // Orders from every other source chain are untouched: the gate answers
 // `applies: false` without any network read.
+
+import { orderPaidOutForSigner } from '../funder-address'
+import type { Env } from '../index'
+import { BASE_USDC, USDC_DECIMALS } from '../x402payer/requirements'
+import { casUpdate } from './stripe-atomic'
 
 export const CELO_CHAIN_ID = '42220'
 export const CELO_FORNO_RPC = 'https://forno.celo.org'
@@ -46,10 +53,14 @@ export const CELO_TOKENS: Readonly<Record<'USDT' | 'USDC', string>> = {
 const CELO_TOKEN_DECIMALS = 6
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 export const CELO_RPC_TIMEOUT_MS = 5_000
+// V2 Base payout hub from rozo-intents-api shared/hub-constants.ts.
+export const BASE_PAYOUT_HUB_V2 = '0x05c84533299625df3ace2215742124c1644e2705'
+const BASE_FAST_PAYOUT_RPCS = ['https://base.llamarpc.com', 'https://base.drpc.org']
 
 export interface CeloGateEnv {
   CELO_FULFILLMENT_PAUSED?: string
   CELO_RPC_URL?: string
+  CELO_FAST_FULFILLMENT_ENABLED?: string
 }
 
 /** Fail closed: only the exact value "off" means not paused. */
@@ -94,7 +105,7 @@ export function orderSourceChain(order: any): unknown {
 
 export type CeloGateResult =
   | { applies: false }
-  | { applies: true; ok: true; txHash: string; blockNumber: string; blockHash: string }
+  | { applies: true; ok: true; txHash: string; blockNumber: string; blockHash: string; fast?: true }
   // `alert`: a block-hash or chain disagreement worth a human look (a reorg,
   // a lying RPC, or an order/event mismatch). Plain "not finalized yet" or a
   // read failure does not alert.
@@ -109,6 +120,16 @@ export interface CeloGateInput {
   loadOrder?: () => Promise<any | null>
   /** source.txHash from the webhook / record, cross-checked with the order's. */
   eventTxHash?: string | null
+  /** Only automatic, invoice-bound OpenRouter and managed gift settlement may opt in. */
+  fast?: { invoiceKey: string; funderAddress: string; invoiceAtomic: bigint; bindPayout: (txHash: string) => Promise<boolean> }
+}
+
+/** A Base payout may back exactly one fast checkout. Same-order retries are re-entrant. */
+export function bindCeloFastBasePayout(env: Env, txHash: string, orderId: string, invoiceKey: string): Promise<boolean> {
+  const binding = JSON.stringify([orderId, invoiceKey])
+  return casUpdate(env, `celo-fast-base-payout:v1:${txHash.toLowerCase()}`, existing => existing === null
+    ? { op: 'set', value: binding, result: true }
+    : { op: 'noop', result: existing === binding })
 }
 
 export interface CeloGateDeps {
@@ -159,6 +180,31 @@ export async function celoSettlementGate(
 
   const terms = celoPayinTerms(order, input.eventTxHash ?? null)
   if (!terms.ok) return { applies: true, ok: false, reason: terms.reason, alert: terms.alert }
+
+  const fast = input.fast
+  const evidence = order.celoFastPayin
+  if (env.CELO_FAST_FULFILLMENT_ENABLED === 'true' && fast && evidence &&
+    orderPaidOutForSigner(order) &&
+    typeof order.source?.txHash === 'string' &&
+    typeof evidence.txHash === 'string' &&
+    evidence.txHash.toLowerCase() === terms.txHash.toLowerCase() && evidence.invoiceKey === fast.invoiceKey &&
+    Number.isSafeInteger(evidence.blockNumber) && evidence.blockNumber > 0 &&
+    typeof evidence.blockHash === 'string' && HEX_TX_RE.test(evidence.blockHash) &&
+    evidence.amountBaseUnits === terms.amountAtomic.toString() &&
+    fast.invoiceAtomic > 0n && fast.invoiceAtomic <= 250_000_000n && terms.amountAtomic <= 250_000_000n) {
+    const proof = await verifyCeloPayinFinalized(env, terms, deps, {
+      blockNumber: BigInt(evidence.blockNumber),
+      blockHash: evidence.blockHash.toLowerCase(),
+    })
+    if (!proof.ok && proof.alert) return { applies: true, ...proof }
+    if (proof.ok && typeof evidence.payoutTxHash === 'string' &&
+      evidence.payoutTxHash.toLowerCase() === String(order.destination?.txHash ?? '').toLowerCase() &&
+      await verifyBaseFastPayout(order, fast, deps.fetch ?? fetch)) {
+      const bound = await fast.bindPayout(evidence.payoutTxHash).catch(() => null)
+      if (bound === false) return { applies: true, ok: false, reason: 'Base payout is already bound to a different checkout', alert: true }
+      if (bound) return { applies: true, fast: true, txHash: terms.txHash, ...proof }
+    }
+  }
 
   const v = await verifyCeloPayinFinalized(env, terms, deps)
   if (!v.ok) return { applies: true, ok: false, reason: v.reason, alert: v.alert }
@@ -241,6 +287,7 @@ async function rpc(url: string, method: string, params: unknown[], f: typeof fet
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       signal: AbortSignal.timeout(CELO_RPC_TIMEOUT_MS),
+      redirect: 'error',
     })
     if (!r.ok) return { ok: false }
     const body: any = await r.json()
@@ -269,8 +316,9 @@ function hostOf(u: string): string | null {
 }
 
 /** True when the receipt carries a qualifying Transfer log. */
-export function receiptHasTransfer(receipt: any, terms: Pick<CeloPayinTerms, 'token' | 'receivers' | 'amountAtomic'>): boolean {
+export function receiptHasTransfer(receipt: any, terms: Pick<CeloPayinTerms, 'token' | 'receivers' | 'amountAtomic'> & { from?: string }, exact = false): boolean {
   const logs: any[] = Array.isArray(receipt?.logs) ? receipt.logs : []
+  let matched = 0
   for (const log of logs) {
     if (!log || log.removed === true) continue
     if (typeof log.address !== 'string' || log.address.toLowerCase() !== terms.token) continue
@@ -279,19 +327,61 @@ export function receiptHasTransfer(receipt: any, terms: Pick<CeloPayinTerms, 'to
     const to = String(topics[2]).toLowerCase()
     if (!/^0x[0-9a-f]{64}$/.test(to) || !/^0x0{24}/.test(to)) continue
     if (!terms.receivers.includes(`0x${to.slice(26)}`)) continue
+    if (terms.from && String(topics[1]).toLowerCase() !== `0x${terms.from.slice(2).padStart(64, '0')}`) return false
     const value = hexToBig(log.data)
-    if (value !== null && value >= terms.amountAtomic) return true
+    if (!exact && value !== null && value >= terms.amountAtomic) return true
+    if (exact && value !== terms.amountAtomic) return false
+    matched++
   }
-  return false
+  return exact && matched === 1
+}
+
+async function verifyBaseFastPayout(
+  order: any, fast: NonNullable<CeloGateInput['fast']>, f: typeof fetch,
+): Promise<boolean> {
+  const dest = order.destination
+  const receiver = fast.funderAddress.toLowerCase()
+  const amount = parseTokenAtomic(order.payout?.actualAmount, USDC_DECIMALS)
+  if (!dest || String(dest.chainId) !== '8453' || dest.tokenSymbol !== 'USDC' ||
+    typeof dest.receiverAddress !== 'string' || dest.receiverAddress.toLowerCase() !== receiver ||
+    typeof dest.txHash !== 'string' || !HEX_TX_RE.test(dest.txHash) || amount === null || amount < fast.invoiceAtomic ||
+    amount > 250_000_000n || receiver === BASE_PAYOUT_HUB_V2) return false
+  const proofs = await Promise.all(BASE_FAST_PAYOUT_RPCS.map(url => proveBaseFastPayout(url, dest.txHash, receiver, BASE_PAYOUT_HUB_V2, amount, f)))
+  return proofs[0] !== null && proofs[0] === proofs[1]
+}
+
+async function proveBaseFastPayout(
+  baseRpc: string, txHash: string, receiver: string, sender: string, amount: bigint, f: typeof fetch,
+): Promise<string | null> {
+  const [chain, receipt] = await Promise.all([
+    rpc(baseRpc, 'eth_chainId', [], f),
+    rpc(baseRpc, 'eth_getTransactionReceipt', [txHash], f),
+  ])
+  if (!chain.ok || hexToBig(chain.result) !== 8453n || !receipt.ok ||
+    receipt.result?.status !== '0x1' ||
+    typeof receipt.result?.transactionHash !== 'string' ||
+    receipt.result.transactionHash.toLowerCase() !== txHash.toLowerCase() ||
+    !receiptHasTransfer(receipt.result, {
+      token: BASE_USDC, receivers: [receiver], amountAtomic: amount, from: sender,
+    }, true)) return null
+  const { blockNumber, blockHash } = receipt.result
+  const height = hexToBig(blockNumber)
+  if (height === null || typeof blockHash !== 'string' || !HEX_TX_RE.test(blockHash)) return null
+  const canonical = await rpc(baseRpc, 'eth_getBlockByNumber', [blockNumber, false], f)
+  if (!canonical.ok || hexToBig(canonical.result?.number) !== height ||
+    typeof canonical.result?.hash !== 'string' || canonical.result.hash.toLowerCase() !== blockHash.toLowerCase()) return null
+  return `${height}:${blockHash.toLowerCase()}`
 }
 
 /**
- * Two-RPC finality proof for one Celo payin. Never throws.
+ * Two-RPC Celo payin proof. The default checks finalized heads. A fast
+ * reservation binds the exact receipt and requires two successor blocks.
  */
 export async function verifyCeloPayinFinalized(
   env: CeloGateEnv,
   terms: CeloPayinTerms,
   deps: CeloGateDeps = {},
+  fast?: { blockNumber: bigint; blockHash: string },
 ): Promise<{ ok: true; blockNumber: string; blockHash: string } | { ok: false; reason: string; alert: boolean }> {
   const f = deps.fetch ?? fetch
   const configured = typeof env.CELO_RPC_URL === 'string' ? env.CELO_RPC_URL.trim() : ''
@@ -304,6 +394,12 @@ export async function verifyCeloPayinFinalized(
     return { ok: false, reason: 'CELO_RPC_URL is not an independent https RPC', alert: false }
   }
   const urls = [CELO_FORNO_RPC, second]
+  if (fast) {
+    const chains = await Promise.all(urls.map(url => rpc(url, 'eth_chainId', [], f)))
+    if (chains.some(chain => !chain.ok || hexToBig(chain.result) !== BigInt(CELO_CHAIN_ID))) {
+      return { ok: false, reason: 'Celo fast payout RPC chain unverifiable', alert: false }
+    }
+  }
 
   // 1. Receipt on both RPCs: success, same block, qualifying Transfer.
   let blockNumber: bigint | null = null
@@ -315,7 +411,8 @@ export async function verifyCeloPayinFinalized(
     if (!receipt || typeof receipt !== 'object') {
       return { ok: false, reason: `Celo receipt not found (rpc ${i + 1})`, alert: false }
     }
-    if (typeof receipt.transactionHash === 'string' && receipt.transactionHash.toLowerCase() !== terms.txHash.toLowerCase()) {
+    if ((fast || typeof receipt.transactionHash === 'string') &&
+        (typeof receipt.transactionHash !== 'string' || receipt.transactionHash.toLowerCase() !== terms.txHash.toLowerCase())) {
       return { ok: false, reason: `Celo receipt is for another tx (rpc ${i + 1})`, alert: true }
     }
     if (receipt.status !== '0x1') return { ok: false, reason: `Celo payin tx did not succeed (rpc ${i + 1})`, alert: false }
@@ -330,7 +427,10 @@ export async function verifyCeloPayinFinalized(
     } else if (n !== blockNumber || h !== blockHash) {
       return { ok: false, reason: 'Celo receipt block differs between the two RPCs', alert: true }
     }
-    if (!receiptHasTransfer(receipt, terms)) {
+    if (fast && (n !== fast.blockNumber || h !== fast.blockHash)) {
+      return { ok: false, reason: 'Celo receipt block differs from the fast payout reservation', alert: true }
+    }
+    if (!receiptHasTransfer(receipt, terms, !!fast)) {
       return {
         ok: false,
         reason: `Celo payin has no Transfer of the order token to the order address for the order amount (rpc ${i + 1})`,
@@ -340,12 +440,15 @@ export async function verifyCeloPayinFinalized(
   }
   if (blockNumber === null || blockHash === null) return { ok: false, reason: 'Celo receipt unreadable', alert: false }
 
-  // 2. Finalized head at or above the payin block, on both RPCs.
+  // 2. Compare head heights on both RPCs.
   for (const [i, url] of urls.entries()) {
-    const r = await rpc(url, 'eth_getBlockByNumber', ['finalized', false], f)
+    const r = await rpc(url, 'eth_getBlockByNumber', [fast ? 'latest' : 'finalized', false], f)
     if (!r.ok || !r.result) return { ok: false, reason: `Celo finalized block unreadable (rpc ${i + 1})`, alert: false }
     const fin = hexToBig(r.result.number)
     if (fin === null) return { ok: false, reason: `Celo finalized block unreadable (rpc ${i + 1})`, alert: false }
+    if (fast && fin < blockNumber + 2n) {
+      return { ok: false, reason: `Celo payin has fewer than two successor blocks (rpc ${i + 1})`, alert: false }
+    }
     if (fin < blockNumber) {
       return { ok: false, reason: `Celo payin block not finalized yet (rpc ${i + 1})`, alert: false }
     }
@@ -358,7 +461,7 @@ export async function verifyCeloPayinFinalized(
     if (!r.ok || !r.result) return { ok: false, reason: `Celo payin block unreadable (rpc ${i + 1})`, alert: false }
     const h = typeof r.result.hash === 'string' ? r.result.hash.toLowerCase() : null
     if (!h) return { ok: false, reason: `Celo payin block unreadable (rpc ${i + 1})`, alert: false }
-    if (h !== blockHash) {
+    if (h !== blockHash || (fast && hexToBig(r.result.number) !== blockNumber)) {
       return { ok: false, reason: `Celo canonical block hash differs from the payin receipt (rpc ${i + 1})`, alert: true }
     }
   }

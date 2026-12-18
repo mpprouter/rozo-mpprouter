@@ -56,7 +56,7 @@ import {
   normalizeCoinbasePayment,
 } from './invoice-provider'
 import { coinbaseDailyCapAtomic, releaseDailySpend, reserveDailySpend } from './stripe-fulfillment'
-import { celoGateAlertText, celoSettlementGate, type CeloGateResult } from './celo-finality'
+import { bindCeloFastBasePayout, celoGateAlertText, celoSettlementGate, type CeloGateResult } from './celo-finality'
 import { enqueueCeloRetry, type CeloRetryProvider } from './celo-retry'
 
 // Funder wallet — same wallet that receives caller USDC AND pays
@@ -1410,32 +1410,7 @@ export async function settleCoinbaseEvent(
     }
   }
 
-  // 7d. Celo settlement gate (celo-finality.ts). For an order whose source
-  // chain is Celo (42220), on payin AND payout events alike: the Celo pause
-  // switch must be "off" and the payin block must be finalized with the same
-  // hash on two RPCs, with a Transfer matching the order. Otherwise nothing is
-  // paid and the event is kept (the payout webhook, a resend or a replay
-  // re-runs this). Any other source chain: no read, no change.
-  noteSourceChain(rec, binding.order?.source?.chainId)
-  const celo = await celoSettlementGate(env, {
-    chainHints: [evt.data?.source?.chainId],
-    order: binding.order,
-    eventTxHash: evt.data?.source?.txHash ?? null,
-  })
-  if (celo.applies && !celo.ok) {
-    return deferForCeloGate(env, plId, rec, eventId, celo, { provider: 'coinbase', eventType, rozoPaymentId })
-  }
-  if (celo.applies && celo.ok) {
-    rec.events.push({
-      kind: 'celo_finality_verified',
-      at: new Date().toISOString(),
-      event_id: eventId,
-      detail: { tx: celo.txHash, block: celo.blockNumber, hash: celo.blockHash },
-    })
-  }
-
   const invoiceAtomic: bigint = binding.invoiceAtomic
-  rec.invoiceAmountAtomic = invoiceAtomic.toString()
 
   // 7e. Funder tier (FUNDER_TIERS_ENABLED only; off = the legacy funder, no
   // extra check). The wallet the order actually paid out to pays this
@@ -1459,6 +1434,35 @@ export async function settleCoinbaseEvent(
     // is held to ORDER_CAP_USD, never the larger caps.
     binding.order?.source ?? null,
   )
+  // The authorized Celo path is available only to first-party OpenRouter
+  // invoices after Intents paid out to their configured funder.
+  noteSourceChain(rec, binding.order?.source?.chainId)
+  const celo = await celoSettlementGate(env, {
+    chainHints: [evt.data?.source?.chainId],
+    order: binding.order,
+    eventTxHash: evt.data?.source?.txHash ?? null,
+    ...(funder.ok && !binding.subsidy && rozoPaymentId && binding.order?.id === rozoPaymentId &&
+      binding.order?.metadata?.source === 'mpprouter-create-invoice' &&
+      binding.order.metadata.coinbasePaymentLinkId === plId && {
+        fast: {
+          invoiceKey: `openrouter:${plId}`, funderAddress: funder.address, invoiceAtomic,
+          bindPayout: (txHash: string) => bindCeloFastBasePayout(env, txHash, rozoPaymentId, `openrouter:${plId}`),
+        },
+      }),
+  })
+  if (celo.applies && !celo.ok) {
+    return deferForCeloGate(env, plId, rec, eventId, celo, { provider: 'coinbase', eventType, rozoPaymentId })
+  }
+  if (celo.applies && celo.ok) {
+    rec.events.push({
+      kind: celo.fast ? 'celo_fast_payout_verified' : 'celo_finality_verified',
+      at: new Date().toISOString(),
+      event_id: eventId,
+      detail: { tx: celo.txHash, block: celo.blockNumber, hash: celo.blockHash },
+    })
+  }
+  rec.invoiceAmountAtomic = invoiceAtomic.toString()
+
   const tierRefusal = !funder.ok
     ? funder.reason === 'receiver_not_tier_wallet'
       ? `${FUNDER_TIER_RECEIVER_MISMATCH_CODE}: order destination is not a configured funder wallet`
@@ -1802,7 +1806,7 @@ export async function settleCoinbaseEvent(
     binding.subsidy ? { voucher: binding.subsidy.voucherTransport, execToken: binding.subsidy.execToken, chain: binding.subsidy.voucherChain } : undefined,
   )
   // The tier-wallet path already defers payout lag to its queue.
-  if (!funder.expectedFunder && !await stillPayable(plId, invoiceAtomic)) {
+  if ((!funder.expectedFunder || (celo.applies && celo.ok && celo.fast)) && !await stillPayable(plId, invoiceAtomic)) {
     await releaseReservation()
     await decideSubsidyBeforeSend()
     rec.status = 'manual_review'
@@ -2987,7 +2991,7 @@ export async function fetchRozoPaymentById(env: Env, rozoId: string): Promise<an
   try {
     const r = await fetch(
       `${intentsReadBase(env)}/payments/${encodeURIComponent(rozoId)}`,
-      { headers: { 'X-API-Key': env.ROZO_INTENTS_API_KEY } },
+      { cf: { cacheTtl: 0 }, headers: { 'Cache-Control': 'no-cache, no-store', 'X-API-Key': env.ROZO_INTENTS_API_KEY } },
     )
     if (!r.ok) return null
     return await r.json()

@@ -184,6 +184,8 @@ migrations_dir = "migrations-metrics"
 ROUTER_CONFIG_JSON = '''
 {
   "INTENTS_WARMUP": "on",
+  "GIFT_CELO_ENABLED": "true",
+  "CELO_FAST_FULFILLMENT_ENABLED": "true",
   "INTERCOM_TICKET_TYPE_ID": "4",
   "REFERRAL_SUBSIDY_PAY_ENABLED": "false",
   "GIFT_PILOT_LIVE_ENABLED": "true",
