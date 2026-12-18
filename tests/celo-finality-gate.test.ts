@@ -12,7 +12,9 @@
  */
 
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
-import { handleRozoWebhook, webhookStatusFor, type FulfillmentRecord } from '../src/routes/webhook'
+import { FUNDER_WALLET, handleRozoWebhook, webhookStatusFor, type FulfillmentRecord } from '../src/routes/webhook'
+import { bitrefillMetadataBlock } from '../src/routes/bitrefill-binding'
+import { readCoinbaseExecGate } from '../src/routes/coinbase-exec-gate'
 import { listPausedDeliveries, recordPausedDelivery } from '../src/routes/checkout-control'
 import { replayPausedDeliveries } from '../src/routes/checkout-control-admin'
 import { handleAdminPayInvoice } from '../src/routes/pay-invoice-admin'
@@ -161,6 +163,37 @@ function celoOrder(over: Record<string, unknown> = {}, sourceOver: Record<string
 const FINAL_OK: ChainView = { receipt: celoReceipt(), finalized: BLOCK + 10, blockHash: HASH }
 const NOT_FINAL: ChainView = { receipt: celoReceipt(), finalized: BLOCK - 1, blockHash: HASH }
 
+async function managedBitrefillOrder() {
+  const invoiceId = 'ec9482de-1111-4222-8333-34a72b96b321'
+  const giftOrderId = 'ec9482de-1111-4222-8333-34a72b96b322'
+  const facts = {
+    invoiceId,
+    address: RECEIVER,
+    expiresAt: new Date(Date.now() + 40 * 60_000).toISOString(),
+    amountAtomic: 1_000_000n,
+    feeBps: 0,
+    serviceFeeAtomic: 0n,
+    callerPaysAtomic: 1_000_000n,
+  }
+  return {
+    invoiceId,
+    giftOrderId,
+    order: celoOrder({
+      orderId: `bitrefill_${invoiceId}`,
+      status: 'payment_payout_completed',
+      destination: {
+        chainId: '8453', receiverAddress: FUNDER_WALLET, tokenSymbol: 'USDC',
+        amount: '1.00', txHash: '0x' + '12'.repeat(32),
+      },
+      metadata: {
+        provider: 'bitrefill',
+        gift_managed: { v: 1, order_id: giftOrderId },
+        bitrefill: await bitrefillMetadataBlock(ADMIN_SECRET, facts),
+      },
+    }),
+  }
+}
+
 function stub(cfg: Partial<Up> = {}) {
   const up: Up = { order: celoOrder(), rpc1: FINAL_OK, rpc2: FINAL_OK, payStatus: 200, ...cfg }
   const calls = { pay: 0, celoRpc: 0, orderGet: 0, alerts: [] as string[] }
@@ -244,6 +277,82 @@ afterEach(() => {
 })
 
 // ── Webhook path ────────────────────────────────────────────────────────────
+
+describe('Celo finalized settlement concurrency', () => {
+  it.each(['coinbase', 'bitrefill'] as const)(
+    '%s sends once when two payout events race and the provider outcome is delayed and unknown',
+    async (provider) => {
+      const gift = provider === 'bitrefill' ? await managedBitrefillOrder() : null
+      const order = gift?.order ?? celoOrder(
+        { status: 'payment_payout_completed' },
+        { tokenSymbol: 'USDC', tokenAddress: CELO_USDC },
+      )
+      const plId = String(order.orderId)
+      const attest = vi.fn(async (request: Request) => {
+        const url = new URL(request.url)
+        expect(url.pathname).toBe(`/__purchase-internal/attest/${gift?.invoiceId}`)
+        expect(url.searchParams.get('order')).toBe(gift?.giftOrderId)
+        expect(url.searchParams.get('rozo')).toBe(ROZO_ID)
+        return Response.json({ managed: true, permitted: true })
+      })
+      const { env, kv } = makeEnv(gift ? {
+        BITREFILL_FUNDER_SEND_ENABLED: 'true',
+        GIFT_CARDS: { idFromName: (name: string) => name, get: () => ({ fetch: attest }) },
+      } : {})
+      const finalized = gift ? FINAL_OK : { ...FINAL_OK, receipt: celoReceipt({}, transferLog({ token: CELO_USDC })) }
+      const { calls } = stub({ order, rpc1: finalized, rpc2: finalized })
+      const underlyingFetch = globalThis.fetch
+      let releaseReads!: () => void
+      let releaseProvider!: () => void
+      const concurrentReads = new Promise<void>((resolve) => { releaseReads = resolve })
+      const providerResponse = new Promise<void>((resolve) => { releaseProvider = resolve })
+      let orderReads = 0
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input)
+        if (url.includes('intentapiv4.rozo.ai') && url.endsWith(`/payments/${ROZO_ID}`)) {
+          orderReads++
+          if (orderReads === 2) releaseReads()
+          await concurrentReads
+        }
+        if (url.includes('agentapi.rozo.ai/pay-invoice')) {
+          calls.pay++
+          await providerResponse
+          return new Response('upstream timeout', { status: 502 })
+        }
+        return underlyingFetch(input, init)
+      })
+      const payoutEvent = () => {
+        const payout = event('payment_payout_completed')
+        payout.data.orderId = plId
+        return payout
+      }
+      const first = payoutEvent()
+      const second = payoutEvent()
+      const send = async (evt: typeof first) => (await handleRozoWebhook(await signed(evt), env)).json()
+      const racing = [send(first), send(second)]
+      const drained = Promise.all(racing)
+      void drained.catch(() => undefined)
+      try {
+        await vi.waitFor(() => expect(calls.pay).toBe(1))
+        expect(await Promise.race(racing)).toMatchObject({ exec_gate_held: true })
+        expect((await readCoinbaseExecGate(env, plId))?.rozoPaymentId).toBe(ROZO_ID)
+        expect(await send(first)).toMatchObject({ dedup: true })
+        expect(calls.pay).toBe(1)
+      } finally {
+        releaseReads()
+        releaseProvider()
+        await drained
+      }
+      if (gift) expect(attest).toHaveBeenCalled()
+      const record = JSON.parse(kv._store.get(`invoice-fulfillment:${plId}`)!) as FulfillmentRecord
+      expect(record.status).toBe('pay_invoice_unknown')
+      expect(record.events.some((item) => item.kind === 'exec_gate_held')).toBe(true)
+      expect(await send(payoutEvent())).toMatchObject({ alreadyTerminal: 'pay_invoice_unknown' })
+      expect((await readCoinbaseExecGate(env, plId))?.rozoPaymentId).toBe(ROZO_ID)
+      expect(calls.pay).toBe(1)
+    },
+  )
+})
 
 describe('Celo gate: webhook payin_completed', () => {
   it('funder balance ample, payin NOT finalized: zero pay-invoice calls, event kept for a retry', async () => {
