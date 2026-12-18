@@ -1,3 +1,4 @@
+import { CELO_TOKENS } from '../src/routes/celo-finality'
 import { tonRawToFriendly } from '../src/routes/tron-ton-alpha'
 import { GIFT_TRON_HELD_MAX } from '../src/gift-cards/alpha-coins'
 import { StrKey } from '@stellar/stellar-sdk'
@@ -115,12 +116,12 @@ const TRON_ADDRESS = 'T' + 'A'.repeat(33), TON_RAW = '0:' + 'ab'.repeat(32)
 async function fixture(over: Record<string, unknown> = {}) {
   const calls: Record<string, number> = {}
   const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1 }
-  const bitrefill = { refuse: undefined as undefined | ((account: string, method: string, path: string) => number | 'drop' | undefined), invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string>,
+  const bitrefill = { invoiceLifetimeMs: 60 * 60_000, refuse: undefined as undefined | ((account: string, method: string, path: string) => number | 'drop' | undefined), invoices: new Map<string, any>(), delivered: new Set<string>(), searchFails: false, detailCountry: {} as Record<string, string>,
     // Open catalog: list pages by country (gift card filter / exclusion filter), dynamic product details, supplier USDC amounts.
     list: {} as Record<string, any[]>, excluded: {} as Record<string, any[]>, listFails: false, dynamic: new Map<string, any>(), dynamicAmount: {} as Record<string, string>,
     // Custom amounts: supplier range per pinned product, invoice request lines seen, and an override of the invoice line value.
     range: {} as Record<string, any>, invoiceLines: [] as any[], lineValue: undefined as string | undefined }
-  const intents = { alpha: undefined as Response | Error | undefined, alphaPatch: {} as Record<string, unknown>, alphaBodies: [] as any[], zecRefusal: undefined as string | undefined, zecRow: {} as Record<string, unknown>, lnRow: undefined as Record<string, unknown> | undefined, dryrun: undefined as Response | Error | undefined, dryruns: [] as any[], xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
+  const intents = { honorGiftCeloDeadline: true, alpha: undefined as Response | Error | undefined, alphaPatch: {} as Record<string, unknown>, alphaBodies: [] as any[], zecRefusal: undefined as string | undefined, zecRow: {} as Record<string, unknown>, lnRow: undefined as Record<string, unknown> | undefined, dryrun: undefined as Response | Error | undefined, dryruns: [] as any[], xlmRefusal: undefined as string | undefined, leaveRow: false, xlmRow: {} as Record<string, unknown>, quoteExpiresAt: undefined as string | undefined, dedicated: 'ready', sourceTokenAddress: undefined as string | undefined, rows: new Map<string, any>(), createMode: 'ok' as 'ok' | 'lost' | 'wrongDestination', sourceAmount: undefined as string | undefined, sourceReceiver: undefined as string | undefined }
   const authority = { active: new Set<string>() }
   const landing = { signers: new Map<string, { key: CryptoKey, wallet: string }>() }
   const pay = { mode: 'paid' as 'paid' | 'throw' }
@@ -159,7 +160,7 @@ async function fixture(over: Record<string, unknown> = {}) {
         const value = bitrefill.lineValue ?? (p.package_id !== undefined ? String(b2.packages.find(([id]) => id === p.package_id)![1]) : String(p.value))
         const id = crypto.randomUUID()
         const supplierAmount = d ? bitrefill.dynamicAmount[d.id] ?? value + '.5' : b2 === VIETNAM ? '4.25' : value + '.5'
-        const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: d ? d.currency : b2 === VIETNAM ? 'VND' : 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: supplierAmount, amount_base: Number(supplierAmount) * 1e6, decimals: 6, expires_at: new Date(Date.now() + 3600000).toISOString(), status: 'unpaid', address: SINK } }
+        const inv = { id, orders: [{ id: 'line' + (++n), product: { id: p.product_id, currency: d ? d.currency : b2 === VIETNAM ? 'VND' : 'USD', value } }], payment: { method: 'usdc_base', currency: 'USDC', amount: supplierAmount, amount_base: Number(supplierAmount) * 1e6, decimals: 6, expires_at: new Date(Date.now() + bitrefill.invoiceLifetimeMs).toISOString(), status: 'unpaid', address: SINK } }
         bitrefill.invoices.set(id, inv)
         return Response.json({ data: inv })
       }
@@ -212,6 +213,10 @@ async function fixture(over: Record<string, unknown> = {}) {
           source: { ...(body.intent === 'stellar_payin_contracts' && { receiverAddressContract: 'CAQPKW5AUPEA4C7OERZRUCBWT5RZDSETO4PR5REVRC5MT4CF3PBSKXQC', receiverMemoContract: 'memo_1234567890123' }), chainId: body.source.chainId, tokenSymbol: body.source.tokenSymbol, tokenAddress: intents.sourceTokenAddress ?? (stellar ? 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' : BASE_USDC), receiverAddress: intents.sourceReceiver ?? (stellar ? DEPOSIT_STELLAR : DEPOSIT_BASE), receiverMemo: stellar && (!dedicated || intents.dedicated === 'memo') ? (body.intent ? 'memo-7731' : '12345678') : null,
             ...(dedicated && { stellarPayin: { mode: 'dedicated_address', status: intents.dedicated === 'pending' ? 'pending' : 'ready' } }), amount, amountReceived: null, confirmedAt: null, txHash: null },
           destination: { chainId: body.destination.chainId, tokenSymbol: body.destination.tokenSymbol, tokenAddress: body.destination.tokenAddress, receiverAddress: intents.createMode === 'wrongDestination' ? '0x' + '77'.repeat(20) : body.destination.receiverAddress, amount: body.destination.amount, txHash: null, confirmedAt: null } }
+        if (body.source.chainId === '42220') {
+          row.source.tokenAddress = CELO_TOKENS[body.source.tokenSymbol as 'USDC' | 'USDT']
+          if (intents.honorGiftCeloDeadline) row.expiresAt = body.metadata.gift_celo_pay_by
+        }
         if (body.source.chainId === '9133') {
           if (intents.zecRefusal) {
             if (intents.leaveRow) intents.rows.set(body.orderId, row)
@@ -464,6 +469,53 @@ describe('catalog', () => {
     const before = f.fetches()
     for (let i = 0; i < 5; i++) expect((await f.api('GET', '/v1/catalog?query=netflix', { cred: null })).status).toBe(200)
     expect(f.fetches()).toBe(before)
+  })
+})
+
+describe('managed Celo gift checkout', () => {
+  it.each(['USDC', 'USDT'])('only opens a matching %s quote on a sufficiently long frozen supplier bill', async tokenSymbol => {
+    const f = await fixture({ GIFT_CELO_ENABLED: 'true' })
+    await f.bind()
+    const b = BRANDS[0], source = { chainId: '42220', tokenSymbol }
+    const { o } = await buy(f, b, { source })
+    const row = f.rowOf(o.order_id)
+    const [invoice] = f.bitrefill.invoices.values()
+    expect(Date.parse(invoice.payment.expires_at) - Date.parse(row.expiresAt)).toBe(40 * 60_000)
+    expect(o.next_action).toMatchObject({ type: 'pay', pay_by: row.expiresAt, payment: { chainId: '42220', tokenSymbol, decimals: 6 } })
+    expect(f.calls['bitrefill:invoice']).toBe(1)
+  })
+
+  it('does not classify a timely confirmation as late when the ledger polls afterwards', async () => {
+    const f = await fixture({ GIFT_CELO_ENABLED: 'true' })
+    await f.bind()
+    const { o } = await buy(f, BRANDS[0], { source: { chainId: '42220', tokenSymbol: 'USDC' } })
+    const row = f.rowOf(o.order_id)
+    payin(row)
+    at(Date.parse(row.expiresAt) + 31 * 60_000)
+    const result = await f.api('GET', '/v1/orders/' + o.order_id)
+    expect(result.json.payment_status).toBe('received')
+  })
+
+  it('keeps short supplier bills unpayable without reopening invoices or creating Intents orders', async () => {
+    const f = await fixture({ GIFT_CELO_ENABLED: 'true' })
+    await f.bind()
+    f.bitrefill.invoiceLifetimeMs = 44 * 60_000
+    for (const tokenSymbol of ['USDC', 'USDT']) {
+      const result = await f.api('POST', '/v1/quotes', { body: quoteBody(BRANDS[0], { chainId: '42220', tokenSymbol }) })
+      expect(result.json).toMatchObject({ status: 'indicative', reason: 'supplier_window_too_short', quote_id: null })
+    }
+    expect(f.calls['bitrefill:invoice']).toBe(1)
+    expect(f.calls['intents:create']).toBeUndefined()
+  })
+
+  it('refuses to expose a deposit address when Intents returns its ordinary expiry', async () => {
+    const f = await fixture({ GIFT_CELO_ENABLED: 'true' })
+    await f.bind()
+    f.intents.honorGiftCeloDeadline = false
+    await f.api('POST', '/v1/quotes', { body: quoteBody(BRANDS[0]) })
+    const { o } = await buy(f, BRANDS[0], { source: { chainId: '42220', tokenSymbol: 'USDC' } })
+    expect(o.next_action).toMatchObject({ type: 'contact_support' })
+    expect(o.case_reason).toBe('CELO_PAYIN_DEADLINE_MISMATCH')
   })
 })
 

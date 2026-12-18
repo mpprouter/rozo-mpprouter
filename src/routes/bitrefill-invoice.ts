@@ -32,6 +32,7 @@ import { OPENROUTER_APP_ID } from './existing-order'
 import { casUpdate } from './stripe-atomic'
 import { claimInvoiceKey } from './invoice-claim'
 import { isCeloChain } from './celo-finality'
+import { GIFT_CELO_MIN_PAY_WINDOW_MS, giftCeloEnabled, giftCeloPayBy } from '../gift-cards/celo-gift'
 import { reserveBitrefillCapacityAtCreate } from './bitrefill-capacity'
 import {
   BITREFILL_FEE_BPS,
@@ -647,7 +648,7 @@ export async function handleBitrefillFunderCreate(
   // is false means no order can exist upstream. nativeXlm: the ledger quoted
   // native XLM (Beta) for this managed invoice; nothing else opens it here.
   // nativeZec: the same for transparent ZEC, custody rail only.
-  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; dedicatedStellar?: true; nativeXlm?: true; nativeZec?: true; progress?: { posted: boolean } } = {},
+  opts: { managed?: ManagedInvoiceAuthorization; payinIntent?: 'stellar_payin_contracts'; dedicatedStellar?: true; nativeXlm?: true; nativeZec?: true; giftCelo?: true; progress?: { posted: boolean } } = {},
 ): Promise<Response> {
   const apiKey = env.ROZO_INTENTS_API_KEY
   if (!apiKey || !env.PAYINVOICE_ADMIN_SECRET) {
@@ -724,8 +725,16 @@ export async function handleBitrefillFunderCreate(
     return fail(400, 'UNSUPPORTED_SOURCE', src.error?.message ?? 'Unsupported source.', { supported: src.error?.supported })
   }
   const source = src.resolved
-  if (isCeloChain(source.chainId)) {
-    return fail(400, 'UNSUPPORTED_SOURCE', 'Celo is not available for Bitrefill invoices.')
+  const celo = isCeloChain(source.chainId)
+  const celoPayBy = giftCeloPayBy(expiresAtIso)
+  if (celo) {
+    if (!opts.giftCelo || !managedFor(opts.managed, invoiceId) || !giftCeloEnabled(env) ||
+        (source.tokenSymbol !== 'USDC' && source.tokenSymbol !== 'USDT')) {
+      return fail(400, 'UNSUPPORTED_SOURCE', 'Celo is not available for Bitrefill invoices.')
+    }
+    if (celoPayBy - Date.now() < GIFT_CELO_MIN_PAY_WINDOW_MS) {
+      return fail(400, 'MERCHANT_LINK_EXPIRES_TOO_SOON', 'The invoice cannot cover Celo finality and settlement.')
+    }
   }
   if (source.tokenSymbol === 'ZEC' && !zecOpen) {
     return fail(400, 'UNSUPPORTED_SOURCE', 'ZEC is not available for Bitrefill invoices.')
@@ -843,6 +852,7 @@ export async function handleBitrefillFunderCreate(
 
   const intentsBody = {
     appId: OPENROUTER_APP_ID,
+    ...(celo && { provider: 'rozo' as const }),
     orderId,
     type: 'exactOut',
     ...(managedFor(opts.managed, invoiceId) && opts.payinIntent === 'stellar_payin_contracts' &&
@@ -886,6 +896,7 @@ export async function handleBitrefillFunderCreate(
       // which is unchanged. Only a ManagedInvoiceAuthorization (in process,
       // never from a request) adds it; caller input never reaches metadata.
       ...(managedFor(opts.managed, invoiceId) ? { gift_managed: { v: 1, order_id: opts.managed!.orderId } } : {}),
+      ...(celo && { gift_celo_pay_by: new Date(celoPayBy).toISOString() }),
       // No refund address is collected: a ZEC payment that cannot settle goes to review.
       ...(isZec ? { merchant_link_expires_at: expiresAtIso, zec_refund_address_none: true } : {}),
       ...(client ? { client } : {}),

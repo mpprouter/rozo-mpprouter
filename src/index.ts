@@ -578,6 +578,8 @@ export interface Env extends GiftEnv {
   // Coinbase / Stripe / Bitrefill invoice; missing or any other value pauses.
   // Has no effect on orders from any other source chain.
   CELO_FULFILLMENT_PAUSED?: string
+  // Exact "true" allows authorized H+2 after a verified Base payout on the two supported checkout paths.
+  CELO_FAST_FULFILLMENT_ENABLED?: string
   // Second, independent Celo mainnet RPC for the finality check; the first is
   // the public forno.celo.org (cLabs). Plain [vars] entry in wrangler.toml
   // (public celo.drpc.org endpoint, no key, not a secret; never 1rpc.io or publicnode). Unset or blank falls back to

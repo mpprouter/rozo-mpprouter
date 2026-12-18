@@ -12,7 +12,9 @@
  */
 
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
-import { handleRozoWebhook, webhookStatusFor, type FulfillmentRecord } from '../src/routes/webhook'
+import { FUNDER_WALLET, handleRozoWebhook, webhookStatusFor, type FulfillmentRecord } from '../src/routes/webhook'
+import { bitrefillMetadataBlock } from '../src/routes/bitrefill-binding'
+import { readCoinbaseExecGate } from '../src/routes/coinbase-exec-gate'
 import { listPausedDeliveries, recordPausedDelivery } from '../src/routes/checkout-control'
 import { replayPausedDeliveries } from '../src/routes/checkout-control-admin'
 import { handleAdminPayInvoice } from '../src/routes/pay-invoice-admin'
@@ -26,7 +28,9 @@ import {
 } from '../src/routes/celo-retry'
 import { sweepCeloRetries } from '../src/routes/celo-retry-run'
 import {
+  BASE_PAYOUT_HUB_V2,
   CELO_TOKENS,
+  bindCeloFastBasePayout,
   celoFulfillmentPaused,
   celoPayinTerms,
   hasChain,
@@ -112,6 +116,7 @@ interface ChainView {
   receipt?: Record<string, unknown> | null
   receiptError?: boolean
   finalized?: number | null // null = no finalized tag / error
+  latest?: number
   blockHash?: string
 }
 
@@ -120,12 +125,15 @@ interface Up {
   rpc1: ChainView
   rpc2: ChainView
   payStatus: number
+  basePayout?: Record<string, unknown>
+  baseSecondPayout?: Record<string, unknown>
+  baseSecondChain?: string
 }
 
-function transferLog(opts: { token?: string; to?: string; amount?: bigint } = {}) {
+function transferLog(opts: { token?: string; from?: string; to?: string; amount?: bigint } = {}) {
   return {
     address: opts.token ?? CELO_USDT,
-    topics: [TRANSFER, pad(PAYER), pad(opts.to ?? RECEIVER)],
+    topics: [TRANSFER, pad(opts.from ?? PAYER), pad(opts.to ?? RECEIVER)],
     data: pad(hex(opts.amount ?? 1_000_000n)),
     removed: false,
   }
@@ -161,12 +169,47 @@ function celoOrder(over: Record<string, unknown> = {}, sourceOver: Record<string
 const FINAL_OK: ChainView = { receipt: celoReceipt(), finalized: BLOCK + 10, blockHash: HASH }
 const NOT_FINAL: ChainView = { receipt: celoReceipt(), finalized: BLOCK - 1, blockHash: HASH }
 
+async function managedBitrefillOrder() {
+  const invoiceId = 'ec9482de-1111-4222-8333-34a72b96b321'
+  const giftOrderId = 'ec9482de-1111-4222-8333-34a72b96b322'
+  const facts = {
+    invoiceId,
+    address: RECEIVER,
+    expiresAt: new Date(Date.now() + 40 * 60_000).toISOString(),
+    amountAtomic: 1_000_000n,
+    feeBps: 0,
+    serviceFeeAtomic: 0n,
+    callerPaysAtomic: 1_000_000n,
+  }
+  return {
+    invoiceId,
+    giftOrderId,
+    order: celoOrder({
+      orderId: `bitrefill_${invoiceId}`,
+      status: 'payment_payout_completed',
+      destination: {
+        chainId: '8453', receiverAddress: FUNDER_WALLET, tokenSymbol: 'USDC',
+        amount: '1.00', txHash: '0x' + '12'.repeat(32),
+      },
+      metadata: {
+        provider: 'bitrefill',
+        gift_managed: { v: 1, order_id: giftOrderId },
+        bitrefill: await bitrefillMetadataBlock(ADMIN_SECRET, facts),
+      },
+    }),
+  }
+}
+
 function stub(cfg: Partial<Up> = {}) {
   const up: Up = { order: celoOrder(), rpc1: FINAL_OK, rpc2: FINAL_OK, payStatus: 200, ...cfg }
   const calls = { pay: 0, celoRpc: 0, orderGet: 0, alerts: [] as string[] }
   const chainAnswer = (view: ChainView, body: any) => {
     calls.celoRpc++
     const method = body.method
+    if (method === 'eth_chainId') return Response.json({ result: hex(42220) })
+    if (method === 'eth_getBlockByNumber' && body.params[0] === 'latest') {
+      return Response.json({ result: { number: hex(view.latest ?? BLOCK - 1) } })
+    }
     if (method === 'eth_getTransactionReceipt') {
       if (view.receiptError) return Response.json({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'x' } })
       return Response.json({ jsonrpc: '2.0', id: 1, result: view.receipt ?? null })
@@ -195,6 +238,9 @@ function stub(cfg: Partial<Up> = {}) {
       }
       if (url.includes('agentapi.rozo.ai/pay-invoice')) {
         calls.pay++
+        if (JSON.parse(String(init?.body ?? '{}')).provider === 'bitrefill') {
+          return Response.json({ provider: 'bitrefill', ok: true, status: 'paid', signed: true }, { status: up.payStatus })
+        }
         return new Response(
           JSON.stringify({ success: true, coinbase: { protocolVersion: 'v1', captured: true, link: { usageCount: 1, maxUsage: 1 } } }),
           { status: up.payStatus },
@@ -204,6 +250,16 @@ function stub(cfg: Partial<Up> = {}) {
       if (url.includes('intentapiv4.rozo.ai')) {
         calls.orderGet++
         return up.order ? Response.json(up.order) : new Response('nf', { status: 404 })
+      }
+      if (url === 'https://mainnet.base.org' || url === 'https://base.drpc.org') {
+        const second = url === 'https://base.drpc.org'
+        const payout = (second ? up.baseSecondPayout : undefined) ?? up.basePayout
+        const rpc = JSON.parse(String(init?.body ?? '{}'))
+        if (rpc.method === 'eth_chainId') return Response.json({ result: (second ? up.baseSecondChain : undefined) ?? '0x2105' })
+        if (rpc.method === 'eth_getTransactionReceipt') return Response.json({ result: payout ?? null })
+        if (rpc.method === 'eth_getBlockByNumber' && payout) {
+          return Response.json({ result: { number: payout.blockNumber, hash: payout.blockHash } })
+        }
       }
       // Base funder balance: ample unless the test says otherwise.
       return Response.json({ jsonrpc: '2.0', id: 1, result: hex((up as any).lowBalance ? 1n : 100_000_000n) })
@@ -244,6 +300,190 @@ afterEach(() => {
 })
 
 // ── Webhook path ────────────────────────────────────────────────────────────
+
+describe('Celo finalized settlement concurrency', () => {
+  it.each(['coinbase', 'bitrefill'] as const)(
+    '%s sends once when two payout events race and the provider outcome is delayed and unknown',
+    async (provider) => {
+      const gift = provider === 'bitrefill' ? await managedBitrefillOrder() : null
+      const order = gift?.order ?? celoOrder(
+        { status: 'payment_payout_completed' },
+        { tokenSymbol: 'USDC', tokenAddress: CELO_USDC },
+      )
+      const plId = String(order.orderId)
+      const attest = vi.fn(async (request: Request) => {
+        const url = new URL(request.url)
+        expect(url.pathname).toBe(`/__purchase-internal/attest/${gift?.invoiceId}`)
+        expect(url.searchParams.get('order')).toBe(gift?.giftOrderId)
+        expect(url.searchParams.get('rozo')).toBe(ROZO_ID)
+        return Response.json({ managed: true, permitted: true })
+      })
+      const { env, kv } = makeEnv(gift ? {
+        BITREFILL_FUNDER_SEND_ENABLED: 'true',
+        GIFT_CARDS: { idFromName: (name: string) => name, get: () => ({ fetch: attest }) },
+      } : {})
+      const finalized = gift ? FINAL_OK : { ...FINAL_OK, receipt: celoReceipt({}, transferLog({ token: CELO_USDC })) }
+      const { calls } = stub({ order, rpc1: finalized, rpc2: finalized })
+      const underlyingFetch = globalThis.fetch
+      let releaseReads!: () => void
+      let releaseProvider!: () => void
+      const concurrentReads = new Promise<void>((resolve) => { releaseReads = resolve })
+      const providerResponse = new Promise<void>((resolve) => { releaseProvider = resolve })
+      let orderReads = 0
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input)
+        if (url.includes('intentapiv4.rozo.ai') && url.endsWith(`/payments/${ROZO_ID}`)) {
+          orderReads++
+          if (orderReads === 2) releaseReads()
+          await concurrentReads
+        }
+        if (url.includes('agentapi.rozo.ai/pay-invoice')) {
+          calls.pay++
+          await providerResponse
+          return new Response('upstream timeout', { status: 502 })
+        }
+        return underlyingFetch(input, init)
+      })
+      const payoutEvent = () => {
+        const payout = event('payment_payout_completed')
+        payout.data.orderId = plId
+        return payout
+      }
+      const first = payoutEvent()
+      const second = payoutEvent()
+      const send = async (evt: typeof first) => (await handleRozoWebhook(await signed(evt), env)).json()
+      const racing = [send(first), send(second)]
+      const drained = Promise.all(racing)
+      void drained.catch(() => undefined)
+      try {
+        await vi.waitFor(() => expect(calls.pay).toBe(1))
+        expect(await Promise.race(racing)).toMatchObject({ exec_gate_held: true })
+        expect((await readCoinbaseExecGate(env, plId))?.rozoPaymentId).toBe(ROZO_ID)
+        expect(await send(first)).toMatchObject({ dedup: true })
+        expect(calls.pay).toBe(1)
+      } finally {
+        releaseReads()
+        releaseProvider()
+        await drained
+      }
+      if (gift) expect(attest).toHaveBeenCalled()
+      const record = JSON.parse(kv._store.get(`invoice-fulfillment:${plId}`)!) as FulfillmentRecord
+      expect(record.status).toBe('pay_invoice_unknown')
+      expect(record.events.some((item) => item.kind === 'exec_gate_held')).toBe(true)
+      expect(await send(payoutEvent())).toMatchObject({ alreadyTerminal: 'pay_invoice_unknown' })
+      expect((await readCoinbaseExecGate(env, plId))?.rozoPaymentId).toBe(ROZO_ID)
+      expect(calls.pay).toBe(1)
+    },
+  )
+})
+
+describe('Celo reserved Base payout', () => {
+  it.each(['coinbase', 'bitrefill'] as const)(
+    '%s enables delivery after H+2 and the bound payout, then reuses the original execution lock',
+    async (provider) => {
+      const gift = provider === 'bitrefill' ? await managedBitrefillOrder() : null
+      const plId = String(gift?.order.orderId ?? PL)
+      const payoutTx = '0x' + '12'.repeat(32)
+      const order = {
+        ...celoOrder({
+          status: 'payment_payout_completed',
+          metadata: { source: 'mpprouter-create-invoice', coinbasePaymentLinkId: PL },
+          destination: { chainId: '8453', tokenSymbol: 'USDC', receiverAddress: FUNDER_WALLET, amount: '1.00', txHash: payoutTx },
+        }),
+        ...gift?.order,
+        payout: { actualAmount: '1.00' },
+        celoFastPayin: {
+          txHash: TX, blockHash: HASH, blockNumber: BLOCK, amountBaseUnits: '1000000',
+          payoutTxHash: payoutTx,
+          invoiceKey: gift ? `gift:${gift.invoiceId}` : `openrouter:${PL}`,
+        },
+      }
+      const { env, kv } = makeEnv({
+        CELO_FAST_FULFILLMENT_ENABLED: 'true',
+        ...(gift && {
+          BITREFILL_FUNDER_SEND_ENABLED: 'true',
+          GIFT_CARDS: {
+            idFromName: (name: string) => name,
+            get: () => ({ fetch: () => Promise.resolve(Response.json({ managed: true, permitted: true })) }),
+          },
+        }),
+      })
+      const basePayout = {
+        status: '0x1', transactionHash: payoutTx, blockNumber: hex(BLOCK + 100), blockHash: OTHER_HASH,
+        logs: [transferLog({ token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', from: BASE_PAYOUT_HUB_V2, to: FUNDER_WALLET })],
+      }
+      const { calls, up } = stub({
+        order,
+        rpc1: { ...NOT_FINAL, latest: BLOCK + 2 },
+        rpc2: { ...NOT_FINAL, latest: BLOCK + 1 },
+      })
+      const send = async (target = env) => {
+        const payout = event('payment_payout_completed')
+        payout.data.orderId = plId
+        return (await handleRozoWebhook(await signed(payout), target)).json()
+      }
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      up.rpc2.latest = BLOCK + 2
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      up.basePayout = basePayout
+      env.CELO_FAST_FULFILLMENT_ENABLED = undefined
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      env.CELO_FAST_FULFILLMENT_ENABLED = 'true'
+      const invoiceKey = order.celoFastPayin.invoiceKey
+      order.celoFastPayin.invoiceKey = 'other-invoice'
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      order.celoFastPayin.invoiceKey = invoiceKey
+      order.celoFastPayin.payoutTxHash = TX
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      order.celoFastPayin.payoutTxHash = payoutTx
+      order.payout.actualAmount = '0.999999'
+      const isolated = makeEnv({
+        ...env,
+        MPP_STORE: makeKv(),
+        ATOMIC_STORE: makeAtomicStoreMock(),
+      }).env
+      expect(await send(isolated)).toMatchObject(gift ? { status: 'order_binding_failed' } : { deferred: 'celo_finality' })
+      order.payout.actualAmount = '250.000001'
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      order.payout.actualAmount = '1.00'
+      up.baseSecondChain = '0x1'
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      up.baseSecondChain = undefined
+      up.baseSecondPayout = { ...basePayout, blockHash: HASH }
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      up.baseSecondPayout = {
+        ...basePayout,
+        logs: [transferLog({ token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', from: PAYER, to: FUNDER_WALLET })],
+      }
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      up.baseSecondPayout = undefined
+      up.basePayout = { ...basePayout, logs: [transferLog({ to: RECEIVER })] }
+      expect(await send()).toMatchObject({ deferred: 'celo_finality' })
+      up.basePayout = basePayout
+      up.rpc2.blockHash = OTHER_HASH
+      expect(await send()).toMatchObject({ deferred: 'celo_finality', reason: expect.stringMatching(/canonical block hash differs/) })
+      up.rpc2.blockHash = HASH
+      expect(calls.pay).toBe(0)
+      await send()
+      expect(calls.pay).toBe(1)
+      expect((await readCoinbaseExecGate(env, plId))?.rozoPaymentId).toBe(ROZO_ID)
+      expect(JSON.parse(kv._store.get(`invoice-fulfillment:${plId}`)!).events).toContainEqual(
+        expect.objectContaining({ kind: 'celo_fast_payout_verified' }),
+      )
+      await send()
+      expect(calls.pay).toBe(1)
+    },
+  )
+  it('binds a Base payout hash to only one checkout, re-entrantly for the original order', async () => {
+    const { env } = makeEnv()
+    const first = [ROZO_ID, `openrouter:${PL}`] as const
+    const second = ['bbbbbbbb-3333-4444-5555-666666666666', 'gift:other'] as const
+    const results = await Promise.all([bindCeloFastBasePayout(env, TX, ...first), bindCeloFastBasePayout(env, TX.toUpperCase(), ...second)])
+    expect(results.filter(Boolean)).toHaveLength(1)
+    expect(await bindCeloFastBasePayout(env, TX, ...first)).toBe(results[0])
+    expect(await bindCeloFastBasePayout(env, TX, ...second)).toBe(results[1])
+  })
+})
 
 describe('Celo gate: webhook payin_completed', () => {
   it('funder balance ample, payin NOT finalized: zero pay-invoice calls, event kept for a retry', async () => {

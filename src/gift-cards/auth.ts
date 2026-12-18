@@ -68,6 +68,7 @@ export interface GiftEnv {
   GIFT_XLM_ENABLED?: string
   /** Transparent ZEC as a gift card source (purchase-config.ts giftZecOpen). "true" = everyone, "beta" = marked requests only. */
   GIFT_ZEC_ENABLED?: string
+  GIFT_CELO_ENABLED?: string
   GIFT_LIGHTNING_ENABLED?: string
   GIFT_TRON_USDT_ENABLED?: string
   GIFT_TRX_ENABLED?: string

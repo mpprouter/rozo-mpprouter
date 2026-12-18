@@ -31,6 +31,7 @@
 import { StrKey } from '@stellar/stellar-sdk'
 import { passkeyClaimConfig } from './passkey-claim'
 import { admitNewGiftOrder, publicGiftOrders, publicOrderLimitReached } from './public-orders'
+import { CELO_TOKENS } from '../routes/celo-finality'
 import { SOLANA_STABLE_MINTS } from '../routes/native-sources'
 import { hash, type GiftEnv } from './auth'
 import { type ApprovedProduct, type DetailDiag, parseProductPackages, readBitrefillProductJson, type ProductDetail } from './bitrefill-catalog'
@@ -47,18 +48,19 @@ import {
 } from './delegations'
 import { computeServiceFeeAtomic, formatUsdcAtomic, parseUsdcAtomic } from '../routes/checkout-web-pricing'
 import { BITREFILL_FEE_BPS, bitrefillFrozenPricingOk, bitrefillReceiverRefusal, readBitrefillFacts } from '../routes/bitrefill-binding'
-import { STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
+import { CELO_CHAIN, celoTokenAccepted, STABLE_SOURCES, XLM_KEY, ZEC_KEY, XLM_MAX_USD, parseNativeSources, supportedSources, isBtcOnchain, isNativeSymbol, isOpenRouterOnlyNativeSource, isStellarXlm } from '../routes/native-sources'
 import { MANAGED_INTERNAL_HEADER, giftManagedMarker } from './managed-invoice'
 import { ALPHA_MIN_ATOMIC, ALPHA_MIN_PAY_WINDOW_MS, ALPHA_SEEN_GRACE_MS, ALPHA_SETTLE_MARGIN_MS, alphaCoin, alphaNetworkFee, alphaOffered, alphaOpen, alphaReceived, alphaShortfall, GIFT_TRON_HELD_MAX, holdTron, openAlphaPayment, tronBuyerFull, tronFull } from './alpha-coins'
 import {
   COUNTRIES, OPEN_CATALOG_DAILY_PAGES, OPEN_CATALOG_RETRY_MS, OPEN_CATALOG_TTL_MS, OPEN_DETAIL_DAILY_LIMIT, OPEN_RECHECK_DAILY_LIMIT,
   admitOpenProduct, markCountryTried, openCatalogDenylist, openCatalogEnabled, readCountryCache, readCountryCatalog, readExcludedIds,
   writeCountryCache, type OpenItem, type RefreshDiag } from './open-catalog'
+import { GIFT_CELO_SETTLEMENT_MS, giftCeloEnabled, giftCeloPayBy } from './celo-gift'
 import { canonicalFace, checkFaceAmount, clipRange, customAmountEnabled, type FaceRange } from './custom-amount'
 
 const OPENROUTER_APP_ID = 'merchant_openrouter'
 const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
-const CELO_CHAIN = '42220'
+
 /** Bitrefill invoice expiry minus this = latest buyer payment (pilot value). */
 export const PURCHASE_SETTLEMENT_MARGIN_MS = 10 * 60_000
 /** A quote is payable only with at least this much pay window left. */
@@ -202,12 +204,15 @@ const giftNatives = (env: { NATIVE_SOURCES?: string }, offer: Offer) => {
   if (offer.zec) out.add(ZEC_KEY)
   return out
 }
-/** Sources this merchant accepts: the funder model's restrictions (no Celo, on-chain BTC, OpenRouter-only LTC / DOGE / BCH; ZEC only while offered). */
+/** Sources this merchant accepts: the funder model's restrictions (on-chain BTC, OpenRouter-only LTC / DOGE / BCH; ZEC only while offered). */
 export function allowedSources(env: GiftEnv & { NATIVE_SOURCES?: string }, offer: Offer = { xlm: false, zec: false, ln: false }): Record<string, string[]> {
   const all = supportedSources(STABLE_SOURCES, giftNatives(env, offer))
   const out: Record<string, string[]> = {}
   for (const [chain, tokens] of Object.entries(all)) {
-    if (chain === CELO_CHAIN) continue
+    if (chain === CELO_CHAIN) {
+      if (giftCeloEnabled(env)) out[chain] = tokens.filter(celoTokenAccepted)
+      continue
+    }
     const t = tokens.filter(s => (s !== 'ZEC' || offer.zec) && !isBtcOnchain(chain, s) && !isOpenRouterOnlyNativeSource(chain, s))
     if (t.length) out[chain] = t
   }
@@ -874,8 +879,12 @@ export class PurchaseLedger {
     // ZEC: the bill must outlive the price lock plus confirmations, so an older
     // open bill is replaced instead of shared.
     const zec = isZec(source), alpha = !!alphaCoin(source)
-    const minLife = zec ? (await import('../routes/create-invoice')).zecMinLinkLifeMs('custody') : PURCHASE_SETTLEMENT_MARGIN_MS + (alpha ? ALPHA_MIN_PAY_WINDOW_MS : PURCHASE_MIN_PAY_WINDOW_MS)
-    const attempt = await this.openInvoice(ctx.owner, buyer.wallet, product, pick, zec || alpha ? minLife + ZEC_ORDER_WINDOW_MS : minLife)
+    const celo = source.chainId === CELO_CHAIN
+    const settlementMargin = celo ? GIFT_CELO_SETTLEMENT_MS : PURCHASE_SETTLEMENT_MARGIN_MS
+    const minLife = zec ? (await import('../routes/create-invoice')).zecMinLinkLifeMs('custody') : settlementMargin + (alpha ? ALPHA_MIN_PAY_WINDOW_MS : PURCHASE_MIN_PAY_WINDOW_MS)
+    // A Celo quote reuses even a short open bill to avoid minting a replacement
+    // on every retry. Its actual cutoff below decides whether it is payable.
+    const attempt = await this.openInvoice(ctx.owner, buyer.wallet, product, pick, zec || alpha ? minLife + ZEC_ORDER_WINDOW_MS : celo ? 0 : minLife)
     if (attempt === 'rate') return perr(429, 'RATE_LIMITED', {}, { 'Retry-After': '3600' })
     if (attempt === 'limit') return this.indicative(product, pickId, pick.face_amount, source, 'order_limit_reached', isCustom)
     if (!attempt || !attempt.invoice) return this.indicative(product, pickId, pick.face_amount, source, 'supplier_unavailable', isCustom)
@@ -894,7 +903,9 @@ export class PurchaseLedger {
       return this.indicative(product, pickId, pick.face_amount, source, 'limit_exceeded', isCustom)
     if ((zec && invAtomic + fee < ZEC_MIN_ATOMIC) || (alpha && invAtomic + fee < ALPHA_MIN_ATOMIC))
       return this.indicative(product, pickId, pick.face_amount, source, 'below_source_minimum', isCustom)
-    const payBy = Date.parse(inv.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS
+    const payBy = Date.parse(inv.expires_at) - settlementMargin
+    if (celo && payBy - now() < PURCHASE_MIN_PAY_WINDOW_MS)
+      return this.indicative(product, pickId, pick.face_amount, source, 'supplier_window_too_short', isCustom)
     const payable = payBy - now() >= PURCHASE_MIN_PAY_WINDOW_MS
     const dedupe = 'pq-src:' + ctx.owner + ':' + attempt.id + ':' + source.chainId + ':' + source.tokenSymbol + (source.stellarWallet ? ':wallet' : source.intent ? ':' + source.intent : '')
     const quote = await this.store.transaction(async tx => {
@@ -1056,11 +1067,14 @@ export class PurchaseLedger {
     const attempt = await this.store.get<Attempt>('pinv:' + q.attempt)
     const requote = (reason: string) => perr(409, 'REQUOTE_REQUIRED', { reason })
     if (q.expires_at <= now()) return requote('quote_expired')
+    const celo = q.source.chainId === CELO_CHAIN
+    if (celo && (!giftCeloEnabled(this.env) || !celoTokenAccepted(q.source.tokenSymbol))) return requote('source_unavailable')
     // An XLM quote (asked with ?beta=xlm) is ordered only while XLM is still open.
     const xlm = isStellarXlm(q.source.chainId, q.source.tokenSymbol)
     if ((xlm && !giftXlmOpen(this.env)) || (isZec(q.source) && !giftZecOpen(this.env)) || (alphaCoin(q.source) && !alphaOpen(this.env, q.source))) return requote('source_unavailable')
     if (!attempt || attempt.state !== 'created' || !attempt.invoice || attempt.order_id || attempt.invoice.invoice_id !== q.invoice_id ||
       attempt.invoice.amount !== q.invoice_amount || q.pay_by - now() < PURCHASE_MIN_PAY_WINDOW_MS) return requote('quote_not_payable')
+    if (celo && !(giftCeloPayBy(attempt.invoice.expires_at) - now() >= PURCHASE_MIN_PAY_WINDOW_MS)) return requote('quote_not_payable')
     if (pre.funder.toLowerCase() !== q.funder.toLowerCase()) return requote('settlement_changed')
     // A quote priced at a different service fee (e.g. 1% before 2026-12-15)
     // would create an order whose total differs from the quote: requote.
@@ -1084,10 +1098,10 @@ export class PurchaseLedger {
       const fresh = await this.openRecheck(openProduct)
       if (!fresh || !(q.custom ? this.customStillValid(openProduct, fresh, q.face.amount) : fresh.packages.some(x => x.package_id === q.package_id && x.face_amount === q.face.amount)))
         return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
-    } else if (q.custom) {
-      // Pinned product, custom amount: a fresh detail read (never the cache).
+    } else if (q.custom || celo) {
       const fresh = await this.freshPinnedDetail(product)
-      if (!fresh || fresh.status !== 'available' || !this.customStillValid(product, fresh, q.face.amount)) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
+      if (!fresh || fresh.status !== 'available' || !(q.custom ? this.customStillValid(product, fresh, q.face.amount) :
+        fresh.packages.some(x => x.package_id === q.package_id && x.face_amount === q.face.amount))) return perr(503, 'PURCHASE_PAUSED', { reason: 'product_unavailable' })
     }
     const t = now()
     const outcome = await this.store.transaction(async tx => {
@@ -1097,6 +1111,7 @@ export class PurchaseLedger {
       if (byKey || byQ) return { existing: true as const }
       const a = await tx.get<Attempt>('pinv:' + q.attempt)
       if (!a || a.state !== 'created' || a.order_id || !a.invoice || a.invoice.invoice_id !== q.invoice_id || q.expires_at <= now()) return 'requote' as const
+      if (celo && !(giftCeloPayBy(a.invoice.expires_at) - now() >= PURCHASE_MIN_PAY_WINDOW_MS)) return 'requote' as const
       if (await tx.get('managed-invoice:' + q.invoice_id)) return 'requote' as const
       let eligible = ctx.kind === 'guest' ? this.guestAdmitted(ctx) : allowlisted(this.env, buyer.wallet)
       if (!eligible && ctx.kind === 'jws' && publicGiftOrders(this.env) && passkeyClaimConfig(this.env)) {
@@ -1180,6 +1195,7 @@ export class PurchaseLedger {
         { provider: 'bitrefill', bitrefill: { invoiceId: o.invoice.invoice_id, address: o.invoice.address, amount: o.invoice.amount, expiresAt: o.invoice.expires_at }, source: alphaCoin(o.source) ? { ...ALPHA_ORDER_SOURCE } : { ...o.source } },
         resolveSource, null, null, { managed: managedInvoiceAuthorization(o.invoice.invoice_id, o.order_id), payinIntent: o.source.intent, dedicatedStellar: o.dedicatedStellar,
           ...isStellarXlm(o.source.chainId, o.source.tokenSymbol) && { nativeXlm: true as const },
+          ...o.source.chainId === CELO_CHAIN && giftCeloEnabled(this.env) && { giftCelo: true as const },
           ...isZec(o.source) && { nativeZec: true as const }, progress })
       status = r.status
       body = await r.json().catch(() => null)
@@ -1250,9 +1266,12 @@ export class PurchaseLedger {
         return
       }
       if (alphaCoin(o.source)) { await this.openAlpha(o, v.payment.rozoPaymentId, v.expiresAt); return }
-      const payBy = Math.min(Date.parse(o.invoice.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS, v.expiresAt ?? Infinity, v.lockedUntil ?? Infinity)
+      const celo = o.source.chainId === CELO_CHAIN
+      const billEnd = Date.parse(o.invoice.expires_at)
+      const payBy = Math.min(celo ? giftCeloPayBy(o.invoice.expires_at) : billEnd - PURCHASE_SETTLEMENT_MARGIN_MS, v.expiresAt ?? Infinity, v.lockedUntil ?? Infinity)
       await this.update(o.order_id, ['opening', 'manual_review'], {
-        state: payBy > now() ? 'awaiting_payment' : 'expired', rozo_payment_id: v.payment.rozoPaymentId, payment: v.payment, pay_by: payBy,
+        state: (celo ? payBy - now() >= PURCHASE_MIN_PAY_WINDOW_MS : payBy > now()) ? 'awaiting_payment' : 'expired', rozo_payment_id: v.payment.rozoPaymentId, payment: v.payment, pay_by: payBy,
+        ...celo && { settle_by: billEnd - PURCHASE_SETTLEMENT_MARGIN_MS },
         ...isZec(o.source) && { settle_by: Date.parse(o.invoice.expires_at) - PURCHASE_SETTLEMENT_MARGIN_MS, min_amount: zecMinAmount(read.row) },
         case_reason: undefined, reconcile_stage: undefined,
       }, x => x.state === 'opening' || x.reconcile_stage === 'payment_open')
@@ -1294,6 +1313,10 @@ export class PurchaseLedger {
       return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     if (!paySource) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const exp = row?.expiresAt === undefined || row?.expiresAt === null ? undefined : Date.parse(String(row.expiresAt))
+    // The buyer-visible cutoff must also be the persisted Intents deadline.
+    // A legacy Intents deployment returns its default TTL and is not payable.
+    if (o.source.chainId === CELO_CHAIN && exp !== giftCeloPayBy(o.invoice.expires_at))
+      return { ok: false, reason: 'CELO_PAYIN_DEADLINE_MISMATCH' }
     if (exp !== undefined && !Number.isFinite(exp)) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
     const memo = typeof src.receiverMemo === 'string' && src.receiverMemo ? src.receiverMemo : undefined
     if (o.source.stellarWallet && (!memo || !/^[0-9]{8}$/.test(memo) || !StrKey.isValidEd25519PublicKey(src.receiverAddress) || src.stellarPayin?.mode === 'dedicated_address'))
@@ -1320,7 +1343,11 @@ export class PurchaseLedger {
     const solana = o.source.chainId === '900'
     const solanaScale = solana ? solanaDecimals(sym, src.tokenAddress) : undefined
     if (solana && solanaScale === undefined) return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
-    const decimals = solana ? solanaScale : xlm ? 7 : zec || ln ? 8 : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
+    const celo = o.source.chainId === CELO_CHAIN
+    if (celo && ((sym !== 'USDC' && sym !== 'USDT') || !same(src.tokenAddress, CELO_TOKENS[sym]) ||
+        !/^0x[0-9a-f]{40}$/i.test(src.receiverAddress) || !/^\d+(?:\.\d{1,6})?$/.test(String(src.amount))))
+      return { ok: false, reason: 'PAYMENT_EVIDENCE_MISMATCH' }
+    const decimals = celo ? 6 : solana ? solanaScale : xlm ? 7 : zec || ln ? 8 : String(src.chainId) === '8453' && sym === 'USDC' && same(src.tokenAddress, BASE_USDC) ? 6 : undefined
     return {
       ok: true, expiresAt: exp, ...(xlm || zec) && { lockedUntil: lock },
       payment: { rozoPaymentId: row.id, chainId: String(src.chainId), tokenSymbol: sym, tokenAddress: typeof src.tokenAddress === 'string' ? src.tokenAddress : '', amount: ln?.btc ?? String(src.amount), receiverAddress: ln?.invoice ?? src.receiverAddress, ...memo && { memo },
@@ -1565,7 +1592,7 @@ export class PurchaseLedger {
       : ready && o.claim_mode === 'guest' ? { type: 'claim_with_guest_session' }
       : ready && origin ? { type: 'open_owner_claim_page', url: origin + '/claim-pk/' + o.order_id }
         : fulfillment_status === 'review_required' ? { type: 'contact_support' }
-          : payment_status === 'expired' ? { type: 'requote' }
+          : payment_status === 'expired' ? { type: o.source.chainId === CELO_CHAIN ? 'contact_support' : 'requote' }
             : fulfillment_status === 'completed' ? { type: 'none' } : { type: 'wait', poll_after_seconds: 15 }
     return {
       order_id: o.order_id, product_id: o.product.product_id, brand: o.product.brand, country: o.product.country, package_id: o.product.custom ? null : o.product.package_id,
