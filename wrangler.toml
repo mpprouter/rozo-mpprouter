@@ -1,0 +1,91 @@
+# Sample configuration. Replace every REPLACE_ value and the hostnames, and set
+# the same hostnames in src/site.ts. `wrangler deploy --dry-run` works as is.
+name = "mpprouter"
+main = "src/index.ts"
+compatibility_date = "2026-04-09"
+compatibility_flags = ["nodejs_compat", "fetch_redirect_error"]
+
+# Several jobs assume this cadence. Do not run it more often.
+[triggers]
+crons = ["*/2 * * * *"]
+
+# [[routes]]
+# pattern = "router.example.com"
+# custom_domain = true
+
+# Hosted provider paywalls, one label under your zone:
+# [[routes]]
+# pattern = "*-pay.example.com/*"
+# zone_name = "example.com"
+
+[[services]]
+binding = "SELF"
+service = "mpprouter" # must equal `name` above
+
+[[kv_namespaces]]
+binding = "MPP_STORE"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[[durable_objects.bindings]]
+name = "ATOMIC_STORE"
+class_name = "AtomicStoreDO"
+
+[[durable_objects.bindings]]
+name = "PLAYGROUND_LEDGER"
+class_name = "PlaygroundLedger"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["AtomicStoreDO", "PlaygroundLedger"]
+
+# Optional: per-request LLM usage rows. Delete this block if you do not want
+# them; a binding with a placeholder id cannot be deployed.
+[[d1_databases]]
+binding = "USAGE_DB"
+database_name = "mpprouter-usage"
+database_id = "REPLACE_WITH_USAGE_D1_ID"
+migrations_dir = "migrations"
+
+# Optional: public service-quality metrics. Delete the block to go without.
+[[d1_databases]]
+binding = "ROUTE_METRICS_DB"
+database_name = "mpprouter-route-metrics"
+database_id = "REPLACE_WITH_METRICS_D1_ID"
+migrations_dir = "migrations-metrics"
+
+[vars]
+# Mainnet: real money. Use stellar:testnet and a testnet RPC URL while you try it.
+STELLAR_NETWORK = "stellar:pubnet"
+STELLAR_RPC_URL = "https://soroban-rpc.mainnet.stellar.gateway.fm"
+STELLAR_ROUTER_PUBLIC = "REPLACE_WITH_G_ADDRESS_THAT_RECEIVES_USDC"
+STELLAR_GAS_PUBLIC = "REPLACE_WITH_G_ADDRESS_OF_THE_GAS_SPONSOR"
+STELLAR_X402_PAY_TO = "REPLACE_WITH_G_ADDRESS_THAT_RECEIVES_USDC"
+X402_ENABLED = "true"
+TEMPO_RPC_URL = "https://rpc.tempo.xyz"
+TEMPO_ROUTER_ADDRESS = "REPLACE_WITH_0X_ADDRESS_THAT_PAYS_MERCHANTS"
+XLM_USD_RATE = "0.15"
+
+# Optional surfaces, all off here. Read docs/ before turning one on.
+PLAYGROUND_ENABLED = "false"
+PLAYGROUND_CHANNEL_ENABLED = "false"
+PROVIDERS_ENDPOINT_ENABLED = "false"
+PROVIDER_SPONSOR_ENABLED = "false"
+MPPSCAN_REGISTER_ENABLED = "false"
+
+# Addresses you refuse to deal with, separated by commas or spaces. Payments
+# from them, and registrations naming them, are refused before any side effect.
+# See the README for what the screen cannot see.
+# An entry that is not an address stops all paid calls until it is fixed.
+BLOCKED_ADDRESSES = ""
+
+# Secrets, set each with `wrangler secret put <NAME>`:
+#   MPP_SECRET_KEY                   binds 402 challenges; any long random value
+#   STELLAR_GAS_SECRET               S... key of the gas sponsor (holds XLM only)
+#   STELLAR_X402_FACILITATOR_SECRET  S... key that submits x402 settlements
+#   TEMPO_ROUTER_PRIVATE_KEY         0x... key that pays merchants
+#   RECEIPT_SIGNING_SECRET           S... key that signs refund receipts; holds no funds
+#   ADMIN_TOKEN                      operator access to the refund queue
+#   REFUND_EXECUTOR_TOKEN            least-authority token of your refund executor
+#   PLAYGROUND_RECON_TOKEN           only for the playground totals endpoint
+#   ALERT_WEBHOOK_URL                optional; receives {"text": "..."}
+#   STELLAR_RPC_URL_PRIMARY, TEMPO_RPC_URL_PRIMARY   optional keyed RPC URLs

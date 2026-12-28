@@ -1,0 +1,36 @@
+{
+  "name": "mpprouter",
+  "version": "0.1.0",
+  "private": true,
+  "license": "BSD-2-Clause",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "refund-channel": "tsx scripts/refund-stellar-channel.ts"
+  },
+  "dependencies": {
+    "@stellar/mpp": "0.7.1",
+    "@stellar/stellar-sdk": "^16.4.1",
+    "@x402/core": "^2.28.0",
+    "@x402/stellar": "^2.28.0",
+    "mppx": "0.7.0",
+    "tsx": "^4.21.0",
+    "viem": "^2.51.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4",
+    "@types/node": "^26.1.0",
+    "typescript": "^5",
+    "vitest": "^4.1.4",
+    "wrangler": "^4"
+  },
+  "overrides": {
+    "@stellar/mpp": {
+      "mppx": "$mppx",
+      "@stellar/stellar-sdk": "$@stellar/stellar-sdk"
+    }
+  }
+}

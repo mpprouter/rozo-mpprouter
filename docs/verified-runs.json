@@ -1,0 +1,236 @@
+{
+  "note": "Real paid test calls through the hosted router. Payment references are withheld because they identify the test wallet.",
+  "updated": "2026-10-25",
+  "services": [
+    {
+      "id": "alphavantage_alphavantage_company-overview",
+      "days": {
+        "2026-08-18": {
+          "pass": 1
+        },
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "anthropic_chat_completions",
+      "days": {
+        "2026-08-24": {
+          "pass": 1
+        },
+        "2026-10-25": {
+          "fail": 1,
+          "pass": 1
+        }
+      }
+    },
+    {
+      "id": "anthropic_messages",
+      "days": {
+        "2026-08-18": {
+          "fail": 2
+        },
+        "2026-08-24": {
+          "pass": 1
+        },
+        "2026-10-25": {
+          "fail": 2,
+          "pass": 1
+        }
+      }
+    },
+    {
+      "id": "coingecko_simple_price",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "deepgram_deepgram_list-models",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "deepl_deepl_languages",
+      "days": {
+        "2026-08-18": {
+          "pass": 1
+        },
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "deepseek_chat",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "exa_search",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "fal_flux_schnell",
+      "days": {
+        "2026-08-18": {
+          "pass": 1
+        },
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "firecrawl_scrape",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "grok_grok_chat",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "groq_chat",
+      "days": {
+        "2026-09-02": {
+          "fail": 1,
+          "pass": 1
+        },
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "mapbox_mapbox_geocode-forward",
+      "days": {
+        "2026-08-18": {
+          "pass": 1
+        },
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "mistral_mistral_chat",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "openai_chat",
+      "days": {
+        "2026-10-25": {
+          "fail": 1,
+          "pass": 1
+        }
+      }
+    },
+    {
+      "id": "openweather_openweather_current-weather",
+      "days": {
+        "2026-08-18": {
+          "pass": 1
+        },
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "parallel_search",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "perplexity_perplexity_chat",
+      "days": {
+        "2026-10-25": {
+          "fail": 1,
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "storage_upload",
+      "days": {
+        "2026-10-25": {
+          "fail": 2,
+          "skip": 1
+        }
+      }
+    },
+    {
+      "id": "tavily_tavily_search",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "wolframalpha_wolframalpha_short-answer",
+      "days": {
+        "2026-08-18": {
+          "pass": 1
+        },
+        "2026-10-25": {
+          "fail": 1,
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "mercury_events_by_contract",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "mercury_txs_by_contract",
+      "days": {
+        "2026-10-25": {
+          "pass": 2
+        }
+      }
+    },
+    {
+      "id": "mercury_txs_by_hash",
+      "days": {
+        "2026-10-25": {
+          "pass": 2,
+          "fail": 1
+        }
+      }
+    }
+  ]
+}
